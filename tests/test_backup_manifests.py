@@ -57,7 +57,12 @@ def test_completed_backup_seals_catalog_objects_and_verifies_bytes(vault):
     assert row["sha256"] == hashlib.sha256(row["payload"].encode("utf-8")).hexdigest()
     assert "private" not in row["payload"]
     assert str(p.root) not in row["payload"]
-    assert _verify(p, row["run_id"], "--sha256", row["sha256"]).exit_code == 0
+    verified = _verify(p, row["run_id"], "--sha256", row["sha256"])
+    assert verified.exit_code == 0
+    evidence = json.loads(verified.output)
+    assert (evidence["run_id"], evidence["schema_version"], evidence["sha256"]) == (
+        row["run_id"], 1, row["sha256"],
+    )
 
     target.write_bytes(b"changed")
     mismatch = _verify(p, row["run_id"])
@@ -160,6 +165,36 @@ def test_verify_rejects_catalog_drift(vault, column, replacement, reason):
     result = _verify(p, row["run_id"])
     assert result.exit_code == 1
     assert json.loads(result.output)["mismatches"] == [{"id": 1, "reason": reason}]
+
+
+@pytest.mark.parametrize("change", ["catalog", "manifest", "unrelated"])
+def test_verifier_rechecks_evidence_after_reading_objects(vault, monkeypatch, change):
+    from localvault import backup_manifest
+
+    p, _ = vault
+    assert _backup(p).exit_code == 0
+    row, = _rows(p)
+    original = backup_manifest.observe_object
+
+    def observe_and_change(*args):
+        result = original(*args)
+        with db.connect(p.db) as conn:
+            if change == "catalog":
+                conn.execute("UPDATE files SET size=99 WHERE id=1")
+            elif change == "manifest":
+                conn.execute("DELETE FROM backup_manifests WHERE run_id=?", (row["run_id"],))
+            else:
+                db.upsert_file(conn, sha256="0" * 64, path=p.photos / "new-fixture.bin", size=1)
+        return result
+
+    monkeypatch.setattr(backup_manifest, "observe_object", observe_and_change)
+    result = _verify(p, row["run_id"])
+    evidence = json.loads(result.output)
+    if change == "unrelated":
+        assert result.exit_code == 0 and evidence["objects"] == 1
+    else:
+        assert result.exit_code == 1 and evidence["status"] == "failed"
+        assert evidence["error"] == f"{change}_changed_during_verification"
 
 
 def test_backup_refuses_to_seal_an_object_with_wrong_catalog_size(vault):

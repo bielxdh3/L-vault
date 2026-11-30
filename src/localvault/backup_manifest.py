@@ -13,6 +13,8 @@ from typing import NamedTuple
 
 from .manifest_file import open_regular_nofollow
 
+_SCHEMA_V1 = 1
+
 
 class ManifestObject(NamedTuple):
     id: int
@@ -45,7 +47,7 @@ def seal_manifest(
     objects: list[ManifestObject],
 ) -> None:
     payload = canonical_json({
-        "schema_version": 1,
+        "schema_version": _SCHEMA_V1,
         "operation_id": run_id,
         "operation": "daily_backup",
         "started_at": started_at,
@@ -83,7 +85,7 @@ def _entries(payload: str, run_id: int) -> list[ManifestObject]:
     data = json.loads(payload)
     if not isinstance(data, dict):
         raise ValueError("invalid_manifest")
-    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+    if type(data.get("schema_version")) is not int or data["schema_version"] != _SCHEMA_V1:
         raise ValueError("unsupported_manifest_version")
     if (
         set(data) != {"schema_version", "operation_id", "operation", "started_at", "finished_at", "objects"}
@@ -109,6 +111,21 @@ def _entries(payload: str, run_id: int) -> list[ManifestObject]:
     return entries
 
 
+def _read_seal(conn: sqlite3.Connection, run_id: int) -> tuple[str, str] | None:
+    return conn.execute(
+        """SELECT m.payload,m.sha256 FROM backup_manifests m JOIN backup_runs r ON r.id=m.run_id
+           WHERE m.run_id=? AND r.status='ok' AND r.mode='daily_backup'""", (run_id,),
+    ).fetchone()
+
+
+def _recorded_files(conn: sqlite3.Connection, ids: set[int]) -> dict[int, tuple[str, str, str | None, int]]:
+    if not ids:
+        return {}
+    return {file_id: (path, digest, source, size)
+            for file_id, path, digest, source, size in conn.execute("SELECT id,path,sha256,source,size FROM files")
+            if file_id in ids}
+
+
 def verify_manifest(database: Path, root: Path, run_id: int, expected_sha256: str | None = None) -> dict:
     def error(reason: str) -> dict:
         return {"run_id": run_id, "status": "failed", "error": reason}
@@ -116,13 +133,11 @@ def verify_manifest(database: Path, root: Path, run_id: int, expected_sha256: st
     pin = expected_sha256.lower() if expected_sha256 is not None else None
     if pin is not None and not _sha256(pin):
         return error("invalid_expected_sha256")
+    uri = database.absolute().as_uri() + "?mode=ro"
     try:
-        with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.execute("BEGIN")
-            row = conn.execute(
-                """SELECT m.payload,m.sha256 FROM backup_manifests m JOIN backup_runs r ON r.id=m.run_id
-                   WHERE m.run_id=? AND r.status='ok' AND r.mode='daily_backup'""", (run_id,),
-            ).fetchone()
+            row = _read_seal(conn, run_id)
             if row is None:
                 return error("manifest_not_found")
             payload, digest = row
@@ -132,8 +147,8 @@ def verify_manifest(database: Path, root: Path, run_id: int, expected_sha256: st
                 entries = _entries(payload, run_id)
             except (ValueError, RecursionError) as exc:
                 return error("unsupported_manifest_version" if str(exc) == "unsupported_manifest_version" else "invalid_manifest")
-            files = {file_id: (path, digest, source, size)
-                     for file_id, path, digest, source, size in catalog_snapshot(conn)}
+            ids = {item.id for item in entries}
+            files = _recorded_files(conn, ids)
     except sqlite3.Error:
         return error("catalog_unavailable")
 
@@ -160,5 +175,19 @@ def verify_manifest(database: Path, root: Path, run_id: int, expected_sha256: st
         if reason is not None:
             mismatches.append({"id": item.id, "reason": reason})
 
-    return {"run_id": run_id, "status": "failed" if mismatches else "ok", "sha256": digest,
+    if not mismatches:
+        # Compare a fresh snapshot before returning success, without holding a
+        # database read transaction open throughout potentially long file I/O.
+        try:
+            with closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.execute("BEGIN")
+                if _read_seal(conn, run_id) != row:
+                    return error("manifest_changed_during_verification")
+                if _recorded_files(conn, ids) != files:
+                    return error("catalog_changed_during_verification")
+        except sqlite3.Error:
+            return error("catalog_unavailable")
+
+    return {"run_id": run_id, "schema_version": _SCHEMA_V1,
+            "status": "failed" if mismatches else "ok", "sha256": digest,
             "objects": len(entries), "mismatches": mismatches}

@@ -15,15 +15,19 @@ filesystem paths, user filenames, source metadata, credentials or payloads are
 included. The SHA-256 of the exact canonical JSON is stored alongside it.
 
 Use `localvault verify-backup-manifest --root <VAULT_ROOT> <RUN_ID>`. The
-result lists deterministic mismatch reasons by catalog ID. Verification does
+result identifies the verified evidence by run ID, schema version and digest,
+and lists deterministic mismatch reasons by catalog ID. Verification does
 not modify catalog rows or stored objects; SQLite may manage WAL/SHM sidecars.
 An optional
 `--sha256 <DIGEST>` supplies a trusted digest recorded separately. Without a
 trusted digest, a party that can rewrite both the seal and its digest can replace
 the evidence; this is not a signature. Verification checks the current
 catalog's hash and size against the seal and verifies the resolved object
-through the opened handle. It does not treat newly added catalog IDs as part
-of an older backup.
+through the opened handle. Before reporting success it rechecks the seal and
+the recorded catalog rows in a fresh read snapshot. It does not treat newly
+added catalog IDs as part of an older backup. These checks can detect
+persistent catalog changes during verification, but are not an atomic view
+of the database and filesystem.
 
 Object lookup is confined to the managed storage roots. POSIX opens each
 component relative to its parent descriptor with no-follow flags. Windows
