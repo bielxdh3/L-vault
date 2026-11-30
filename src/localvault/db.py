@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS backup_runs (
   failed_count INTEGER NOT NULL DEFAULT 0, storage_added INTEGER NOT NULL DEFAULT 0,
   warnings TEXT, report_path TEXT
 );
+CREATE TABLE IF NOT EXISTS backup_manifests (
+  run_id INTEGER PRIMARY KEY REFERENCES backup_runs(id),
+  payload TEXT NOT NULL,
+  sha256 TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS files (
   id INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
   original_path TEXT, media_type TEXT, mime_type TEXT, size INTEGER NOT NULL DEFAULT 0,
