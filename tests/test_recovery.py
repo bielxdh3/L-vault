@@ -34,7 +34,7 @@ def test_recovery_command_distinguishes_integrity_and_restore_status():
     payload = json.loads(result.output)
     assert payload["integrity"]["status"] == "integrity_verified"
     assert payload["restore"]["status"] == "restore_drill_passed"
-    assert payload["fixture"] == {"synthetic": True, "temporary": True, "bounded": True}
+    assert payload["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
 
 
 def test_recovery_drill_is_repeatable_and_sources_are_synthetic():
@@ -43,6 +43,58 @@ def test_recovery_drill_is_repeatable_and_sources_are_synthetic():
 
     assert first["status"] == second["status"] == "passed"
     assert first["restore"]["copied"] == second["restore"]["copied"]
+    assert first["selected_sample"] == second["selected_sample"]
+    assert first["selected_sample"]["count"] == first["restore"]["selected"]
+    assert first["selected_sample"]["items"]
+    assert all(not Path(item["path"]).is_absolute() for item in first["selected_sample"]["items"])
+    assert set(first["stages"]) == {"ingestion", "integrity", "restore", "verification"}
+    assert all(stage["status"] == "passed" for stage in first["stages"].values())
+    assert first["started_at_utc"].endswith("+00:00")
+    assert first["finished_at_utc"].endswith("+00:00")
+
+
+def test_recovery_report_keeps_injected_ingestion_failure_actionable(monkeypatch):
+    def fail_ingestion(*_args, **_kwargs):
+        raise OSError("synthetic ingestion interruption")
+
+    monkeypatch.setattr("localvault.recovery.ingest_photos_takeout", fail_ingestion)
+
+    result = run_recovery_test()
+
+    assert result["status"] == "failed"
+    assert result["stages"]["ingestion"]["status"] == "failed"
+    assert any(
+        failure["stage"] == "ingestion"
+        and failure["file_class"] == "photo-ingestion"
+        and "synthetic ingestion interruption" in failure["error"]
+        for failure in result["failures"]
+    )
+
+
+def test_recovery_report_keeps_injected_restore_item_failure_actionable(monkeypatch):
+    from localvault import recovery
+
+    original_execute_restore = recovery.execute_restore
+
+    def fail_item(p, plan):
+        result = original_execute_restore(p, plan)
+        result.plan.items[0].status = "error"
+        result.plan.items[0].error = "synthetic restore item interruption"
+        result.status = "partial"
+        return result
+
+    monkeypatch.setattr(recovery, "execute_restore", fail_item)
+
+    result = run_recovery_test()
+
+    assert result["status"] == "failed"
+    assert result["stages"]["restore"]["status"] == "failed"
+    assert any(
+        failure["stage"] == "restore"
+        and failure["file_class"]
+        and "synthetic restore item interruption" in failure["error"]
+        for failure in result["failures"]
+    )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows short-name alias behavior only applies on Windows")
