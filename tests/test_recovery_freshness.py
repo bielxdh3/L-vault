@@ -293,7 +293,7 @@ def _insert_run(p, source, mode, status, finished_at):
 def _create_manifest_table(p):
     with db.connect(p.db) as conn:
         conn.execute(
-            "CREATE TABLE backup_manifests (run_id INTEGER PRIMARY KEY REFERENCES backup_runs(id), payload TEXT NOT NULL, sha256 TEXT NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS backup_manifests (run_id INTEGER PRIMARY KEY REFERENCES backup_runs(id), payload TEXT NOT NULL, sha256 TEXT NOT NULL)"
         )
 
 
