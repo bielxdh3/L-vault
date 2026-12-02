@@ -114,14 +114,240 @@ def _verify_posix_storage(index_path: Path, *, create: bool) -> None:
             _secure_posix_file(sidecar)
 
 
+def _query_windows_acl_facts(paths: list[Path]) -> list[dict[str, object]]:
+    """Read the fixed storage paths and their ancestry through bounded Win32 calls."""
+    import ctypes
+    import ntpath
+    from ctypes import wintypes
+    from pathlib import PureWindowsPath
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    handle_type = wintypes.HANDLE
+    dword = wintypes.DWORD
+    pointer = ctypes.c_void_p
+
+    kernel.GetCurrentProcess.restype = handle_type
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, dword, dword, pointer, dword, dword, handle_type]
+    kernel.CreateFileW.restype = handle_type
+    kernel.GetFileInformationByHandleEx.argtypes = [handle_type, ctypes.c_int, pointer, dword]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [handle_type]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [pointer]
+    kernel.LocalFree.restype = pointer
+    advapi.OpenProcessToken.argtypes = [handle_type, dword, ctypes.POINTER(handle_type)]
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = [handle_type, ctypes.c_int, pointer, dword, ctypes.POINTER(dword)]
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.GetSecurityInfo.argtypes = [
+        handle_type, ctypes.c_int, dword, ctypes.POINTER(pointer), ctypes.POINTER(pointer),
+        ctypes.POINTER(pointer), ctypes.POINTER(pointer), ctypes.POINTER(pointer),
+    ]
+    advapi.GetSecurityInfo.restype = dword
+    advapi.GetSecurityDescriptorOwner.argtypes = [pointer, ctypes.POINTER(pointer), ctypes.POINTER(wintypes.BOOL)]
+    advapi.GetSecurityDescriptorOwner.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorDacl.argtypes = [
+        pointer, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(pointer), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorControl.argtypes = [pointer, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+    advapi.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi.GetAclInformation.argtypes = [pointer, pointer, dword, ctypes.c_int]
+    advapi.GetAclInformation.restype = wintypes.BOOL
+    advapi.GetAce.argtypes = [pointer, dword, ctypes.POINTER(pointer)]
+    advapi.GetAce.restype = wintypes.BOOL
+    advapi.IsValidSid.argtypes = [pointer]
+    advapi.IsValidSid.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [pointer, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    class SidAndAttributes(ctypes.Structure):
+        _fields_ = [("sid", pointer), ("attributes", dword)]
+
+    class TokenUser(ctypes.Structure):
+        _fields_ = [("user", SidAndAttributes)]
+
+    class FileAttributeTagInfo(ctypes.Structure):
+        _fields_ = [("attributes", dword), ("reparse_tag", dword)]
+
+    class AclSizeInformation(ctypes.Structure):
+        _fields_ = [("ace_count", dword), ("bytes_in_use", dword), ("bytes_free", dword)]
+
+    class AceHeader(ctypes.Structure):
+        _fields_ = [("ace_type", wintypes.BYTE), ("ace_flags", wintypes.BYTE), ("ace_size", wintypes.WORD)]
+
+    def win_error(message: str, code: int | None = None) -> OSError:
+        return OSError(code if code is not None else ctypes.get_last_error(), message)
+
+    def sid_string(sid: pointer) -> str:
+        if not sid or not advapi.IsValidSid(sid):
+            raise win_error("Windows returned an invalid ACL SID")
+        value = wintypes.LPWSTR()
+        if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(value)):
+            raise win_error("Windows ACL SID could not be converted")
+        try:
+            return value.value
+        finally:
+            kernel.LocalFree(ctypes.cast(value, pointer))
+
+    token = handle_type()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise win_error("current Windows user could not be identified")
+    try:
+        needed = dword()
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise win_error("current Windows user could not be identified")
+        token_buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(token, 1, token_buffer, needed, ctypes.byref(needed)):
+            raise win_error("current Windows user could not be identified")
+        caller_sid = sid_string(ctypes.cast(token_buffer, ctypes.POINTER(TokenUser)).contents.user.sid)
+    finally:
+        kernel.CloseHandle(token)
+
+    targets: dict[str, Path] = {}
+    chains: dict[str, tuple[str, ...]] = {}
+    for path in paths:
+        full_path = ntpath.abspath(os.fspath(path))
+        key = ntpath.normcase(ntpath.normpath(full_path))
+        parts = PureWindowsPath(full_path).parts
+        if not parts:
+            raise win_error("semantic index path is invalid")
+        current = PureWindowsPath(parts[0])
+        chain = [str(current)]
+        for part in parts[1:]:
+            current /= part
+            chain.append(str(current))
+        targets[key] = path
+        chains[key] = tuple(chain)
+
+    component_facts: dict[str, dict[str, object]] = {}
+    target_keys = set(targets)
+    for target_key, chain in chains.items():
+        for component in chain:
+            component_key = ntpath.normcase(ntpath.normpath(component))
+            if component_key in component_facts:
+                fact = component_facts[component_key]
+            else:
+                access = 0x80 | (0x00020000 if component_key in target_keys else 0)  # FILE_READ_ATTRIBUTES | READ_CONTROL
+                extended = component
+                if not extended.startswith("\\\\?\\"):
+                    if extended.startswith("\\\\"):
+                        extended = "\\\\?\\UNC\\" + extended[2:]
+                    else:
+                        extended = "\\\\?\\" + extended
+                handle = kernel.CreateFileW(extended, access, 0x7, None, 3, 0x02200000, None)
+                if handle == ctypes.c_void_p(-1).value:
+                    error = ctypes.get_last_error()
+                    if error in (2, 3):
+                        fact = {"exists": False}
+                    else:
+                        raise win_error("semantic index storage path could not be opened", error)
+                else:
+                    try:
+                        tag = FileAttributeTagInfo()
+                        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)):
+                            raise win_error("semantic index storage attributes could not be read")
+                        fact = {"exists": True, "reparse": bool(tag.attributes & 0x400)}  # FILE_ATTRIBUTE_REPARSE_POINT
+                        if component_key in target_keys and not fact["reparse"]:
+                            owner = pointer()
+                            dacl = pointer()
+                            descriptor = pointer()
+                            status = advapi.GetSecurityInfo(
+                                handle, 1, 0x00000005, ctypes.byref(owner), None, ctypes.byref(dacl), None,
+                                ctypes.byref(descriptor),
+                            )  # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+                            if status:
+                                raise win_error("semantic index Windows ACL could not be read", status)
+                            try:
+                                owner_sid = sid_string(owner)
+                                present = wintypes.BOOL()
+                                descriptor_dacl = pointer()
+                                defaulted = wintypes.BOOL()
+                                control = wintypes.WORD()
+                                revision = dword()
+                                if not advapi.GetSecurityDescriptorDacl(
+                                    descriptor, ctypes.byref(present), ctypes.byref(descriptor_dacl), ctypes.byref(defaulted)
+                                ) or not advapi.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+                                    raise win_error("semantic index Windows ACL control could not be read")
+                                rules: list[dict[str, object]] = []
+                                if present.value and descriptor_dacl:
+                                    size = AclSizeInformation()
+                                    if not advapi.GetAclInformation(
+                                        descriptor_dacl, ctypes.byref(size), ctypes.sizeof(size), 2
+                                    ):
+                                        raise win_error("semantic index Windows ACL entries could not be read")
+                                    for index in range(size.ace_count):
+                                        ace = pointer()
+                                        if not advapi.GetAce(descriptor_dacl, index, ctypes.byref(ace)):
+                                            raise win_error("semantic index Windows ACL entry could not be read")
+                                        header = ctypes.cast(ace, ctypes.POINTER(AceHeader)).contents
+                                        if header.ace_type in (1, 6, 10, 12):
+                                            rules.append({"allow": False})
+                                            continue
+                                        if header.ace_type not in (0, 5, 9, 11):
+                                            raise win_error("semantic index Windows ACL contains an unsupported entry")
+                                        raw_ace = ctypes.string_at(ace, header.ace_size)
+                                        sid_offset = 8
+                                        if header.ace_type in (5, 11):
+                                            if len(raw_ace) < 12:
+                                                raise win_error("semantic index Windows ACL entry is incomplete")
+                                            object_flags = int.from_bytes(raw_ace[8:12], "little")
+                                            sid_offset += 4 + (16 if object_flags & 1 else 0) + (16 if object_flags & 2 else 0)
+                                        sid = ctypes.cast(ace.value + sid_offset, pointer)
+                                        inheritance = []
+                                        if header.ace_flags & 0x01:
+                                            inheritance.append("ObjectInherit")
+                                        if header.ace_flags & 0x02:
+                                            inheritance.append("ContainerInherit")
+                                        propagation = "InheritOnly" if header.ace_flags & 0x08 else ""
+                                        rules.append({
+                                            "sid": sid_string(sid),
+                                            "allow": True,
+                                            "inheritance": " ".join(inheritance),
+                                            "propagation": propagation,
+                                        })
+                                fact.update({
+                                    "caller_sid": caller_sid,
+                                    "owner_sid": owner_sid,
+                                    "is_directory": bool(tag.attributes & 0x10),
+                                    "protected": bool(control.value & 0x1000),
+                                    "rules": rules,
+                                })
+                            finally:
+                                kernel.LocalFree(descriptor)
+                    finally:
+                        kernel.CloseHandle(handle)
+                component_facts[component_key] = fact
+            if fact.get("reparse") is True or fact.get("exists") is not True:
+                break
+
+    rows: list[dict[str, object]] = []
+    for key, path in targets.items():
+        chain = chains[key]
+        fact = None
+        for component in chain:
+            candidate = component_facts.get(ntpath.normcase(ntpath.normpath(component)), {})
+            if candidate.get("reparse") is True:
+                fact = {"exists": True, "reparse": True, "caller_sid": caller_sid}
+                break
+            if candidate.get("exists") is not True:
+                fact = {"exists": False, "caller_sid": caller_sid}
+                break
+            fact = candidate
+        rows.append({"path": str(path), **(fact or {})})
+    return rows
+
+
 def _verify_windows_storage(index_path: Path, *, create: bool) -> None:
+    """Use one bounded in-process ACL snapshot per check, rechecking once after creation."""
     from .clone_runtime_security import (
         ADMINISTRATORS_SID,
         CREATOR_OWNER_SID,
         OWNER_RIGHTS_SID,
         SYSTEM_SID,
         _is_inherit_only,
-        _query_acl_facts,
     )
 
     paths = (index_path.parent, index_path, *_sidecar_paths(index_path))
@@ -173,12 +399,12 @@ def _verify_windows_storage(index_path: Path, *, create: bool) -> None:
                 raise PermissionError("semantic index parent ACL file inheritance could not be verified")
 
     try:
-        rows = _query_acl_facts(list(paths))
+        rows = _query_windows_acl_facts(list(paths))
         verify_rows(rows, allow_missing_index=create)
         if rows[1].get("exists") is not True:
             descriptor = os.open(index_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(descriptor)
-            rows = _query_acl_facts(list(paths))
+            rows = _query_windows_acl_facts(list(paths))
             verify_rows(rows, allow_missing_index=False)
     except PermissionError:
         raise
