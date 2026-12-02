@@ -162,11 +162,11 @@ def _query_windows_acl_facts(paths: list[Path]) -> list[dict[str, object]]:
     advapi.ConvertSidToStringSidW.argtypes = [pointer, ctypes.POINTER(wintypes.LPWSTR)]
     advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
 
-    class SidAndAttributes(ctypes.Structure):
+    class TokenUser(ctypes.Structure):
         _fields_ = [("sid", pointer), ("attributes", dword)]
 
-    class TokenUser(ctypes.Structure):
-        _fields_ = [("user", SidAndAttributes)]
+    class TokenOwner(ctypes.Structure):
+        _fields_ = [("owner", pointer)]
 
     class FileAttributeTagInfo(ctypes.Structure):
         _fields_ = [("attributes", dword), ("reparse_tag", dword)]
@@ -195,14 +195,19 @@ def _query_windows_acl_facts(paths: list[Path]) -> list[dict[str, object]]:
     if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
         raise win_error("current Windows user could not be identified")
     try:
-        needed = dword()
-        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
-        if not needed.value:
-            raise win_error("current Windows user could not be identified")
-        token_buffer = ctypes.create_string_buffer(needed.value)
-        if not advapi.GetTokenInformation(token, 1, token_buffer, needed, ctypes.byref(needed)):
-            raise win_error("current Windows user could not be identified")
-        caller_sid = sid_string(ctypes.cast(token_buffer, ctypes.POINTER(TokenUser)).contents.user.sid)
+        def token_sid(info_class, value_type, field):
+            needed = dword()
+            advapi.GetTokenInformation(token, info_class, None, 0, ctypes.byref(needed))
+            if not needed.value:
+                raise win_error("current Windows token identity could not be identified")
+            token_buffer = ctypes.create_string_buffer(needed.value)
+            if not advapi.GetTokenInformation(token, info_class, token_buffer, needed, ctypes.byref(needed)):
+                raise win_error("current Windows token identity could not be identified")
+            value = getattr(ctypes.cast(token_buffer, ctypes.POINTER(value_type)).contents, field)
+            return sid_string(value)
+
+        caller_sid = token_sid(1, TokenUser, "sid")
+        expected_owner_sid = token_sid(4, TokenOwner, "owner")
     finally:
         kernel.CloseHandle(token)
 
@@ -330,18 +335,18 @@ def _query_windows_acl_facts(paths: list[Path]) -> list[dict[str, object]]:
         for component in chain:
             candidate = component_facts.get(ntpath.normcase(ntpath.normpath(component)), {})
             if candidate.get("reparse") is True:
-                fact = {"exists": True, "reparse": True, "caller_sid": caller_sid}
+                fact = {"exists": True, "reparse": True}
                 break
             if candidate.get("exists") is not True:
-                fact = {"exists": False, "caller_sid": caller_sid}
+                fact = {"exists": False}
                 break
             fact = candidate
-        rows.append({"path": str(path), **(fact or {})})
+        rows.append({"path": str(path), "caller_sid": caller_sid, "expected_owner_sid": expected_owner_sid, **(fact or {})})
     return rows
 
 
 def _verify_windows_storage(index_path: Path, *, create: bool) -> None:
-    """Use one bounded in-process ACL snapshot per check, rechecking once after creation."""
+    """Use one bounded snapshot; accept only TokenUser or its confirmed TokenOwner as owner."""
     from .clone_runtime_security import (
         ADMINISTRATORS_SID,
         CREATOR_OWNER_SID,
@@ -356,10 +361,16 @@ def _verify_windows_storage(index_path: Path, *, create: bool) -> None:
         if len(rows) != len(paths):
             raise PermissionError("semantic index Windows ACL evidence is incomplete")
         caller_sid = str(rows[0].get("caller_sid", ""))
-        if not caller_sid:
+        expected_owner_sid = str(rows[0].get("expected_owner_sid", ""))
+        if not caller_sid or not expected_owner_sid:
             raise PermissionError("semantic index Windows ACL owner could not be identified")
         allowed = {caller_sid, SYSTEM_SID, ADMINISTRATORS_SID, OWNER_RIGHTS_SID}
+        if expected_owner_sid not in allowed:
+            raise PermissionError("semantic index Windows token owner is not an allowed principal")
+        expected_owners = {caller_sid, expected_owner_sid}
         for offset, row in enumerate(rows):
+            if row.get("caller_sid") != caller_sid or row.get("expected_owner_sid") != expected_owner_sid:
+                raise PermissionError("semantic index Windows token identity could not be verified")
             exists = row.get("exists") is True
             if not exists:
                 if offset == 1 and not allow_missing_index:
@@ -371,8 +382,8 @@ def _verify_windows_storage(index_path: Path, *, create: bool) -> None:
                 raise PermissionError("semantic index storage path has an unexpected file type")
             if offset == 0 and row.get("protected") is not True:
                 raise PermissionError("semantic index parent ACL inherits unverified permissions")
-            if row.get("caller_sid") != caller_sid or row.get("owner_sid") != caller_sid:
-                raise PermissionError("semantic index storage path is not owned by the current user")
+            if row.get("owner_sid") not in expected_owners:
+                raise PermissionError("semantic index storage path is not owned by the current user or token owner")
             rules = row.get("rules")
             if not isinstance(rules, list) or not rules:
                 raise PermissionError("semantic index Windows ACL could not be read")

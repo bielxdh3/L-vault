@@ -10,22 +10,16 @@ from localvault.semantic_archive import ArchiveChunk, SemanticArchive
 
 
 def _set_windows_acl(path: Path, *, is_directory: bool, expose_to_everyone: bool = False) -> None:
-    from localvault.clone_runtime_security import _system_powershell
+    from localvault.semantic_archive import _query_windows_acl_facts
 
-    owner_result = subprocess.run(
-        [str(_system_powershell()), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if owner_result.returncode:
+    facts, = _query_windows_acl_facts([path])
+    caller_sid = str(facts.get("caller_sid", ""))
+    owner_sid = str(facts.get("expected_owner_sid", ""))
+    if not caller_sid or not owner_sid:
         raise RuntimeError("could not identify disposable Windows ACL fixture owner")
-    owner_sid = owner_result.stdout.strip()
     icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
     inherit = "(OI)(CI)" if is_directory else ""
-    arguments = [f"*{owner_sid}:{inherit}F", f"*S-1-5-18:{inherit}F", f"*S-1-5-32-544:{inherit}F"]
+    arguments = [f"*{caller_sid}:{inherit}F", f"*S-1-5-18:{inherit}F", f"*S-1-5-32-544:{inherit}F"]
     result = subprocess.run([str(icacls), str(path), "/reset"], capture_output=True, text=True, check=False)
     if result.returncode:
         raise RuntimeError("could not reset disposable Windows ACL fixture")
@@ -58,15 +52,14 @@ def _make_directory_unsafe(path: Path) -> None:
 
 def _assert_private_path(path: Path, *, is_directory: bool = False) -> None:
     if os.name == "nt":
-        from localvault.clone_runtime_security import _query_acl_facts
+        from localvault.semantic_archive import _query_windows_acl_facts
 
-        row, = _query_acl_facts([path])
+        row, = _query_windows_acl_facts([path])
         assert row["exists"] is True
         assert row["reparse"] is False
         assert row["is_directory"] is is_directory
-        caller_sid = row["caller_sid"]
-        assert row["owner_sid"] == caller_sid
-        allowed = {caller_sid, "S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4"}
+        assert row["owner_sid"] == row["expected_owner_sid"]
+        allowed = {row["caller_sid"], row["expected_owner_sid"], "S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4"}
         assert all(not rule["allow"] or rule["sid"] in allowed for rule in row["rules"])
     else:
         info = path.lstat()
@@ -309,6 +302,7 @@ def test_unverifiable_windows_directory_acl_fails_before_index_creation(tmp_path
             exists = is_directory or candidate.exists()
             rows.append({
                 "caller_sid": caller_sid,
+                "expected_owner_sid": caller_sid,
                 "exists": exists,
                 "is_directory": is_directory,
                 "owner_sid": caller_sid if exists else None,
@@ -329,7 +323,12 @@ def test_unverifiable_windows_directory_acl_fails_before_index_creation(tmp_path
 @pytest.mark.skipif(os.name != "nt", reason="Windows ACL evidence is platform-specific")
 @pytest.mark.parametrize(
     ("mutation", "message"),
-    [("wrong_owner", "owned"), ("reparse", "reparse"), ("other_principal", "not private")],
+    [
+        ("wrong_owner", "owned"),
+        ("reparse", "reparse"),
+        ("other_principal", "not private"),
+        ("unapproved_token_owner", "token owner"),
+    ],
 )
 def test_windows_storage_rejects_wrong_owner_reparse_and_unapproved_principal(tmp_path, monkeypatch, mutation, message):
     from localvault import semantic_archive
@@ -350,6 +349,7 @@ def test_windows_storage_rejects_wrong_owner_reparse_and_unapproved_principal(tm
             ] if exists else []
             rows.append({
                 "caller_sid": caller_sid,
+                "expected_owner_sid": caller_sid,
                 "exists": exists,
                 "is_directory": is_directory,
                 "owner_sid": caller_sid if exists else None,
@@ -361,6 +361,8 @@ def test_windows_storage_rejects_wrong_owner_reparse_and_unapproved_principal(tm
             rows[1]["owner_sid"] = "S-1-5-21-2000-2000-2000-2000"
         elif mutation == "reparse":
             rows[1]["reparse"] = True
+        elif mutation == "unapproved_token_owner":
+            rows[0]["expected_owner_sid"] = "S-1-5-21-3000-3000-3000-3000"
         else:
             rows[0]["rules"].append({"sid": "S-1-1-0", "allow": True, "inheritance": ""})
         return rows
@@ -369,6 +371,41 @@ def test_windows_storage_rejects_wrong_owner_reparse_and_unapproved_principal(tm
 
     with pytest.raises(PermissionError, match=message):
         semantic_archive._verify_windows_storage(index_path, create=False)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows token ownership is platform-specific")
+def test_windows_storage_accepts_confirmed_token_owner_for_elevated_process(tmp_path, monkeypatch):
+    from localvault import semantic_archive
+
+    index_path = tmp_path / "existing.sqlite"
+    index_path.touch()
+    caller_sid = "S-1-5-21-1000-1000-1000-1000"
+    token_owner_sid = "S-1-5-32-544"
+
+    def acl_facts(paths):
+        rows = []
+        for candidate in map(Path, paths):
+            exists = candidate == tmp_path or candidate == index_path or candidate.exists()
+            is_directory = candidate == tmp_path
+            rows.append({
+                "caller_sid": caller_sid,
+                "expected_owner_sid": token_owner_sid,
+                "exists": exists,
+                "is_directory": is_directory,
+                "owner_sid": token_owner_sid if exists else None,
+                "protected": True,
+                "reparse": False,
+                "rules": [
+                    {"sid": caller_sid, "allow": True, "inheritance": "ObjectInherit" if is_directory else ""},
+                    {"sid": "S-1-5-18", "allow": True, "inheritance": ""},
+                    {"sid": token_owner_sid, "allow": True, "inheritance": ""},
+                ] if exists else [],
+            })
+        return rows
+
+    monkeypatch.setattr(semantic_archive, "_query_windows_acl_facts", acl_facts)
+
+    semantic_archive._verify_windows_storage(index_path, create=False)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows reparse-point behavior is platform-specific")
