@@ -130,6 +130,8 @@ def _replica(replica: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]
         return _result("replica", "failed", evidence_source, None, "replica_manifest_failed", evidence)
     if status != "completed":
         return _result("replica", "unknown", evidence_source, None, "replica_status_unrecognized", evidence)
+    if replica.get("schema_version") == 2:
+        return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_missing", evidence)
     timestamp = replica.get("finished_at") or replica.get("timestamp")
     if timestamp is None:
         return _result("replica", "unknown", evidence_source, None, "replica_timestamp_missing", evidence)
@@ -140,7 +142,8 @@ def _restore_drill(drill: Mapping[str, Any] | None, now: datetime) -> dict[str, 
     if drill is None:
         return _result("restore_drill", "missing", "durable restore-drill record", None, "restore_evidence_missing", {})
     status = str(drill.get("status", "unknown"))
-    synthetic = drill.get("synthetic") is True
+    fixture = drill.get("fixture")
+    synthetic = drill.get("synthetic") is True or (isinstance(fixture, Mapping) and fixture.get("synthetic") is True)
     evidence_source = "synthetic recovery-test output" if synthetic else "durable restore-drill record"
     evidence = {
         "restore_status": status,

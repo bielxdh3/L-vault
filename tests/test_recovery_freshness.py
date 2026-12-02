@@ -161,6 +161,51 @@ def test_recent_synthetic_restore_drill_does_not_prove_real_recovery():
     assert result["healthy"] is False
 
 
+def test_nested_synthetic_recovery_fixture_does_not_prove_real_recovery():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica=None,
+        restore_drill={
+            "status": "passed",
+            "finished_at": now.isoformat(),
+            "fixture": {"synthetic": True, "temporary": True, "bounded": True},
+        },
+        now=now,
+    )
+
+    restore = result["sources"]["restore_drill"]
+    assert restore["status"] == "unknown"
+    assert restore["reason"] == "synthetic_restore_evidence_not_real"
+    assert restore["evidence_source"] == "synthetic recovery-test output"
+    assert restore["evidence"]["evidence_type"] == "synthetic"
+    assert result["healthy"] is False
+
+
+def test_replica_v2_timestamp_without_manifest_verification_remains_unknown():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica={
+            "status": "completed",
+            "schema_version": 2,
+            "timestamp": now.isoformat(),
+            "manifest_sha256": "a" * 64,
+            "manifest": {"operation": {"completed_at": now.isoformat()}},
+        },
+        now=now,
+    )
+
+    replica = result["sources"]["replica"]
+    assert replica["status"] == "unknown"
+    assert replica["reason"] == "replica_manifest_verification_missing"
+    assert result["healthy"] is False
+
+
 def test_failed_source_evidence_never_produces_healthy_projection():
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
     result = recovery_freshness_snapshot(
