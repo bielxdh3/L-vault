@@ -9,7 +9,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from localvault import db
+from localvault import db, recovery
 from localvault.cli import app
 from localvault.config import ensure_directories
 from localvault.auto_takeout import auto_takeout
@@ -51,6 +51,57 @@ def test_recovery_drill_is_repeatable_and_sources_are_synthetic():
     assert all(stage["status"] == "passed" for stage in first["stages"].values())
     assert first["started_at_utc"].endswith("+00:00")
     assert first["finished_at_utc"].endswith("+00:00")
+
+
+def test_recovery_sample_policy_is_reproducible_and_verifies_only_requested_size():
+    first = run_recovery_test(sample_size=2)
+    second = run_recovery_test(sample_size=2)
+
+    assert first["status"] == second["status"] == "passed"
+    assert first["selected_sample"]["limit"] == 2
+    assert first["selected_sample"]["order"] == "vault index id ascending"
+    assert first["selected_sample"]["count"] == 2
+    assert first["selected_sample"]["items"] == second["selected_sample"]["items"]
+    assert first["stages"]["restore"]["selected"] == 2
+    assert first["stages"]["verification"]["checked"] == 2
+    assert first["evidence"] == {"format": "returned_json", "synthetic": True, "persisted": False}
+
+
+@pytest.mark.parametrize("sample_size", [0, -1, 1001, True, 1.5, "2"])
+def test_recovery_sample_size_rejects_invalid_values_before_fixture_work(monkeypatch, sample_size):
+    def reject_fixture_setup(*_args, **_kwargs):
+        pytest.fail("invalid sample size started fixture setup")
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_fixture_setup)
+
+    with pytest.raises(ValueError, match="sample_size"):
+        run_recovery_test(sample_size)
+
+
+def test_recovery_test_cli_exposes_sample_size():
+    result = runner.invoke(app, ["recovery-test", "--sample-size", "1"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["selected_sample"]["limit"] == 1
+    assert payload["stages"]["verification"]["checked"] == 1
+
+
+def test_recovery_test_cleans_up_temporary_restored_destination(monkeypatch):
+    destinations = []
+    original_plan_restore = recovery.plan_restore
+
+    def record_destination(p, destination, **options):
+        destinations.append(destination)
+        return original_plan_restore(p, destination, **options)
+
+    monkeypatch.setattr(recovery, "plan_restore", record_destination)
+
+    result = run_recovery_test(sample_size=1)
+
+    assert result["status"] == "passed"
+    assert len(destinations) == 1
+    assert not destinations[0].exists()
 
 
 def test_recovery_report_keeps_injected_ingestion_failure_actionable(monkeypatch):
@@ -98,7 +149,7 @@ def test_recovery_report_keeps_injected_restore_item_failure_actionable(monkeypa
 
 
 def test_recovery_report_fails_overall_when_verification_fails_after_restore(monkeypatch):
-    def fail_verification(_p, destination):
+    def fail_verification(_p, destination, **_kwargs):
         assert destination.is_dir()
         assert any(path.is_file() for path in destination.rglob("*"))
         return [{
@@ -116,6 +167,13 @@ def test_recovery_report_fails_overall_when_verification_fails_after_restore(mon
     assert result["stages"]["restore"]["copied"] == result["stages"]["restore"]["selected"] > 0
     assert result["stages"]["restore"]["errors"] == 0
     assert result["stages"]["verification"]["status"] == "failed"
+    assert result["stages"]["verification"]["errors"] == 1
+    assert result["failures"] == [{
+        "stage": "verification",
+        "file_class": "photo",
+        "item_path": "synthetic-photo.jpg",
+        "error": "synthetic post-restore verification mismatch",
+    }]
     assert result["status"] == "failed"
     assert result["restore_drill_passed"] is False
     assert result["restore"]["status"] == "restore_drill_failed"

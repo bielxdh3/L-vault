@@ -14,17 +14,20 @@ from .config import ensure_directories
 from .gmail_takeout import ingest_gmail_takeout
 from .photos import ingest_photos_takeout
 from .reports import RunReport
-from .restore import execute_restore, plan_restore
+from .restore import MAX_ITEMS, execute_restore, plan_restore
 from .utils import sha256_file, utc_now
 from .verify import verify_vault
 
 
-RECOVERY_SAMPLE_LIMIT = 1000
+RECOVERY_SAMPLE_LIMIT = MAX_ITEMS
 RECOVERY_FAILURE_LIMIT = 20
 
 
-def run_recovery_test() -> dict[str, object]:
+def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, object]:
     """Run a bounded recovery drill entirely inside an ephemeral synthetic root."""
+    if type(sample_size) is not int or not 1 <= sample_size <= RECOVERY_SAMPLE_LIMIT:
+        raise ValueError(f"sample_size must be an integer between 1 and {RECOVERY_SAMPLE_LIMIT}.")
+
     started_at = utc_now()
     failures: list[dict[str, str]] = []
     stages: dict[str, dict[str, object]] = {}
@@ -73,16 +76,18 @@ def run_recovery_test() -> dict[str, object]:
 
         restore_result = None
         restore_drill_passed = False
+        selected_source_paths: set[Path] = set()
         selected_sample: dict[str, object] = {
-            "limit": RECOVERY_SAMPLE_LIMIT,
+            "limit": sample_size,
             "order": "vault index id ascending",
             "count": 0,
             "items": [],
         }
         if integrity_verified:
             try:
-                plan = plan_restore(p, destination, limit=RECOVERY_SAMPLE_LIMIT)
-                selected_sample = _selected_sample(plan, p.root / "vault")
+                plan = plan_restore(p, destination, limit=sample_size)
+                selected_source_paths = {item.source_path for item in plan.items}
+                selected_sample = _selected_sample(plan, p.root / "vault", sample_size)
                 restore_result = execute_restore(p, plan)
                 restore_counts = restore_result.public()["counts"]
                 restore_drill_passed = (
@@ -116,7 +121,7 @@ def run_recovery_test() -> dict[str, object]:
 
         if restore_result is not None:
             try:
-                verification_failures = _restore_match_failures(p, destination)
+                verification_failures = _restore_match_failures(p, destination, source_paths=selected_source_paths)
                 for failure in verification_failures:
                     _record_failure(failures, "verification", failure["file_class"], failure["item_path"], failure["error"])
                 stages["verification"] = {
@@ -154,6 +159,7 @@ def run_recovery_test() -> dict[str, object]:
         },
         "selected_sample": selected_sample,
         "fixture": {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False},
+        "evidence": {"format": "returned_json", "synthetic": True, "persisted": False},
         "failures": visible_failures,
         "errors": [f"{item['stage']}: {item['error']}" for item in visible_failures[:5]],
     }
@@ -203,9 +209,9 @@ def _relative_item_path(path: Path, vault_root: Path) -> str:
         return path.name
 
 
-def _selected_sample(plan, vault_root: Path) -> dict[str, object]:
+def _selected_sample(plan, vault_root: Path, sample_size: int) -> dict[str, object]:
     items = []
-    for item in plan.items[:RECOVERY_SAMPLE_LIMIT]:
+    for item in plan.items:
         items.append({
             "path": _relative_item_path(item.source_path, vault_root),
             "file_class": _file_class(item.source_path),
@@ -213,7 +219,7 @@ def _selected_sample(plan, vault_root: Path) -> dict[str, object]:
             "sha256": item.source_hash,
         })
     return {
-        "limit": RECOVERY_SAMPLE_LIMIT,
+        "limit": sample_size,
         "order": "vault index id ascending",
         "count": len(items),
         "items": items,
@@ -247,9 +253,17 @@ def _restore_matches_index(p, destination: Path) -> bool:
     return not _restore_match_failures(p, destination)
 
 
-def _restore_match_failures(p, destination: Path) -> list[dict[str, str]]:
+def _restore_match_failures(
+    p,
+    destination: Path,
+    *,
+    source_paths: set[Path] | None = None,
+) -> list[dict[str, str]]:
     with db.connect(p.db) as conn:
         rows = conn.execute("SELECT path,sha256,size FROM files ORDER BY id").fetchall()
+    if source_paths is not None:
+        selected = {str(path.resolve(strict=False)) for path in source_paths}
+        rows = [row for row in rows if str(Path(row["path"]).resolve(strict=False)) in selected]
     try:
         vault_root = _canonical_existing_path(p.root / "vault")
     except (OSError, RuntimeError):
