@@ -22,12 +22,16 @@ def _set_windows_acl(path: Path, *, is_directory: bool, expose_to_everyone: bool
     )
     if owner_result.returncode:
         raise RuntimeError("could not identify disposable Windows ACL fixture owner")
+    owner_sid = owner_result.stdout.strip()
     icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
     inherit = "(OI)(CI)" if is_directory else ""
-    arguments = [f"*{owner_result.stdout.strip()}:{inherit}F", f"*S-1-5-18:{inherit}F", f"*S-1-5-32-544:{inherit}F"]
+    arguments = [f"*{owner_sid}:{inherit}F", f"*S-1-5-18:{inherit}F", f"*S-1-5-32-544:{inherit}F"]
     result = subprocess.run([str(icacls), str(path), "/reset"], capture_output=True, text=True, check=False)
     if result.returncode:
         raise RuntimeError("could not reset disposable Windows ACL fixture")
+    result = subprocess.run([str(icacls), str(path), "/setowner", f"*{owner_sid}"], capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise RuntimeError("could not set disposable Windows ACL fixture owner")
     result = subprocess.run([str(icacls), str(path), "/inheritance:r", "/grant:r", *arguments], capture_output=True, text=True, check=False)
     if result.returncode:
         raise RuntimeError("could not prepare disposable Windows ACL fixture")
