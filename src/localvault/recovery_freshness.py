@@ -137,15 +137,27 @@ def _replica(replica: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]
 
 
 def _restore_drill(drill: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]:
-    evidence_source = "durable restore-drill record"
     if drill is None:
-        return _result("restore_drill", "missing", evidence_source, None, "restore_evidence_missing", {})
+        return _result("restore_drill", "missing", "durable restore-drill record", None, "restore_evidence_missing", {})
     status = str(drill.get("status", "unknown"))
-    evidence = {"restore_status": status}
+    synthetic = drill.get("synthetic") is True
+    evidence_source = "synthetic recovery-test output" if synthetic else "durable restore-drill record"
+    evidence = {
+        "restore_status": status,
+        "evidence_type": "synthetic" if synthetic else "durable",
+    }
     if status in {"failed", "restore_drill_failed"}:
         return _result(
             "restore_drill", "failed", evidence_source, drill.get("finished_at"),
             "restore_drill_failed", evidence,
+        )
+    if synthetic:
+        timestamp = _parse_aware_datetime(drill.get("finished_at"))
+        evidence["real_restore_points_available"] = False
+        return _result(
+            "restore_drill", "unknown", evidence_source,
+            timestamp.isoformat() if timestamp is not None else None,
+            "synthetic_restore_evidence_not_real", evidence,
         )
     if status not in {"passed", "ok", "restore_drill_passed"}:
         return _result(

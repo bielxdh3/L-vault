@@ -32,6 +32,7 @@
 - Explicit failed or partial evidence must be `failed`; a future timestamp must not qualify as current.
 - Expired daily-backup and restore evidence must use their separate 30-day and 90-day windows; test just beyond each limit.
 - A completed replica without a freshness timestamp must remain `unknown`; a restore source without a durable record is `missing`. Exercise both adapter inputs.
+- A successful synthetic recovery test must be labeled `synthetic` and cannot establish real restore points; the real restore status remains `unknown`.
 
 ---
 
@@ -49,8 +50,8 @@
 
 - [x] **Step 1: Write the failing daily-backup evidence test.** Add `test_daily_backup_success_without_capture_manifest_is_missing_and_not_healthy` using a temporary synthetic vault and a successful `daily_backup` row with no matching manifest.
 - [x] **Step 2: Run the focused test and verify the expected behavioral failure.** Run `python -m pytest -q tests/test_recovery_freshness.py::test_daily_backup_success_without_capture_manifest_is_missing_and_not_healthy`; it failed at the expected missing projection assertion on the original source.
-- [x] **Step 3: Implement the pure evaluator and health projection.** Added strict timezone-aware parsing, separate 30/90-day policies, evidence-state distinctions, and a read-only lookup of only the matching manifest row. A replica without a timestamp remains `unknown`; restore evidence without a durable record is `missing`.
-- [x] **Step 4: Add the remaining RED cases and run them.** Covered current and stale captures, failed and in-progress runs, invalid/naive/future timestamps, full-verification independence, completed replicas without timestamps, and absent restore evidence. Each expected state comes from literal synthetic fixtures.
-- [x] **Step 5: Run focused checks.** `PYTHONPATH=src python -m pytest -q tests/test_recovery_freshness.py tests/test_health_metrics.py tests/test_replica.py` passed (32 tests); `PYTHONPATH=src python -m compileall -q src tests` completed successfully.
-- [x] **Step 6: Run the bounded project suite.** `PYTHONPATH=src python -m pytest -q` passed (452 passed, 1 skipped); the repository's disposable recovery-command test also ran as part of the required suite. No live vault or backup data was used.
-- [x] **Step 7: Review and commit the coherent increment.** Reviewed the staged diff for scope, privacy, and data-flow boundaries; the task commit contains the plan, implementation, and focused tests with exactly one `Co-authored-by: Codex <codex@openai.com>` trailer.
+- [x] **Step 3: Implement the pure evaluator and health projection.** Added strict timezone-aware parsing, separate 30/90-day policies, evidence-state distinctions, and a read-only lookup of only the matching manifest row. A replica without a timestamp remains `unknown`; restore evidence without a durable record is `missing`; synthetic recovery-test output cannot qualify as real restore evidence.
+- [x] **Step 4: Add the remaining RED cases and run them.** Covered current and stale captures, failed and in-progress runs, invalid/naive/future timestamps, full-verification independence, completed replicas without timestamps, absent restore evidence, and successful synthetic recovery output that leaves real recovery unknown. Each expected state comes from literal disposable fixtures.
+- [x] **Step 5: Run focused checks.** `PYTHONPATH=src python -m pytest -q tests/test_recovery_freshness.py tests/test_health_metrics.py tests/test_replica.py` passed (33 tests); `PYTHONPATH=src python -m compileall -q src tests` completed successfully.
+- [x] **Step 6: Run the bounded project suite.** `PYTHONPATH=src python -m pytest -q` passed (453 passed, 1 skipped); the repository's disposable recovery-command test also ran as part of the required suite. No live vault or backup data was used.
+- [x] **Step 7: Review and commit the coherent increment.** Reviewed the updated diff for scope, privacy, and data-flow boundaries; each task-branch commit carries exactly one `Co-authored-by: Codex <codex@openai.com>` trailer.

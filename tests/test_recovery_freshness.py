@@ -132,12 +132,33 @@ def test_restore_evidence_uses_separate_90_day_window(age_days, expected):
         daily_backup_capture="missing",
         full_verification=None,
         replica=None,
-        restore_drill={"status": "passed", "finished_at": (now - timedelta(days=age_days)).isoformat()},
+        restore_drill={"status": "passed", "finished_at": (now - timedelta(days=age_days)).isoformat(), "synthetic": False},
         now=now,
     )
 
     assert result["sources"]["restore_drill"]["status"] == expected
     assert result["sources"]["restore_drill"]["max_age_days"] == 90
+
+
+def test_recent_synthetic_restore_drill_does_not_prove_real_recovery():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup={"run_id": 1, "status": "ok", "finished_at": now.isoformat()},
+        daily_backup_capture="present",
+        full_verification={"run_id": 2, "status": "ok", "finished_at": now.isoformat()},
+        replica={"status": "completed", "finished_at": now.isoformat()},
+        restore_drill={"status": "passed", "finished_at": now.isoformat(), "synthetic": True},
+        now=now,
+    )
+
+    restore = result["sources"]["restore_drill"]
+    assert restore["status"] == "unknown"
+    assert restore["reason"] == "synthetic_restore_evidence_not_real"
+    assert restore["timestamp"] == now.isoformat()
+    assert restore["evidence_source"] == "synthetic recovery-test output"
+    assert restore["evidence"]["evidence_type"] == "synthetic"
+    assert restore["evidence"]["real_restore_points_available"] is False
+    assert result["healthy"] is False
 
 
 def test_failed_source_evidence_never_produces_healthy_projection():
@@ -182,7 +203,7 @@ def test_all_policy_qualified_synthetic_evidence_is_current():
         daily_backup_capture="present",
         full_verification={"run_id": 2, "status": "ok", "finished_at": now.isoformat()},
         replica={"status": "completed", "finished_at": now.isoformat()},
-        restore_drill={"status": "passed", "finished_at": now.isoformat()},
+        restore_drill={"status": "passed", "finished_at": now.isoformat(), "synthetic": False},
         now=now,
     )
 
