@@ -161,6 +161,109 @@ def test_recent_synthetic_restore_drill_does_not_prove_real_recovery():
     assert result["healthy"] is False
 
 
+def test_pr34_nested_synthetic_output_preserves_provenance_and_stays_unknown():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    fixture = {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
+    source_evidence = {"format": "returned_json", "synthetic": True, "persisted": False}
+    result = recovery_freshness_snapshot(
+        daily_backup={"run_id": 1, "status": "ok", "finished_at": now.isoformat()},
+        daily_backup_capture="present",
+        full_verification={"run_id": 2, "status": "ok", "finished_at": now.isoformat()},
+        replica={"status": "completed", "finished_at": now.isoformat()},
+        restore_drill={
+            "schema": 2,
+            "status": "passed",
+            "started_at_utc": now.isoformat(),
+            "finished_at_utc": now.isoformat(),
+            "fixture": fixture,
+            "evidence": source_evidence,
+        },
+        now=now,
+    )
+
+    restore = result["sources"]["restore_drill"]
+    assert restore["status"] == "unknown"
+    assert restore["reason"] == "synthetic_restore_evidence_not_real"
+    assert restore["timestamp"] == now.isoformat()
+    assert restore["evidence_source"] == "synthetic recovery-test output"
+    assert restore["evidence"]["synthetic"] is True
+    assert restore["evidence"]["persisted"] is False
+    assert restore["evidence"]["fixture"] == fixture
+    assert restore["evidence"]["source_evidence"] == source_evidence
+    assert result["healthy"] is False
+
+
+@pytest.mark.parametrize(
+    ("fixture", "source_evidence"),
+    [
+        ({"synthetic": True}, {"synthetic": False, "persisted": True}),
+        ({"synthetic": False}, {"synthetic": True, "persisted": True}),
+        ({"synthetic": False}, {"synthetic": False, "persisted": False}),
+    ],
+)
+def test_any_nested_synthetic_or_non_persisted_flag_excludes_real_freshness(fixture, source_evidence):
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica=None,
+        restore_drill={
+            "status": "passed",
+            "finished_at_utc": now.isoformat(),
+            "fixture": fixture,
+            "evidence": source_evidence,
+        },
+        now=now,
+    )
+
+    restore = result["sources"]["restore_drill"]
+    assert restore["status"] == "unknown"
+    assert restore["reason"] == "synthetic_restore_evidence_not_real"
+    assert restore["evidence"]["synthetic"] is True
+    assert restore["evidence"]["persisted"] is False
+    assert result["healthy"] is False
+
+
+def test_replica_v2_timestamp_without_verification_remains_unknown():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica={
+            "status": "completed",
+            "schema_version": 2,
+            "timestamp": now.isoformat(),
+            "manifest": {"schema_version": 2, "status": "completed", "operation": {"completed_at": now.isoformat()}},
+        },
+        now=now,
+    )
+
+    assert result["sources"]["replica"]["status"] == "unknown"
+    assert result["sources"]["replica"]["reason"] == "replica_manifest_verification_missing"
+    assert result["healthy"] is False
+
+
+def test_legacy_replica_manifest_without_timestamp_remains_unknown():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica={
+            "status": "completed",
+            "schema_version": 1,
+            "manifest": {"schema": 1, "status": "completed"},
+        },
+        now=now,
+    )
+
+    assert result["sources"]["replica"]["status"] == "unknown"
+    assert result["sources"]["replica"]["reason"] == "replica_timestamp_missing"
+    assert result["healthy"] is False
+
+
 def test_failed_source_evidence_never_produces_healthy_projection():
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
     result = recovery_freshness_snapshot(
