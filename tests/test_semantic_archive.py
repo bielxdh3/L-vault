@@ -1,8 +1,74 @@
+import os
 import sqlite3
+import stat
+import subprocess
+from pathlib import Path
 
 import pytest
 
 from localvault.semantic_archive import ArchiveChunk, SemanticArchive
+
+
+def _set_windows_acl(path: Path, *, is_directory: bool, expose_to_everyone: bool = False) -> None:
+    from localvault.clone_runtime_security import _system_powershell
+
+    owner_result = subprocess.run(
+        [str(_system_powershell()), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if owner_result.returncode:
+        raise RuntimeError("could not identify disposable Windows ACL fixture owner")
+    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    inherit = "(OI)(CI)" if is_directory else ""
+    arguments = [f"*{owner_result.stdout.strip()}:{inherit}F", f"*S-1-5-18:{inherit}F", f"*S-1-5-32-544:{inherit}F"]
+    result = subprocess.run([str(icacls), str(path), "/reset"], capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise RuntimeError("could not reset disposable Windows ACL fixture")
+    result = subprocess.run([str(icacls), str(path), "/inheritance:r", "/grant:r", *arguments], capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise RuntimeError("could not prepare disposable Windows ACL fixture")
+    if expose_to_everyone:
+        result = subprocess.run([str(icacls), str(path), "/grant", "*S-1-1-0:R"], capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise RuntimeError("could not expose disposable Windows ACL fixture")
+
+
+@pytest.fixture(autouse=True)
+def _private_tmp_path(tmp_path):
+    if os.name == "nt":
+        _set_windows_acl(tmp_path, is_directory=True)
+    else:
+        tmp_path.chmod(0o700)
+
+
+def _make_directory_unsafe(path: Path) -> None:
+    if os.name == "nt":
+        _set_windows_acl(path, is_directory=True, expose_to_everyone=True)
+    else:
+        path.chmod(0o777)
+
+
+def _assert_private_path(path: Path, *, is_directory: bool = False) -> None:
+    if os.name == "nt":
+        from localvault.clone_runtime_security import _query_acl_facts
+
+        row, = _query_acl_facts([path])
+        assert row["exists"] is True
+        assert row["reparse"] is False
+        assert row["is_directory"] is is_directory
+        caller_sid = row["caller_sid"]
+        assert row["owner_sid"] == caller_sid
+        allowed = {caller_sid, "S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4"}
+        assert all(not rule["allow"] or rule["sid"] in allowed for rule in row["rules"])
+    else:
+        info = path.lstat()
+        assert stat.S_ISDIR(info.st_mode) if is_directory else stat.S_ISREG(info.st_mode)
+        assert info.st_uid == os.geteuid()
+        assert stat.S_IMODE(info.st_mode) == (0o700 if is_directory else 0o600)
 
 
 def test_archive_requires_an_explicit_index_path():
@@ -142,3 +208,92 @@ def test_corrupt_stored_vector_fails_closed(tmp_path):
         archive.search("", query_embedding=[1.0, 0.0])
     with pytest.raises(ValueError, match="finite"):
         archive.search("item")
+
+
+def test_new_and_existing_index_and_wal_sidecars_are_private(tmp_path):
+    index_path = tmp_path / "derived.sqlite"
+    archive = SemanticArchive(index_path)
+    archive.upsert(ArchiveChunk("fixture:1", "chunk:1", "synthetic private fixture"))
+
+    _assert_private_path(tmp_path, is_directory=True)
+    _assert_private_path(index_path)
+    assert SemanticArchive(index_path).search("synthetic")
+
+    connection = sqlite3.connect(index_path)
+    try:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        connection.execute("UPDATE chunks SET text = ?", ("synthetic private fixture updated",))
+        connection.commit()
+        wal_path = Path(f"{index_path}-wal")
+        shm_path = Path(f"{index_path}-shm")
+        assert wal_path.is_file()
+        assert shm_path.is_file()
+        _assert_private_path(wal_path)
+        _assert_private_path(shm_path)
+        assert SemanticArchive(index_path).search("updated")
+    finally:
+        connection.close()
+
+
+def test_unprivate_directory_rejects_new_index_before_chunk_write(tmp_path):
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    _make_directory_unsafe(directory)
+    index_path = directory / "derived.sqlite"
+
+    with pytest.raises(PermissionError, match="private"):
+        archive = SemanticArchive(index_path)
+        archive.upsert(ArchiveChunk("fixture:1", "chunk:1", "sensitive synthetic fixture"))
+
+    assert not index_path.exists()
+
+
+def test_permission_change_fails_closed_before_existing_index_write(tmp_path):
+    index_path = tmp_path / "derived.sqlite"
+    archive = SemanticArchive(index_path)
+    _make_directory_unsafe(tmp_path)
+
+    with pytest.raises(PermissionError, match="private"):
+        archive.upsert(ArchiveChunk("fixture:1", "chunk:1", "sensitive synthetic fixture"))
+
+    if os.name == "nt":
+        _set_windows_acl(tmp_path, is_directory=True)
+    else:
+        tmp_path.chmod(0o700)
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM chunks").fetchone() == (0,)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL evidence is platform-specific")
+@pytest.mark.parametrize(
+    ("protected", "inheritance"),
+    [(False, "ObjectInherit"), (True, "")],
+)
+def test_unverifiable_windows_directory_acl_fails_before_index_creation(tmp_path, monkeypatch, protected, inheritance):
+    from localvault import clone_runtime_security
+
+    index_path = tmp_path / "derived.sqlite"
+    caller_sid = "S-1-5-21-1000-1000-1000-1000"
+
+    def unverifiable_acl(paths):
+        rows = []
+        for candidate in map(Path, paths):
+            is_directory = candidate == tmp_path
+            exists = is_directory or candidate.exists()
+            rows.append({
+                "caller_sid": caller_sid,
+                "exists": exists,
+                "is_directory": is_directory,
+                "owner_sid": caller_sid if exists else None,
+                "protected": protected,
+                "reparse": False,
+                "rules": [{"sid": caller_sid, "allow": True, "inheritance": inheritance}] if exists else [],
+            })
+        return rows
+
+    monkeypatch.setattr(clone_runtime_security, "_query_acl_facts", unverifiable_acl)
+
+    with pytest.raises(PermissionError, match="ACL"):
+        SemanticArchive(index_path)
+
+    assert not index_path.exists()

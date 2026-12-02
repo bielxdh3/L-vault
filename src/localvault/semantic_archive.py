@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from typing import Iterable, Iterator, Mapping, Sequence
 
 
@@ -26,6 +27,7 @@ _MAX_CHUNK_ID = 256
 _MAX_TEXT_CHARS = 100_000
 _MAX_METADATA_BYTES = 8192
 _TOKEN = re.compile(r"\w+", re.UNICODE)
+_SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,18 +51,164 @@ class SearchResult:
     evidence: str
 
 
+def _sidecar_paths(index_path: Path) -> tuple[Path, ...]:
+    return tuple(Path(f"{index_path}{suffix}") for suffix in _SQLITE_SIDECARS)
+
+
+def _secure_posix_file(path: Path, *, create: bool = False) -> None:
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise PermissionError("semantic index storage file is missing")
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise PermissionError("semantic index storage path changed during creation") from exc
+        try:
+            os.fchmod(descriptor, 0o600)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                raise PermissionError("semantic index storage file is not privately owned")
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                raise PermissionError("semantic index storage file permissions are not private")
+        finally:
+            os.close(descriptor)
+        return
+
+    if not stat.S_ISREG(original.st_mode) or original.st_uid != os.geteuid() or original.st_nlink != 1:
+        raise PermissionError("semantic index storage path is not a private regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise PermissionError("semantic index storage file could not be verified") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not os.path.samestat(original, info) or not stat.S_ISREG(info.st_mode):
+            raise PermissionError("semantic index storage path changed during verification")
+        if info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise PermissionError("semantic index storage file is not privately owned")
+        os.fchmod(descriptor, 0o600)
+        info = os.fstat(descriptor)
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise PermissionError("semantic index storage file permissions are not private")
+    finally:
+        os.close(descriptor)
+
+
+def _verify_posix_storage(index_path: Path, *, create: bool) -> None:
+    try:
+        directory = index_path.parent.lstat()
+    except OSError as exc:
+        raise PermissionError("semantic index parent directory could not be verified") from exc
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid():
+        raise PermissionError("semantic index parent directory is not privately owned")
+    mode = stat.S_IMODE(directory.st_mode)
+    if mode & 0o077 or mode & 0o700 != 0o700:
+        raise PermissionError("semantic index parent directory permissions are not private")
+
+    _secure_posix_file(index_path, create=create)
+    for sidecar in _sidecar_paths(index_path):
+        if sidecar.exists() or sidecar.is_symlink():
+            _secure_posix_file(sidecar)
+
+
+def _verify_windows_storage(index_path: Path, *, create: bool) -> None:
+    from .clone_runtime_security import (
+        ADMINISTRATORS_SID,
+        CREATOR_OWNER_SID,
+        OWNER_RIGHTS_SID,
+        SYSTEM_SID,
+        _is_inherit_only,
+        _query_acl_facts,
+    )
+
+    paths = (index_path.parent, index_path, *_sidecar_paths(index_path))
+
+    def verify_rows(rows: list[dict[str, object]], *, allow_missing_index: bool) -> None:
+        if len(rows) != len(paths):
+            raise PermissionError("semantic index Windows ACL evidence is incomplete")
+        caller_sid = str(rows[0].get("caller_sid", ""))
+        if not caller_sid:
+            raise PermissionError("semantic index Windows ACL owner could not be identified")
+        allowed = {caller_sid, SYSTEM_SID, ADMINISTRATORS_SID, OWNER_RIGHTS_SID}
+        for offset, row in enumerate(rows):
+            exists = row.get("exists") is True
+            if not exists:
+                if offset == 1 and not allow_missing_index:
+                    raise PermissionError("semantic index file is missing")
+                continue
+            if row.get("reparse") is True:
+                raise PermissionError("semantic index storage path contains a reparse point")
+            if row.get("is_directory") is not (offset == 0):
+                raise PermissionError("semantic index storage path has an unexpected file type")
+            if offset == 0 and row.get("protected") is not True:
+                raise PermissionError("semantic index parent ACL inherits unverified permissions")
+            if row.get("caller_sid") != caller_sid or row.get("owner_sid") != caller_sid:
+                raise PermissionError("semantic index storage path is not owned by the current user")
+            rules = row.get("rules")
+            if not isinstance(rules, list) or not rules:
+                raise PermissionError("semantic index Windows ACL could not be read")
+            current_user_access = False
+            current_user_file_inheritance = False
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    raise PermissionError("semantic index Windows ACL entry could not be read")
+                if not rule.get("allow"):
+                    continue
+                sid = str(rule.get("sid", ""))
+                if sid == caller_sid:
+                    current_user_access = True
+                    if offset == 0 and "objectinherit" in str(rule.get("inheritance", "")).casefold():
+                        current_user_file_inheritance = True
+                if sid in allowed:
+                    continue
+                if offset == 0 and sid == CREATOR_OWNER_SID and _is_inherit_only(rule):
+                    continue
+                raise PermissionError("semantic index storage ACL is not private; another principal has access")
+            if not current_user_access:
+                raise PermissionError("semantic index current-user ACL access could not be verified")
+            if offset == 0 and not current_user_file_inheritance:
+                raise PermissionError("semantic index parent ACL file inheritance could not be verified")
+
+    try:
+        rows = _query_acl_facts(list(paths))
+        verify_rows(rows, allow_missing_index=create)
+        if rows[1].get("exists") is not True:
+            descriptor = os.open(index_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(descriptor)
+            rows = _query_acl_facts(list(paths))
+            verify_rows(rows, allow_missing_index=False)
+    except PermissionError:
+        raise
+    except Exception as exc:
+        raise PermissionError("semantic index Windows ACL could not be verified") from exc
+
+
+def _verify_private_storage(index_path: Path, *, create: bool = False) -> None:
+    if os.name == "posix":
+        _verify_posix_storage(index_path, create=create)
+    elif os.name == "nt":
+        _verify_windows_storage(index_path, create=create)
+    else:
+        raise PermissionError("semantic index private storage is unsupported on this platform")
+
+
 class SemanticArchive:
-    """Store and search derived chunks in the explicitly supplied SQLite file."""
+    """Store derived chunks in an explicitly supplied, privately permissioned SQLite file."""
 
     def __init__(self, index_path: str | os.PathLike[str]):
         raw_path = os.fspath(index_path)
         if not raw_path or raw_path == ":memory:":
             raise ValueError("a dedicated index-file path is required")
         self._index_path = Path(raw_path)
+        _verify_private_storage(self._index_path, create=True)
         self._initialize()
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
+        _verify_private_storage(self._index_path)
         conn = sqlite3.connect(self._index_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
