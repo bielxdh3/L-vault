@@ -97,6 +97,30 @@ def test_recovery_report_keeps_injected_restore_item_failure_actionable(monkeypa
     )
 
 
+def test_recovery_report_fails_overall_when_verification_fails_after_restore(monkeypatch):
+    def fail_verification(_p, destination):
+        assert destination.is_dir()
+        assert any(path.is_file() for path in destination.rglob("*"))
+        return [{
+            "file_class": "photo",
+            "item_path": "synthetic-photo.jpg",
+            "error": "synthetic post-restore verification mismatch",
+        }]
+
+    monkeypatch.setattr("localvault.recovery._restore_match_failures", fail_verification)
+
+    result = run_recovery_test()
+
+    assert result["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
+    assert result["stages"]["restore"]["status"] == "passed"
+    assert result["stages"]["restore"]["copied"] == result["stages"]["restore"]["selected"] > 0
+    assert result["stages"]["restore"]["errors"] == 0
+    assert result["stages"]["verification"]["status"] == "failed"
+    assert result["status"] == "failed"
+    assert result["restore_drill_passed"] is False
+    assert result["restore"]["status"] == "restore_drill_failed"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows short-name alias behavior only applies on Windows")
 def test_recovery_index_containment_accepts_short_names_without_widening_root(tmp_path: Path):
     import ctypes

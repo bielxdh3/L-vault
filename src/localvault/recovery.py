@@ -130,6 +130,7 @@ def run_recovery_test() -> dict[str, object]:
         else:
             stages["verification"] = {"status": "not_run", "reason": "Restore stage did not produce a result."}
 
+    restore_drill_passed = stages["restore"]["status"] == "passed" and stages["verification"]["status"] == "passed"
     visible_failures = failures[:RECOVERY_FAILURE_LIMIT]
     stage_statuses = [stages[name]["status"] for name in ("ingestion", "integrity", "restore", "verification")]
     return {
@@ -138,7 +139,7 @@ def run_recovery_test() -> dict[str, object]:
         "started_at_utc": started_at,
         "finished_at_utc": utc_now(),
         "integrity_verified": stages["integrity"]["status"] == "passed",
-        "restore_drill_passed": stages["restore"]["status"] == "passed" and stages["verification"]["status"] == "passed",
+        "restore_drill_passed": restore_drill_passed,
         "stages": {name: stages[name] for name in ("ingestion", "integrity", "restore", "verification")},
         "integrity": {
             "status": "integrity_verified" if stages["integrity"]["status"] == "passed" else "integrity_failed",
@@ -146,7 +147,7 @@ def run_recovery_test() -> dict[str, object]:
             "errors": verify_report.failed_count,
         },
         "restore": {
-            "status": "restore_drill_passed" if stages["restore"]["status"] == "passed" else "restore_drill_failed",
+            "status": "restore_drill_passed" if restore_drill_passed else "restore_drill_failed",
             "selected": restore_result.public()["counts"]["selected"] if restore_result else 0,
             "copied": restore_result.public()["counts"]["copied"] if restore_result else 0,
             "bytes": restore_result.public()["counts"]["bytes"] if restore_result else 0,
