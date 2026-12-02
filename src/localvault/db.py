@@ -25,6 +25,19 @@ CREATE TABLE IF NOT EXISTS files (
   original_path TEXT, media_type TEXT, mime_type TEXT, size INTEGER NOT NULL DEFAULT 0,
   created_at TEXT, modified_at TEXT, source TEXT, first_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS import_manifests (
+  run_id INTEGER PRIMARY KEY REFERENCES backup_runs(id),
+  payload TEXT NOT NULL,
+  sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS import_run_objects (
+  run_id INTEGER NOT NULL REFERENCES backup_runs(id),
+  file_id INTEGER NOT NULL REFERENCES files(id),
+  sha256 TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  source_type TEXT,
+  PRIMARY KEY(run_id, file_id)
+);
 CREATE TABLE IF NOT EXISTS gmail_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, gmail_id TEXT UNIQUE, thread_id TEXT,
   message_id_header TEXT, subject TEXT, sender TEXT, recipients TEXT, cc TEXT, bcc TEXT,
@@ -223,7 +236,8 @@ def init_db(db_path: Path) -> None:
 
 def upsert_file(conn: sqlite3.Connection, *, sha256: str, path: Path, original_path: Path | None = None,
                 media_type: str | None = None, mime_type: str | None = None, size: int = 0,
-                created_at: str | None = None, modified_at: str | None = None, source: str | None = None) -> int:
+                created_at: str | None = None, modified_at: str | None = None, source: str | None = None,
+                run_id: int | None = None) -> int:
     conn.execute(
         """
         INSERT INTO files (sha256,path,original_path,media_type,mime_type,size,created_at,modified_at,source)
@@ -233,7 +247,22 @@ def upsert_file(conn: sqlite3.Connection, *, sha256: str, path: Path, original_p
         """,
         (sha256, str(path), str(original_path) if original_path else None, media_type, mime_type, size, created_at, modified_at, source),
     )
-    return int(conn.execute("SELECT id FROM files WHERE path=?", (str(path),)).fetchone()["id"])
+    file_id = int(conn.execute("SELECT id FROM files WHERE path=?", (str(path),)).fetchone()["id"])
+    associate_import_object(conn, run_id, file_id, sha256=sha256, size=size, source_type=source)
+    return file_id
+
+
+def associate_import_object(conn: sqlite3.Connection, run_id: int | None, file_id: int, *,
+                            sha256: str, size: int, source_type: str | None) -> None:
+    if run_id is None:
+        return
+    conn.execute(
+        """INSERT INTO import_run_objects (run_id,file_id,sha256,size,source_type)
+        VALUES (?,?,?,?,?)
+        ON CONFLICT(run_id,file_id) DO UPDATE SET
+        sha256=excluded.sha256,size=excluded.size,source_type=excluded.source_type""",
+        (run_id, file_id, sha256, size, source_type),
+    )
 
 
 def scalar(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> Any:

@@ -9,6 +9,7 @@ from typing import Any
 
 from . import db
 from .backup_manifest import CatalogIdentity, ManifestObject, catalog_snapshot, seal_manifest
+from .import_manifest import store_import_manifest
 from .utils import utc_now, write_json
 
 
@@ -28,6 +29,8 @@ class RunReport:
     report_path: str | None = None
     run_id: int | None = None
     manifest_evidence: dict[str, Any] | None = None
+    import_manifest_evidence: dict[str, Any] | None = None
+    _import_manifest_enabled: bool = field(default=False, init=False, repr=False)
     _manifest_objects: list[ManifestObject] | None = field(default=None, init=False, repr=False)
     _manifest_catalog: list[CatalogIdentity] | None = field(default=None, init=False, repr=False)
 
@@ -60,7 +63,9 @@ def finish_run(database: Path, reports_dir: Path, report: RunReport, status: str
                           if not item.name.startswith("_")})
 
     candidate = report.mode == "daily_backup" and report.status == "ok" and report._manifest_objects is not None
-    if not candidate:
+    capture_import = report._import_manifest_enabled and report.run_id is not None
+    write_after_database = candidate or capture_import
+    if not write_after_database:
         write_report()
     with db.connect(database) as conn:
         if candidate:
@@ -81,7 +86,10 @@ def finish_run(database: Path, reports_dir: Path, report: RunReport, status: str
         if candidate and report.status == "ok":
             assert report.run_id is not None and report._manifest_objects is not None
             seal_manifest(conn, report.run_id, report.started_at, report.finished_at, report._manifest_objects)
-        if candidate:
+        if capture_import:
+            assert report.run_id is not None
+            report.import_manifest_evidence = store_import_manifest(conn, report.run_id)
+        if write_after_database:
             write_report()
     return report
 
