@@ -131,7 +131,6 @@ def _replica(replica: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]
     if status != "completed":
         return _result("replica", "unknown", evidence_source, None, "replica_status_unrecognized", evidence)
     if replica.get("schema_version") == 2:
-        # PR #38's adapter exposes schema_version but not manifest_verification.status.
         return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_missing", evidence)
     timestamp = replica.get("finished_at") or replica.get("timestamp")
     if timestamp is None:

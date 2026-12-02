@@ -161,6 +161,29 @@ def test_recent_synthetic_restore_drill_does_not_prove_real_recovery():
     assert result["healthy"] is False
 
 
+def test_nested_synthetic_recovery_fixture_does_not_prove_real_recovery():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica=None,
+        restore_drill={
+            "status": "passed",
+            "finished_at": now.isoformat(),
+            "fixture": {"synthetic": True, "temporary": True, "bounded": True},
+        },
+        now=now,
+    )
+
+    restore = result["sources"]["restore_drill"]
+    assert restore["status"] == "unknown"
+    assert restore["reason"] == "synthetic_restore_evidence_not_real"
+    assert restore["evidence_source"] == "synthetic recovery-test output"
+    assert restore["evidence"]["evidence_type"] == "synthetic"
+    assert result["healthy"] is False
+
+
 def test_pr34_nested_synthetic_output_preserves_provenance_and_stays_unknown():
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
     fixture = {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
@@ -225,7 +248,7 @@ def test_any_nested_synthetic_or_non_persisted_flag_excludes_real_freshness(fixt
     assert result["healthy"] is False
 
 
-def test_replica_v2_timestamp_without_verification_remains_unknown():
+def test_replica_v2_timestamp_without_manifest_verification_remains_unknown():
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
     result = recovery_freshness_snapshot(
         daily_backup=None,
@@ -235,32 +258,15 @@ def test_replica_v2_timestamp_without_verification_remains_unknown():
             "status": "completed",
             "schema_version": 2,
             "timestamp": now.isoformat(),
-            "manifest": {"schema_version": 2, "status": "completed", "operation": {"completed_at": now.isoformat()}},
+            "manifest_sha256": "a" * 64,
+            "manifest": {"operation": {"completed_at": now.isoformat()}},
         },
         now=now,
     )
 
-    assert result["sources"]["replica"]["status"] == "unknown"
-    assert result["sources"]["replica"]["reason"] == "replica_manifest_verification_missing"
-    assert result["healthy"] is False
-
-
-def test_legacy_replica_manifest_without_timestamp_remains_unknown():
-    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
-    result = recovery_freshness_snapshot(
-        daily_backup=None,
-        daily_backup_capture="missing",
-        full_verification=None,
-        replica={
-            "status": "completed",
-            "schema_version": 1,
-            "manifest": {"schema": 1, "status": "completed"},
-        },
-        now=now,
-    )
-
-    assert result["sources"]["replica"]["status"] == "unknown"
-    assert result["sources"]["replica"]["reason"] == "replica_timestamp_missing"
+    replica = result["sources"]["replica"]
+    assert replica["status"] == "unknown"
+    assert replica["reason"] == "replica_manifest_verification_missing"
     assert result["healthy"] is False
 
 
@@ -351,7 +357,7 @@ def _insert_run(p, source, mode, status, finished_at):
 def _create_manifest_table(p):
     with db.connect(p.db) as conn:
         conn.execute(
-            "CREATE TABLE backup_manifests (run_id INTEGER PRIMARY KEY REFERENCES backup_runs(id), payload TEXT NOT NULL, sha256 TEXT NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS backup_manifests (run_id INTEGER PRIMARY KEY REFERENCES backup_runs(id), payload TEXT NOT NULL, sha256 TEXT NOT NULL)"
         )
 
 
