@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 from . import db
 from .config import VaultPaths
+from .replica import MANIFEST_NAME as REPLICA_MANIFEST_NAME, verify_replica_manifest
 from .utils import atomic_write_text, copy_preserve, sha256_file
 
 
@@ -56,9 +57,10 @@ class RestorePlan:
     media_type: str
     conflict: str
     items: list[RestoreItem] = field(default_factory=list)
+    source_manifest: dict[str, Any] | None = None
 
     def public(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema": 1,
             "status": "planned",
             "media_type": self.media_type,
@@ -66,6 +68,9 @@ class RestorePlan:
             "items": [item.public(self.destination_root) for item in self.items[:MAX_ITEMS]],
             "counts": {"selected": len(self.items), "errors": sum(item.status == "error" for item in self.items)},
         }
+        if self.source_manifest:
+            payload["source_manifest"] = self.source_manifest
+        return payload
 
 
 @dataclass
@@ -93,6 +98,8 @@ class RestoreResult:
             "counts": counts,
             "errors": [item.error[:240] for item in items if item.error][:MAX_ITEMS],
         }
+        if self.plan.source_manifest:
+            payload["source_manifest"] = self.plan.source_manifest
         if include_items:
             payload["items"] = [item.public(self.plan.destination_root) for item in items]
         return payload
@@ -109,6 +116,16 @@ def plan_restore(
     _validate_options(media_type, limit, conflict)
     vault_root = (p.root / "vault").resolve()
     destination_root = _validate_destination(destination, vault_root)
+    source_manifest = None
+    if (p.root / REPLICA_MANIFEST_NAME).is_file():
+        evidence = verify_replica_manifest(p.root)
+        if evidence["status"] != "verified":
+            raise RestoreValidationError(f"Replica manifest verification failed: {evidence['status']}.")
+        source_manifest = {
+            "path": evidence["manifest_path"],
+            "manifest_sha256": evidence["manifest_sha256"],
+            "schema_version": evidence["schema_version"],
+        }
     if not p.db.is_file():
         raise RestoreValidationError("LocalVault index database is not available.")
     items: list[RestoreItem] = []
@@ -140,7 +157,7 @@ def plan_restore(
             items.append(RestoreItem(source, str(row["sha256"] or ""), target, int(row["size"] or 0), action=action, status="skipped" if action == "skip" else "planned"))
         except RestoreValidationError as exc:
             items.append(RestoreItem(source, str(row["sha256"] or ""), destination_root, int(row["size"] or 0), action="reject", status="error", error=str(exc)))
-    return RestorePlan(destination_root, media_type, conflict, items)
+    return RestorePlan(destination_root, media_type, conflict, items, source_manifest)
 
 
 def execute_restore(p: VaultPaths, plan: RestorePlan, *, dry_run: bool = False) -> RestoreResult:
@@ -148,6 +165,10 @@ def execute_restore(p: VaultPaths, plan: RestorePlan, *, dry_run: bool = False) 
     plan.destination_root = _validate_destination(plan.destination_root, vault_root)
     if dry_run:
         return RestoreResult(plan, "dry_run")
+    if plan.source_manifest:
+        evidence = verify_replica_manifest(p.root)
+        if evidence["status"] != "verified" or evidence["manifest_sha256"] != plan.source_manifest["manifest_sha256"]:
+            raise RestoreValidationError("Source replica manifest changed after restore planning or failed verification.")
     for item in plan.items:
         if item.status in {"error", "skipped"}:
             continue

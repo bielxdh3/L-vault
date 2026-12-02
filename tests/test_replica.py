@@ -11,8 +11,10 @@ from localvault import db
 from localvault.cli import app
 from localvault.config import ensure_directories, paths
 from localvault.locks import BackupLock
-from localvault.replica import ReplicaValidationError, execute_replica, plan_replica, replica_status
+from localvault.replica import MANIFEST_NAME, ReplicaValidationError, execute_replica, plan_replica, replica_status, verify_replica_manifest
 from localvault.restore import execute_restore, plan_restore
+from localvault.reports import RunReport
+from localvault.verify import verify_vault
 
 
 runner = CliRunner()
@@ -24,6 +26,8 @@ def test_replica_fresh_incremental_changed_and_db_snapshot(tmp_path: Path):
 
     first = execute_replica(p, plan_replica(p, destination))
     assert first.status == "completed"
+    first_manifest_path = first.manifest_path
+    first_digest = first.manifest_sha256
     assert (destination / "vault" / "photos" / "one.bin").read_bytes() == b"one"
     assert (destination / "config" / "config.yaml").exists()
     with sqlite3.connect(destination / "db" / "localvault.sqlite") as conn:
@@ -33,16 +37,118 @@ def test_replica_fresh_incremental_changed_and_db_snapshot(tmp_path: Path):
     second = execute_replica(p, plan_replica(p, destination))
     assert second.status == "completed"
     assert second.public()["counts"]["skipped"] >= 3
+    second_manifest = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert first_manifest_path.is_file()
+    assert second_manifest["previous_manifest_sha256"] == first_digest
+    assert second.manifest_path != first_manifest_path
     source.write_bytes(b"changed")
     third = execute_replica(p, plan_replica(p, destination))
     assert third.public()["counts"]["copied"] >= 1
     assert (destination / "vault" / "photos" / "one.bin").read_bytes() == b"changed"
 
 
+def test_completed_replica_writes_versioned_manifest_and_detects_object_tampering(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+
+    result = execute_replica(p, plan_replica(p, destination))
+
+    pointer = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
+    manifest_path = destination / pointer["manifest_file"]
+    assert result.manifest_path == manifest_path
+    assert pointer["schema"] == 2
+    assert pointer["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == 2
+    assert manifest["operation"]["type"] == "replica"
+    assert manifest["operation"]["source_type"] == "localvault_vault"
+    assert manifest["operation"]["started_at"] <= manifest["operation"]["completed_at"]
+    assert manifest["previous_manifest_sha256"] is None
+    assert all({"object_id", "path", "size", "sha256", "source_type"} <= item.keys() for item in manifest["items"])
+    assert b'"one"' not in manifest_path.read_bytes()
+
+    before = verify_replica_manifest(destination)
+    assert before["status"] == "verified"
+    assert before["schema_version"] == 2
+    assert before["manifest_sha256"] == pointer["manifest_sha256"]
+    assert before["mismatches"] == []
+
+    target = destination / "vault" / "photos" / "one.bin"
+    target.write_bytes(b"substituted")
+    first = verify_replica_manifest(destination)
+    second = verify_replica_manifest(destination)
+    assert first["status"] == "mismatch"
+    assert first["mismatches"] == second["mismatches"] == [
+        {
+            "code": "sha256_mismatch",
+            "path": "vault/photos/one.bin",
+            "expected": hashlib.sha256(b"one").hexdigest(),
+            "actual": hashlib.sha256(b"substituted").hexdigest(),
+        },
+        {"code": "size_mismatch", "path": "vault/photos/one.bin", "expected": "3", "actual": "11"},
+    ]
+
+    target.unlink()
+    missing = verify_replica_manifest(destination)
+    assert missing["status"] == "mismatch"
+    assert missing["mismatches"] == [{"code": "missing_or_unsafe", "path": "vault/photos/one.bin"}]
+
+
+def test_replica_manifest_verification_does_not_read_sqlite_catalog(monkeypatch, tmp_path: Path):
+    from localvault.config import paths
+
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    execute_replica(p, plan_replica(p, destination))
+    monkeypatch.setattr("localvault.verify.db.connect", lambda *_: (_ for _ in ()).throw(AssertionError("SQLite catalog used")))
+
+    report = verify_vault(paths(destination), RunReport(source="vault", mode="verify_full"))
+
+    assert report.imported_count >= 3
+    assert report.manifest_evidence["status"] == "verified"
+    assert report.manifest_evidence["manifest_sha256"] == json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))["manifest_sha256"]
+
+
+def test_schema_one_replica_manifest_remains_verifiable(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    execute_replica(p, plan_replica(p, destination))
+    current = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
+    legacy = {key: current[key] for key in ("status", "counts", "items", "errors")}
+    legacy["schema"] = 1
+    (destination / MANIFEST_NAME).write_text(json.dumps(legacy), encoding="utf-8")
+
+    result = verify_replica_manifest(destination)
+
+    assert result["status"] == "verified"
+    assert result["schema_version"] == 1
+    assert result["mismatches"] == []
+
+
+def test_replica_manifest_chain_detects_removed_prior_version(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    first = execute_replica(p, plan_replica(p, destination))
+    second = execute_replica(p, plan_replica(p, destination))
+
+    assert json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))["previous_manifest_sha256"] == first.manifest_sha256
+    assert verify_replica_manifest(destination)["status"] == "verified"
+
+    first.manifest_path.unlink()
+    result = verify_replica_manifest(destination)
+
+    assert result["status"] == "mismatch"
+    assert result["mismatches"] == [{
+        "code": "manifest_chain_missing",
+        "path": first.manifest_path.relative_to(destination).as_posix(),
+    }]
+
+
 def test_replica_preserves_target_when_source_disappears_and_marks_stale(tmp_path: Path):
     p, source = _fixture(tmp_path)
     destination = tmp_path / "replica"
     execute_replica(p, plan_replica(p, destination))
+    original_pointer = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
     source.unlink()
 
     plan = plan_replica(p, destination)
@@ -51,6 +157,9 @@ def test_replica_preserves_target_when_source_disappears_and_marks_stale(tmp_pat
     result = execute_replica(p, plan)
 
     assert result.status == "stale"
+    assert result.manifest_path is None
+    assert json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))["manifest_sha256"] == original_pointer["manifest_sha256"]
+    assert verify_replica_manifest(destination)["status"] == "verified"
     assert (destination / "vault" / "photos" / "one.bin").read_bytes() == b"one"
 
 
@@ -61,6 +170,9 @@ def test_replica_interruption_leaves_no_final_partial_and_rerun_succeeds(monkeyp
     monkeypatch.setattr("localvault.replica.copy_preserve", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("interrupted")))
     result = execute_replica(p, plan_replica(p, destination))
     assert result.status == "incomplete"
+    assert result.manifest_path is None
+    assert not (destination / MANIFEST_NAME).exists()
+    assert not (destination / ".localvault_manifests").exists()
     assert not (destination / "vault" / "photos" / "one.bin").exists()
     assert list(destination.parent.glob(".localvault_replica_staging_*"))
 
@@ -116,19 +228,33 @@ def test_replica_excludes_secret_config_and_logs(tmp_path: Path):
     assert not any(name in "/".join(paths_in_plan) for name in ("auth.json", "gmail_token.json", "google_oauth_client_secret.json", "private.log"))
 
 
-def test_replica_stale_manifest_and_restore_fixture(tmp_path: Path):
+def test_replica_versioned_manifest_and_restore_fixture(tmp_path: Path):
     p, _ = _fixture(tmp_path)
     destination = tmp_path / "replica"
     first = execute_replica(p, plan_replica(p, destination))
-    manifest = json.loads(first.manifest_path.read_text(encoding="utf-8"))
-    manifest["status"] = "incomplete"
-    first.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert first.manifest_path.is_file()
     assert replica_status(p)["status"] == "not_configured"
 
     restore_destination = tmp_path / "restored"
     result = execute_restore(paths(destination), plan_restore(paths(destination), restore_destination))
     assert result.status == "completed"
     assert (restore_destination / "photos" / "one.bin").read_bytes() == b"one"
+    restore_manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert restore_manifest["source_manifest"]["manifest_sha256"] == json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))["manifest_sha256"]
+
+
+def test_restore_rejects_source_manifest_changed_after_planning(tmp_path: Path):
+    from localvault.restore import RestoreValidationError
+
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    execute_replica(p, plan_replica(p, destination))
+    restore_plan = plan_restore(paths(destination), tmp_path / "restored")
+    pointer = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
+    (destination / pointer["manifest_file"]).write_bytes(b"changed")
+
+    with pytest.raises(RestoreValidationError, match="manifest"):
+        execute_restore(paths(destination), restore_plan)
 
 
 def test_health_reports_configured_replica_only_after_manifest(tmp_path: Path):

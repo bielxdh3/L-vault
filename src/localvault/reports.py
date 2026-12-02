@@ -27,6 +27,7 @@ class RunReport:
     errors: list[dict[str, str]] = field(default_factory=list)
     report_path: str | None = None
     run_id: int | None = None
+    manifest_evidence: dict[str, Any] | None = None
     _manifest_objects: list[ManifestObject] | None = field(default=None, init=False, repr=False)
     _manifest_catalog: list[CatalogIdentity] | None = field(default=None, init=False, repr=False)
 
