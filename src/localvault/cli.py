@@ -16,6 +16,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, db
+from .backup_manifest import verify_manifest
 from .config import DEFAULT_ROOT, ensure_config, ensure_directories, load_config, paths
 from .auth import auth_path, load_auth, set_password
 from .auto_takeout import auto_takeout as run_auto_takeout
@@ -340,9 +341,23 @@ def daily_backup(root: Path = root_option(), dry_run: bool = dry_option()):
         ingest_photos_takeout(p, report, dry_run=dry_run)
         ingest_gmail_takeout(p, report, dry_run=dry_run)
         build_duplicate_report(p, report, dry_run=dry_run)
-        verify_vault(p, report, dry_run=False, sample_limit=None)
+        verify_vault(p, report, dry_run=False, sample_limit=None, capture_manifest=not dry_run)
     report = run_manual_report(root, "localvault", "daily_backup", dry_run, True, work)
     finish_cli_command(report)
+
+
+@app.command("verify-backup-manifest")
+def verify_backup_manifest(
+    run_id: int = typer.Argument(..., min=1, max=2**63 - 1),
+    root: Path = root_option(),
+    sha256: Optional[str] = typer.Option(None, "--sha256", help="Independently recorded manifest SHA-256."),
+):
+    """Verify sealed daily-backup evidence without changing catalog records or objects."""
+    p = paths(root)
+    result = verify_manifest(p.db, p.root, run_id, sha256)
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    if result["status"] != "ok":
+        raise typer.Exit(1)
 
 
 @app.command("rename-gmail-files")
