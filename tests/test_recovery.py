@@ -27,6 +27,43 @@ from localvault.verify import verify_vault
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def isolate_recovery_json(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(recovery, "RECOVERY_EVIDENCE_DIR", tmp_path / "recovery-evidence", raising=False)
+
+
+def test_recovery_test_persists_each_result_as_atomic_synthetic_json(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    replaced = []
+    original_replace = os.replace
+
+    def record_replace(source, destination):
+        if Path(destination).parent == evidence_dir:
+            replaced.append(Path(destination))
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", record_replace)
+
+    first = run_recovery_test(sample_size=1)
+    second = run_recovery_test(sample_size=1)
+
+    assert first.get("synthetic_status") == second.get("synthetic_status") == "synthetic_passed"
+    first_id = first["evidence"]["run_id"]
+    second_id = second["evidence"]["run_id"]
+    assert first_id != second_id
+    first_path = evidence_dir / f"recovery-{first_id}.json"
+    second_path = evidence_dir / f"recovery-{second_id}.json"
+    assert json.loads(first_path.read_text(encoding="utf-8")) == first
+    assert json.loads(second_path.read_text(encoding="utf-8")) == second
+    assert first["evidence"] == {
+        "format": "json",
+        "synthetic": True,
+        "persisted": True,
+        "run_id": first_id,
+    }
+    assert replaced == [first_path, second_path]
+
+
 def test_recovery_command_distinguishes_integrity_and_restore_status():
     result = runner.invoke(app, ["recovery-test"])
 
@@ -64,7 +101,10 @@ def test_recovery_sample_policy_is_reproducible_and_verifies_only_requested_size
     assert first["selected_sample"]["items"] == second["selected_sample"]["items"]
     assert first["stages"]["restore"]["selected"] == 2
     assert first["stages"]["verification"]["checked"] == 2
-    assert first["evidence"] == {"format": "returned_json", "synthetic": True, "persisted": False}
+    assert first["synthetic_status"] == "synthetic_passed"
+    assert first["evidence"]["format"] == "json"
+    assert first["evidence"]["synthetic"] is True
+    assert first["evidence"]["persisted"] is True
 
 
 @pytest.mark.parametrize("sample_size", [0, -1, 1001, True, 1.5, "2"])

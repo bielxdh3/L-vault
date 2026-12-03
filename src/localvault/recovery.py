@@ -5,6 +5,7 @@ import email.policy
 import json
 import os
 import tempfile
+import uuid
 from email.message import EmailMessage
 from pathlib import Path
 from zipfile import ZipFile
@@ -15,12 +16,13 @@ from .gmail_takeout import ingest_gmail_takeout
 from .photos import ingest_photos_takeout
 from .reports import RunReport
 from .restore import MAX_ITEMS, execute_restore, plan_restore
-from .utils import sha256_file, utc_now
+from .utils import atomic_write_text, sha256_file, utc_now
 from .verify import verify_vault
 
 
 RECOVERY_SAMPLE_LIMIT = MAX_ITEMS
 RECOVERY_FAILURE_LIMIT = 20
+RECOVERY_EVIDENCE_DIR = Path.home() / ".localvault" / "recovery-tests"
 
 
 def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, object]:
@@ -28,6 +30,7 @@ def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, obj
     if type(sample_size) is not int or not 1 <= sample_size <= RECOVERY_SAMPLE_LIMIT:
         raise ValueError(f"sample_size must be an integer between 1 and {RECOVERY_SAMPLE_LIMIT}.")
 
+    run_id = uuid.uuid4().hex
     started_at = utc_now()
     failures: list[dict[str, str]] = []
     stages: dict[str, dict[str, object]] = {}
@@ -138,9 +141,10 @@ def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, obj
     restore_drill_passed = stages["restore"]["status"] == "passed" and stages["verification"]["status"] == "passed"
     visible_failures = failures[:RECOVERY_FAILURE_LIMIT]
     stage_statuses = [stages[name]["status"] for name in ("ingestion", "integrity", "restore", "verification")]
-    return {
+    result = {
         "schema": 2,
         "status": "passed" if stage_statuses == ["passed"] * 4 and not failures else "failed",
+        "synthetic_status": "synthetic_passed" if stage_statuses == ["passed"] * 4 and not failures else "synthetic_failed",
         "started_at_utc": started_at,
         "finished_at_utc": utc_now(),
         "integrity_verified": stages["integrity"]["status"] == "passed",
@@ -159,10 +163,13 @@ def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, obj
         },
         "selected_sample": selected_sample,
         "fixture": {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False},
-        "evidence": {"format": "returned_json", "synthetic": True, "persisted": False},
+        "evidence": {"format": "json", "synthetic": True, "persisted": True, "run_id": run_id},
         "failures": visible_failures,
         "errors": [f"{item['stage']}: {item['error']}" for item in visible_failures[:5]],
     }
+    report_path = RECOVERY_EVIDENCE_DIR / f"recovery-{run_id}.json"
+    atomic_write_text(report_path, json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return result
 
 
 def _record_failure(
