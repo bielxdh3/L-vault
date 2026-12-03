@@ -125,6 +125,15 @@ def test_schema_one_replica_manifest_remains_verifiable(tmp_path: Path):
     assert result["mismatches"] == []
 
 
+def test_invalid_utf8_replica_manifest_pointer_returns_incomplete(tmp_path: Path):
+    (tmp_path / MANIFEST_NAME).write_bytes(b"\xff")
+
+    result = verify_replica_manifest(tmp_path)
+
+    assert result["status"] == "incomplete"
+    assert result["mismatches"] == [{"code": "operation_incomplete", "path": MANIFEST_NAME}]
+
+
 def test_replica_manifest_chain_detects_removed_prior_version(tmp_path: Path):
     p, _ = _fixture(tmp_path)
     destination = tmp_path / "replica"
