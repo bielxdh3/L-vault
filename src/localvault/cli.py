@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import typer
-import click
 import uvicorn
 from rich.console import Console
 from rich.table import Table
@@ -540,6 +539,13 @@ def restore_command(
         raise typer.Exit(1)
 
 
+def _parse_recovery_frequency(value: str) -> str:
+    if value not in RECOVERY_FREQUENCIES:
+        choices = ", ".join(sorted(RECOVERY_FREQUENCIES))
+        raise typer.BadParameter(f"Invalid frequency {value!r}; choose one of {choices}.")
+    return value
+
+
 @app.command("recovery-test")
 def recovery_test_command(
     sample_size: int = typer.Option(
@@ -552,7 +558,7 @@ def recovery_test_command(
     frequency: Optional[str] = typer.Option(
         None,
         "--frequency",
-        click_type=click.Choice(sorted(RECOVERY_FREQUENCIES)),
+        parser=_parse_recovery_frequency,
         help="Opt in to a minimum interval since the previous synthetic drill.",
     ),
 ):
