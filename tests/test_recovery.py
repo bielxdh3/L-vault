@@ -144,6 +144,33 @@ def test_recovery_test_cleans_up_temporary_restored_destination(monkeypatch):
     assert not destinations[0].exists()
 
 
+def test_recovery_evidence_is_persisted_before_temporary_fixture_cleanup(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    original_temporary_directory = recovery.tempfile.TemporaryDirectory
+    cleanup_observations = []
+
+    class ObserveTemporaryDirectory:
+        def __init__(self, *args, **kwargs):
+            self.directory = original_temporary_directory(*args, **kwargs)
+            self.path = None
+
+        def __enter__(self):
+            self.path = self.directory.__enter__()
+            return self.path
+
+        def __exit__(self, *args):
+            reports = list(evidence_dir.glob("recovery-*.json"))
+            cleanup_observations.append((Path(self.path).exists(), bool(reports)))
+            return self.directory.__exit__(*args)
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", ObserveTemporaryDirectory)
+
+    result = run_recovery_test(sample_size=1)
+
+    assert result["status"] == "passed"
+    assert cleanup_observations == [(True, True)]
+
+
 def test_recovery_report_keeps_injected_ingestion_failure_actionable(monkeypatch):
     def fail_ingestion(*_args, **_kwargs):
         raise OSError("synthetic ingestion interruption")
