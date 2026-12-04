@@ -173,6 +173,160 @@ def test_failed_rebuild_rolls_back_and_reset_only_clears_the_index(tmp_path):
         assert conn.execute("SELECT value FROM source_rows WHERE id='one'").fetchone() == ("unchanged",)
 
 
+def _create_v1_archive(index_path: Path, *, source_ref: str, text: str) -> None:
+    with sqlite3.connect(index_path) as connection:
+        connection.execute("PRAGMA application_id = 0x4C564958")
+        connection.execute("PRAGMA user_version = 1")
+        connection.execute(
+            "CREATE TABLE chunks ("
+            "source_ref TEXT NOT NULL, chunk_id TEXT NOT NULL, text TEXT NOT NULL, "
+            "metadata TEXT NOT NULL, embedding TEXT, PRIMARY KEY (source_ref, chunk_id))"
+        )
+        connection.execute("CREATE TABLE archive_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        connection.execute(
+            "INSERT INTO chunks (source_ref, chunk_id, text, metadata, embedding) VALUES (?, ?, ?, '{}', NULL)",
+            (source_ref, "chunk:1", text),
+        )
+
+
+def test_v1_archive_resumes_staged_rebuild_after_interruption(tmp_path, monkeypatch):
+    from localvault import semantic_archive
+
+    monkeypatch.setattr(semantic_archive, "_REBUILD_BATCH_SIZE", 2, raising=False)
+    index_path = tmp_path / "derived.sqlite"
+    _create_v1_archive(index_path, source_ref="old:1", text="preserved complete index")
+    archive = SemanticArchive(index_path)
+    chunks = [ArchiveChunk(f"new:{number}", "chunk:1", f"resumable item {number}") for number in range(5)]
+
+    def interrupted_input():
+        yield chunks[0]
+        yield chunks[1]
+        yield chunks[2]
+        raise RuntimeError("synthetic interruption after one checkpoint")
+
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        archive.rebuild(interrupted_input())
+
+    reopened = SemanticArchive(index_path)
+    assert [item.source_ref for item in reopened.search("preserved")] == ["old:1"]
+    assert reopened.search("resumable") == []
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM chunks").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone() == (2,)
+        assert connection.execute("SELECT value FROM rebuild_state WHERE key='processed_count'").fetchone() == ("2",)
+
+    reopened.rebuild(chunks)
+
+    assert reopened.search("preserved") == []
+    assert len(reopened.search("resumable")) == 5
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM chunks").fetchone() == (5,)
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_state").fetchone() == (0,)
+
+
+def test_rebuild_prefix_mismatch_discards_only_checkpoint_and_keeps_complete_index(tmp_path, monkeypatch):
+    from localvault import semantic_archive
+
+    monkeypatch.setattr(semantic_archive, "_REBUILD_BATCH_SIZE", 2, raising=False)
+    index_path = tmp_path / "derived.sqlite"
+    archive = SemanticArchive(index_path)
+    archive.upsert(ArchiveChunk("old:1", "chunk:1", "preserved complete index"))
+    original = [ArchiveChunk(f"new:{number}", "chunk:1", f"original item {number}") for number in range(3)]
+
+    def interrupted_input():
+        yield original[0]
+        yield original[1]
+        raise RuntimeError("synthetic interruption after one checkpoint")
+
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        archive.rebuild(interrupted_input())
+
+    changed = [ArchiveChunk("new:changed", "chunk:1", "changed prefix item"), *original[1:]]
+    with pytest.raises(ValueError, match="checkpoint input changed"):
+        archive.rebuild(changed)
+
+    assert [item.source_ref for item in archive.search("preserved")] == ["old:1"]
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM chunks").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_state").fetchone() == (0,)
+
+    archive.rebuild(changed)
+    assert archive.search("preserved") == []
+    assert [item.source_ref for item in archive.search("changed prefix")] == ["new:changed"]
+
+
+def test_incremental_write_discards_pending_checkpoint_without_losing_complete_rows(tmp_path, monkeypatch):
+    from localvault import semantic_archive
+
+    monkeypatch.setattr(semantic_archive, "_REBUILD_BATCH_SIZE", 2, raising=False)
+    index_path = tmp_path / "derived.sqlite"
+    archive = SemanticArchive(index_path)
+    archive.upsert(ArchiveChunk("old:1", "chunk:1", "preserved complete index"))
+    chunks = [ArchiveChunk(f"new:{number}", "chunk:1", f"staged item {number}") for number in range(3)]
+
+    def interrupted_input():
+        yield chunks[0]
+        yield chunks[1]
+        raise RuntimeError("synthetic interruption after one checkpoint")
+
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        archive.rebuild(interrupted_input())
+
+    archive.upsert(ArchiveChunk("incremental:1", "chunk:1", "independent update"))
+
+    assert [item.source_ref for item in archive.search("preserved")] == ["old:1"]
+    assert [item.source_ref for item in archive.search("independent")] == ["incremental:1"]
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_state").fetchone() == (0,)
+
+
+def test_failed_rebuild_publication_keeps_previous_index_and_checkpoint(tmp_path, monkeypatch):
+    from localvault import semantic_archive
+
+    monkeypatch.setattr(semantic_archive, "_REBUILD_BATCH_SIZE", 2, raising=False)
+    index_path = tmp_path / "derived.sqlite"
+    archive = SemanticArchive(index_path)
+    archive.upsert(ArchiveChunk("old:1", "chunk:1", "preserved complete index"))
+    chunks = [
+        ArchiveChunk(f"new:{number}", "chunk:1", f"vector publication item {number}", embedding=[1.0, 0.0])
+        for number in range(3)
+    ]
+
+    def interrupted_input():
+        yield chunks[0]
+        yield chunks[1]
+        raise RuntimeError("synthetic interruption after one checkpoint")
+
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        archive.rebuild(interrupted_input())
+
+    with sqlite3.connect(index_path) as connection:
+        connection.execute(
+            "CREATE TRIGGER reject_rebuild_publish BEFORE INSERT ON archive_state "
+            "WHEN NEW.key = 'vector_dimension' "
+            "BEGIN SELECT RAISE(ABORT, 'injected publish failure'); END"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="injected publish failure"):
+        archive.rebuild(chunks)
+
+    assert [item.source_ref for item in archive.search("preserved")] == ["old:1"]
+    assert archive.search("publication") == []
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM chunks").fetchone() == (1,)
+        assert connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone() == (3,)
+        assert connection.execute("SELECT value FROM rebuild_state WHERE key='processed_count'").fetchone() == ("3",)
+        connection.execute("DROP TRIGGER reject_rebuild_publish")
+
+    archive.rebuild(chunks)
+
+    assert archive.search("preserved") == []
+    assert len(archive.search("publication")) == 3
+
+
 def test_vectors_reject_non_finite_values_and_dimension_changes(tmp_path):
     archive = SemanticArchive(tmp_path / "derived.sqlite")
     with pytest.raises(ValueError, match="finite"):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
@@ -19,13 +20,15 @@ from typing import Iterable, Iterator, Mapping, Sequence
 
 
 _APPLICATION_ID = 0x4C564958
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _MAX_TOP_K = 50
 _MAX_VECTOR_DIMENSION = 4096
 _MAX_SOURCE_REF = 1024
 _MAX_CHUNK_ID = 256
 _MAX_TEXT_CHARS = 100_000
 _MAX_METADATA_BYTES = 8192
+_REBUILD_BATCH_SIZE = 64
+_EMPTY_REBUILD_DIGEST = hashlib.sha256(b"").hexdigest()
 _TOKEN = re.compile(r"\w+", re.UNICODE)
 _SQLITE_SIDECARS = ("-journal", "-wal", "-shm")
 
@@ -457,6 +460,16 @@ class SemanticArchive:
         finally:
             conn.close()
 
+    @staticmethod
+    def _create_rebuild_tables(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE rebuild_chunks ("
+            "source_ref TEXT NOT NULL, chunk_id TEXT NOT NULL, text TEXT NOT NULL, "
+            "metadata TEXT NOT NULL, embedding TEXT, "
+            "PRIMARY KEY (source_ref, chunk_id))"
+        )
+        conn.execute("CREATE TABLE rebuild_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
     def _initialize(self) -> None:
         with self._connection() as conn:
             app_id = conn.execute("PRAGMA application_id").fetchone()[0]
@@ -469,7 +482,6 @@ class SemanticArchive:
             }
             if app_id == 0 and version == 0 and not tables:
                 conn.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
-                conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 conn.execute(
                     "CREATE TABLE chunks ("
                     "source_ref TEXT NOT NULL, chunk_id TEXT NOT NULL, text TEXT NOT NULL, "
@@ -479,9 +491,16 @@ class SemanticArchive:
                 conn.execute(
                     "CREATE TABLE archive_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
-            elif app_id != _APPLICATION_ID or version != _SCHEMA_VERSION:
+                self._create_rebuild_tables(conn)
+                conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            elif app_id != _APPLICATION_ID:
                 raise ValueError("index path is not an initialized semantic archive")
-            elif tables != {"chunks", "archive_state"}:
+            elif version == 1 and tables == {"chunks", "archive_state"}:
+                self._create_rebuild_tables(conn)
+                conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            elif version != _SCHEMA_VERSION or tables != {
+                "chunks", "archive_state", "rebuild_chunks", "rebuild_state"
+            }:
                 raise ValueError("semantic archive schema is incomplete or unexpected")
 
     @staticmethod
@@ -550,8 +569,9 @@ class SemanticArchive:
         return source_ref, chunk_id, chunk.text, metadata_json, vector
 
     @staticmethod
-    def _dimension(conn: sqlite3.Connection) -> int | None:
-        row = conn.execute("SELECT value FROM archive_state WHERE key = 'vector_dimension'").fetchone()
+    def _dimension(conn: sqlite3.Connection, *, staging: bool = False) -> int | None:
+        state_table = "rebuild_state" if staging else "archive_state"
+        row = conn.execute(f"SELECT value FROM {state_table} WHERE key = 'vector_dimension'").fetchone()
         if row is None:
             return None
         try:
@@ -563,42 +583,175 @@ class SemanticArchive:
         return value
 
     @classmethod
-    def _store_chunk(cls, conn: sqlite3.Connection, row: tuple[str, str, str, str, tuple[float, ...] | None]) -> None:
+    def _store_chunk(
+        cls,
+        conn: sqlite3.Connection,
+        row: tuple[str, str, str, str, tuple[float, ...] | None],
+        *,
+        staging: bool = False,
+    ) -> None:
         source_ref, chunk_id, text, metadata_json, vector = row
-        dimension = cls._dimension(conn)
+        chunks_table = "rebuild_chunks" if staging else "chunks"
+        state_table = "rebuild_state" if staging else "archive_state"
+        dimension = cls._dimension(conn, staging=staging)
         if vector is not None:
             if dimension is not None and dimension != len(vector):
                 raise ValueError("embedding dimension does not match this index")
             if dimension is None:
                 conn.execute(
-                    "INSERT INTO archive_state (key, value) VALUES ('vector_dimension', ?)",
+                    f"INSERT INTO {state_table} (key, value) VALUES ('vector_dimension', ?)",
                     (str(len(vector)),),
                 )
         conn.execute(
-            "INSERT INTO chunks (source_ref, chunk_id, text, metadata, embedding) VALUES (?, ?, ?, ?, ?) "
+            f"INSERT INTO {chunks_table} (source_ref, chunk_id, text, metadata, embedding) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT (source_ref, chunk_id) DO UPDATE SET "
             "text=excluded.text, metadata=excluded.metadata, embedding=excluded.embedding",
             (source_ref, chunk_id, text, metadata_json,
              json.dumps(vector, separators=(",", ":"), allow_nan=False) if vector is not None else None),
         )
         if vector is None:
-            cls._clear_unused_dimension(conn)
+            cls._clear_unused_dimension(conn, staging=staging)
 
     @staticmethod
-    def _clear_unused_dimension(conn: sqlite3.Connection) -> None:
-        if conn.execute("SELECT 1 FROM chunks WHERE embedding IS NOT NULL LIMIT 1").fetchone() is None:
-            conn.execute("DELETE FROM archive_state WHERE key = 'vector_dimension'")
+    def _clear_unused_dimension(conn: sqlite3.Connection, *, staging: bool = False) -> None:
+        chunks_table = "rebuild_chunks" if staging else "chunks"
+        state_table = "rebuild_state" if staging else "archive_state"
+        if conn.execute(f"SELECT 1 FROM {chunks_table} WHERE embedding IS NOT NULL LIMIT 1").fetchone() is None:
+            conn.execute(f"DELETE FROM {state_table} WHERE key = 'vector_dimension'")
+
+    @staticmethod
+    def _rebuild_checkpoint(conn: sqlite3.Connection) -> tuple[int, str, bool]:
+        state = dict(conn.execute("SELECT key, value FROM rebuild_state"))
+        if not state:
+            return 0, _EMPTY_REBUILD_DIGEST, False
+        if set(state) - {"processed_count", "prefix_digest", "vector_dimension"}:
+            raise ValueError("semantic rebuild checkpoint is malformed")
+        if "processed_count" not in state or "prefix_digest" not in state:
+            raise ValueError("semantic rebuild checkpoint is malformed")
+        try:
+            processed_count = int(state["processed_count"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("semantic rebuild checkpoint is malformed") from exc
+        prefix_digest = state["prefix_digest"]
+        if processed_count < 0 or not re.fullmatch(r"[0-9a-f]{64}", prefix_digest):
+            raise ValueError("semantic rebuild checkpoint is malformed")
+        return processed_count, prefix_digest, True
+
+    @staticmethod
+    def _fingerprint_row(
+        digest: str,
+        row: tuple[str, str, str, str, tuple[float, ...] | None],
+    ) -> str:
+        payload = json.dumps(row, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        previous = bytes.fromhex(digest)
+        return hashlib.sha256(previous + len(payload).to_bytes(8, "big") + payload).hexdigest()
+
+    @staticmethod
+    def _clear_rebuild_state(conn: sqlite3.Connection) -> None:
+        conn.execute("DELETE FROM rebuild_state")
+
+    def _clear_stale_rebuild_chunks(self) -> None:
+        while True:
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if self._rebuild_checkpoint(conn)[2]:
+                    return
+                deleted = conn.execute(
+                    "DELETE FROM rebuild_chunks WHERE rowid IN "
+                    "(SELECT rowid FROM rebuild_chunks LIMIT ?)",
+                    (_REBUILD_BATCH_SIZE,),
+                ).rowcount
+            if deleted == 0:
+                return
+
+    @classmethod
+    def _require_checkpoint(
+        cls,
+        conn: sqlite3.Connection,
+        expected: tuple[int, str, bool],
+    ) -> None:
+        if cls._rebuild_checkpoint(conn) != expected:
+            raise RuntimeError("semantic rebuild checkpoint changed; retry the rebuild")
+
+    @staticmethod
+    def _write_rebuild_progress(conn: sqlite3.Connection, processed_count: int, digest: str) -> None:
+        conn.executemany(
+            "INSERT INTO rebuild_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+            (("processed_count", str(processed_count)), ("prefix_digest", digest)),
+        )
+
+    def _start_rebuild(self) -> tuple[int, str, bool]:
+        while True:
+            with self._connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                checkpoint = self._rebuild_checkpoint(conn)
+                if checkpoint[2]:
+                    return checkpoint
+                deleted = conn.execute(
+                    "DELETE FROM rebuild_chunks WHERE rowid IN "
+                    "(SELECT rowid FROM rebuild_chunks LIMIT ?)",
+                    (_REBUILD_BATCH_SIZE,),
+                ).rowcount
+                if deleted == 0:
+                    self._write_rebuild_progress(conn, 0, _EMPTY_REBUILD_DIGEST)
+                    return 0, _EMPTY_REBUILD_DIGEST, True
+
+    def _save_rebuild_batch(
+        self,
+        rows: list[tuple[str, str, str, str, tuple[float, ...] | None]],
+        processed_count: int,
+        digest: str,
+        expected: tuple[int, str, bool],
+    ) -> tuple[int, str, bool]:
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_checkpoint(conn, expected)
+            for row in rows:
+                self._store_chunk(conn, row, staging=True)
+            self._write_rebuild_progress(conn, processed_count, digest)
+        return processed_count, digest, True
+
+    def _discard_rebuild_checkpoint(self, expected: tuple[int, str, bool]) -> None:
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_checkpoint(conn, expected)
+            self._clear_rebuild_state(conn)
+        self._clear_stale_rebuild_chunks()
+
+    def _publish_rebuild(self, expected: tuple[int, str, bool]) -> None:
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_checkpoint(conn, expected)
+            dimension = self._dimension(conn, staging=True)
+            conn.execute("DELETE FROM chunks")
+            conn.execute(
+                "INSERT INTO chunks (source_ref, chunk_id, text, metadata, embedding) "
+                "SELECT source_ref, chunk_id, text, metadata, embedding FROM rebuild_chunks"
+            )
+            conn.execute("DELETE FROM archive_state")
+            if dimension is not None:
+                conn.execute(
+                    "INSERT INTO archive_state (key, value) VALUES ('vector_dimension', ?)",
+                    (str(dimension),),
+                )
+            self._clear_rebuild_state(conn)
 
     def upsert(self, chunk: ArchiveChunk) -> None:
         row = self._validated_chunk(chunk)
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._clear_rebuild_state(conn)
             self._store_chunk(conn, row)
+        self._clear_stale_rebuild_chunks()
 
     def delete(self, source_ref: str, chunk_id: str | None = None) -> int:
         source_ref = self._validate_ref(source_ref, "source_ref", _MAX_SOURCE_REF)
         if chunk_id is not None:
             chunk_id = self._validate_ref(chunk_id, "chunk_id", _MAX_CHUNK_ID)
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._clear_rebuild_state(conn)
             if chunk_id is None:
                 cursor = conn.execute("DELETE FROM chunks WHERE source_ref = ?", (source_ref,))
             else:
@@ -606,19 +759,54 @@ class SemanticArchive:
                     "DELETE FROM chunks WHERE source_ref = ? AND chunk_id = ?", (source_ref, chunk_id)
                 )
             self._clear_unused_dimension(conn)
-            return cursor.rowcount
+            deleted = cursor.rowcount
+        self._clear_stale_rebuild_chunks()
+        return deleted
 
     def reset(self) -> None:
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM chunks")
             conn.execute("DELETE FROM archive_state")
+            self._clear_rebuild_state(conn)
+        self._clear_stale_rebuild_chunks()
 
     def rebuild(self, chunks: Iterable[ArchiveChunk]) -> None:
-        with self._connection() as conn:
-            conn.execute("DELETE FROM chunks")
-            conn.execute("DELETE FROM archive_state")
-            for chunk in chunks:
-                self._store_chunk(conn, self._validated_chunk(chunk))
+        """Rebuild from a restartable stream, resuming when its saved prefix is unchanged."""
+        expected = self._start_rebuild()
+        saved_count, saved_digest, _ = expected
+        replayed = 0
+        digest = _EMPTY_REBUILD_DIGEST
+        processed_count = 0
+        batch: list[tuple[str, str, str, str, tuple[float, ...] | None]] = []
+
+        for chunk in chunks:
+            row = self._validated_chunk(chunk)
+            if replayed < saved_count:
+                replayed += 1
+                digest = self._fingerprint_row(digest, row)
+                if replayed == saved_count:
+                    if digest != saved_digest:
+                        self._discard_rebuild_checkpoint(expected)
+                        raise ValueError("semantic rebuild checkpoint input changed")
+                    processed_count = saved_count
+                    digest = saved_digest
+                continue
+
+            digest = self._fingerprint_row(digest, row)
+            processed_count += 1
+            batch.append(row)
+            if len(batch) == _REBUILD_BATCH_SIZE:
+                expected = self._save_rebuild_batch(batch, processed_count, digest, expected)
+                batch = []
+
+        if replayed < saved_count:
+            self._discard_rebuild_checkpoint(expected)
+            raise ValueError("semantic rebuild checkpoint input changed: source ended before saved prefix")
+        if batch:
+            expected = self._save_rebuild_batch(batch, processed_count, digest, expected)
+        self._publish_rebuild(expected)
+        self._clear_stale_rebuild_chunks()
 
     @staticmethod
     def _tokens(text: str) -> set[str]:
