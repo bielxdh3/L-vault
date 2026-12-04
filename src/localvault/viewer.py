@@ -8,6 +8,7 @@ import secrets
 import ssl
 import stat
 import time
+from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
 from pathlib import Path
@@ -20,6 +21,7 @@ from jinja2 import pass_context
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import db
+from .backup_score import evaluate_backup_score
 from .config import load_config, paths
 from .auth import SESSION_MAX_AGE, load_auth, verify_password
 from .control_panel import control_panel_data, start_background_command
@@ -319,6 +321,9 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     def dashboard(request: Request):
         data = dashboard_data(p)
         data["request"] = request
+        # No dashboard source records explicit failure domains or real restore-drill evidence yet.
+        data["resilience_score"] = evaluate_backup_score((), as_of=datetime.now(timezone.utc))
+        data["replica_evidence"] = replica_status(p)
         data["backup_choices"] = {
             "photos-ingest-takeout": "Importar Takeout/Fotos",
             "backup-gmail-api": "Somente Gmail",

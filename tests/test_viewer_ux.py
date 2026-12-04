@@ -58,3 +58,47 @@ def test_empty_states_are_explicit_and_get_does_not_start_backup(tmp_path: Path)
 
     assert client.get("/dashboard/backup-now", follow_redirects=False).status_code == 303
     assert list(p.logs.iterdir()) == []
+
+
+def test_dashboard_displays_advisory_score_unknowns_deductions_and_raw_replica_status(tmp_path: Path, monkeypatch):
+    client, _p = _client(tmp_path)
+    monkeypatch.setattr("localvault.viewer.replica_status", lambda _p: {"status": "completed", "configured": True})
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    for marker in (
+        "Resiliencia do backup",
+        "Pontuacao consultiva: 0 / 100",
+        "Topologia",
+        "0 / 30 pontos",
+        "Evidencia de backup",
+        "0 / 20 pontos",
+        "Evidencia de restauracao",
+        "0 / 50 pontos",
+        "Only 0 independent failure domain(s) are identified",
+        "Add or identify copies in separate physical failure domains",
+        "Restore-drill status is missing or unknown",
+        "Run and record a restore drill with an explicit passed or failed result",
+        "Manifesto da replica: completed",
+        "nao confirma ausencia de copias",
+    ):
+        assert marker in response.text
+
+
+def test_dashboard_does_not_count_a_synthetic_restore_run_as_real_restore_evidence(tmp_path: Path):
+    client, p = _client(tmp_path)
+    with db.connect(p.db) as conn:
+        conn.execute(
+            "INSERT INTO backup_runs (source,mode,started_at,finished_at,status) VALUES (?,?,?,?,?)",
+            ("synthetic", "recovery", "2026-12-04T00:00:00+00:00", "2026-12-04T00:00:00+00:00", "ok"),
+        )
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "synthetic - recovery - ok" in response.text
+    assert "Evidencia de restauracao" in response.text
+    assert "0 / 50 pontos" in response.text
+    assert "Restore-drill status is missing or unknown" in response.text
+    assert "Synthetic drills are not proof of real vault recovery." in response.text
