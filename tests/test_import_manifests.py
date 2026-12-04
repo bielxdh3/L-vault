@@ -1,12 +1,15 @@
+import base64
 import hashlib
 import json
 from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
+import yaml
 
 from localvault import db
-from localvault.cli import prepare
+from localvault.cli import prepare, run_with_report
+from localvault.gmail_api import backup_gmail_api
 from localvault.gmail_takeout import ingest_gmail_takeout
 from localvault.photos import ingest_photos_takeout
 from localvault.reports import RunReport, finish_run, start_run
@@ -148,6 +151,73 @@ def test_gmail_message_and_attachment_share_the_import_operation(tmp_path: Path)
     assert duplicate_manifest["status"] == "completed"
     assert duplicate_manifest["objects"] == []
     assert duplicate_manifest["counts"]["skipped_duplicates"] == 1
+
+
+def test_gmail_api_cli_run_links_message_and_attachment_to_its_manifest(monkeypatch, tmp_path: Path):
+    p = prepare(tmp_path / "vault")
+    (p.config / "config.yaml").write_text(yaml.safe_dump({
+        "gmail": {
+            "api_enabled": True,
+            "credentials_file": str(p.config / "credentials.json"),
+            "token_file": str(p.config / "token.json"),
+        }
+    }), encoding="utf-8")
+    message = EmailMessage()
+    message["Message-ID"] = "<manifest-api@example.invalid>"
+    message["Subject"] = "Synthetic API import"
+    message["From"] = "Sender <sender@example.invalid>"
+    message["To"] = "Receiver <receiver@example.invalid>"
+    message.set_content("Synthetic API message")
+    message.add_attachment(b"synthetic API attachment", maintype="application", subtype="octet-stream",
+                           filename="private-name.bin")
+    response = {
+        "raw": base64.urlsafe_b64encode(message.as_bytes()).decode("ascii"),
+        "internalDate": "1700000000000",
+        "threadId": "thread-1",
+        "labelIds": ["INBOX"],
+        "snippet": "Synthetic snippet",
+    }
+
+    class Request:
+        def __init__(self, body):
+            self.body = body
+
+        def execute(self):
+            return self.body
+
+    class Messages:
+        def list(self, **kwargs):
+            assert kwargs["userId"] == "me"
+            return Request({"messages": [{"id": "manifest-api"}]})
+
+        def get(self, **kwargs):
+            assert kwargs == {"userId": "me", "id": "manifest-api", "format": "raw"}
+            return Request(response)
+
+    class Users:
+        def messages(self):
+            return Messages()
+
+    class Service:
+        def users(self):
+            return Users()
+
+    monkeypatch.setattr("localvault.gmail_api._service", lambda credentials, token: Service())
+
+    report = run_with_report(p.root, "gmail", "api", backup_gmail_api)
+    manifest, payload, digest = _manifest(p, report.run_id)
+
+    assert report.status == "ok"
+    assert manifest["operation_id"] == report.run_id
+    assert manifest["status"] == "completed"
+    assert {obj["source_type"] for obj in manifest["objects"]} == {
+        "gmail_api", "gmail_api_attachment",
+    }
+    assert manifest["counts"]["captured_objects"] == 2
+    assert "private-name.bin" not in payload
+    assert "Synthetic API message" not in payload
+    assert hashlib.sha256(payload.encode("utf-8")).hexdigest() == digest
+    assert report.import_manifest_evidence["sha256"] == digest
 
 
 @pytest.mark.parametrize("cleanup_missing", [False, True], ids=["normal-delete", "missing-file-cleanup"])
