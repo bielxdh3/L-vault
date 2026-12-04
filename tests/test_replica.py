@@ -11,7 +11,15 @@ from localvault import db
 from localvault.cli import app
 from localvault.config import ensure_directories, paths
 from localvault.locks import BackupLock
-from localvault.replica import MANIFEST_NAME, ReplicaValidationError, execute_replica, plan_replica, replica_status, verify_replica_manifest
+from localvault.replica import (
+    MANIFEST_NAME,
+    VERIFICATION_CACHE_NAME,
+    ReplicaValidationError,
+    execute_replica,
+    plan_replica,
+    replica_status,
+    verify_replica_manifest,
+)
 from localvault.restore import execute_restore, plan_restore
 from localvault.reports import RunReport
 from localvault.verify import verify_vault
@@ -70,6 +78,8 @@ def test_replica_status_exposes_digest_bound_v2_verification_and_operation_time(
     assert status["manifest_pointer"] == MANIFEST_NAME
     assert status["manifest_path"] == pointer["manifest_file"]
     assert status["manifest"]["operation"]["completed_at"] == manifest["operation"]["completed_at"]
+    assert "manifest_verification" not in pointer
+    assert (p.config / VERIFICATION_CACHE_NAME).is_file()
 
 
 def test_replica_status_withholds_v2_manifest_time_when_object_verification_fails(tmp_path: Path):
@@ -83,7 +93,7 @@ def test_replica_status_withholds_v2_manifest_time_when_object_verification_fail
 
     (destination / "vault" / "photos" / "one.bin").write_bytes(b"tampered")
 
-    report = verify_vault(paths(destination), RunReport(source="vault", mode="verify_full"))
+    report = verify_vault(p, RunReport(source="vault", mode="verify_full"))
     status = replica_status(p)
 
     assert report.failed_count > 0
@@ -120,17 +130,17 @@ def test_replica_status_fails_closed_when_cached_evidence_digest_differs(tmp_pat
         encoding="utf-8",
     )
     execute_replica(p, plan_replica(p, destination))
-    pointer_path = destination / MANIFEST_NAME
-    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
-    pointer["manifest_verification"] = {
+    cache_path = p.config / VERIFICATION_CACHE_NAME
+    record = json.loads(cache_path.read_text(encoding="utf-8"))
+    record["verification"] = {
         "status": "verified",
         "schema_version": 2,
-        "manifest_path": pointer["manifest_file"],
+        "manifest_path": record["verification"]["manifest_path"],
         "manifest_sha256": "0" * 64,
         "checked_count": 1,
         "mismatches": [],
     }
-    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+    cache_path.write_text(json.dumps(record), encoding="utf-8")
 
     status = replica_status(p)
 
@@ -147,14 +157,13 @@ def test_replica_status_fails_closed_on_missing_or_malformed_cached_evidence(tmp
         encoding="utf-8",
     )
     execute_replica(p, plan_replica(p, destination))
-    pointer_path = destination / MANIFEST_NAME
-    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    cache_path = p.config / VERIFICATION_CACHE_NAME
     if evidence is None:
-        pointer.pop("manifest_verification")
-        pointer.pop("manifest_verification_at")
+        cache_path.unlink()
     else:
-        pointer["manifest_verification"] = evidence
-    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+        record = json.loads(cache_path.read_text(encoding="utf-8"))
+        record["verification"] = evidence
+        cache_path.write_text(json.dumps(record), encoding="utf-8")
 
     status = replica_status(p)
 
@@ -170,10 +179,10 @@ def test_replica_status_fails_closed_on_untrusted_verification_time(tmp_path: Pa
         encoding="utf-8",
     )
     execute_replica(p, plan_replica(p, destination))
-    pointer_path = destination / MANIFEST_NAME
-    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
-    pointer["manifest_verification_at"] = "untrusted"
-    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+    cache_path = p.config / VERIFICATION_CACHE_NAME
+    record = json.loads(cache_path.read_text(encoding="utf-8"))
+    record["verified_at"] = "untrusted"
+    cache_path.write_text(json.dumps(record), encoding="utf-8")
 
     status = replica_status(p)
 
