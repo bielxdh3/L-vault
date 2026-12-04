@@ -72,6 +72,26 @@ def test_one_good_copy_supplies_evidence_for_its_shared_failure_domain():
     assert "0 are unverified and 0 are unknown" in deductions["integrity_verification"].reason
 
 
+def test_reachability_action_targets_an_unknown_domain_not_a_duplicate_in_a_reachable_domain():
+    as_of = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    copies = (
+        BackupCopy("reachable", "disk-a", "disk", False, False, as_of, True, True),
+        BackupCopy("unreachable-duplicate", " DISK-A ", "disk", False, False, as_of, False, False),
+        BackupCopy("reachable", "cloud-b", "object-storage", True, True, as_of, True, True),
+        BackupCopy("unknown", "offsite-c", "object-storage", True, True, None, None, None),
+    )
+
+    result = evaluate_backup_score(copies, as_of=as_of)
+    deduction = next(item for item in result.deductions if item.factor == "reachability")
+
+    assert result.independent_copy_count == 3
+    assert result.backup_evidence.score == 13
+    assert "Only 2 of 3 target independent domains are reachable" in deduction.reason
+    assert "0 are unreachable and 1 are unknown" in deduction.reason
+    assert "unknown independent failure domain" in deduction.action.lower()
+    assert "reconnect" not in deduction.action.lower()
+
+
 def test_stale_unreachable_unverified_and_missing_evidence_are_deducted():
     as_of = datetime(2026, 12, 1, tzinfo=timezone.utc)
     copies = (
