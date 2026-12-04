@@ -643,7 +643,7 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                     pass
                 evidence.append({
                     "field": "message_date",
-                    "source": str(row["source"] or "gmail_index"),
+                    "source": "email_date_header",
                     "value": value,
                     "confidence": "medium",
                 })
@@ -685,6 +685,9 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
 
         page_size = 20
         timeline = project_timeline(candidates, page=page, page_size=page_size)
+        last_page = max(1, (timeline.total + page_size - 1) // page_size)
+        if page > last_page:
+            return RedirectResponse(f"/timeline?page={last_page}", status_code=303)
         return templates.TemplateResponse(
             request,
             "timeline.html",

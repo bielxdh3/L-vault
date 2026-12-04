@@ -47,7 +47,7 @@ def test_timeline_is_authenticated_and_renders_paged_items_with_timestamp_proven
     assert "Itens 1-20 de 21" in first.text
     assert "&lt;Synthetic message&gt;" in first.text
     assert "message_date" in first.text
-    assert "gmail_api" in first.text
+    assert "email_date_header" in first.text
     assert "2023-02-01T00:00:00+00:00" in first.text
     assert "google_metadata_date" in first.text
     assert "google_metadata" in first.text
@@ -65,3 +65,7 @@ def test_timeline_is_authenticated_and_renders_paged_items_with_timestamp_proven
     assert "photo-19.jpg" in last.text
     assert 'href="/timeline?page=1"' in last.text
     assert 'href="/timeline?page=3"' not in last.text
+
+    beyond_last_page = client.get("/timeline?page=999", follow_redirects=False)
+    assert beyond_last_page.status_code == 303
+    assert beyond_last_page.headers["location"] == "/timeline?page=2"
