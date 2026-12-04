@@ -9,7 +9,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from localvault import db
+from localvault import db, recovery
 from localvault.cli import app
 from localvault.config import ensure_directories
 from localvault.auto_takeout import auto_takeout
@@ -27,6 +27,43 @@ from localvault.verify import verify_vault
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def isolate_recovery_json(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(recovery, "RECOVERY_EVIDENCE_DIR", tmp_path / "recovery-evidence", raising=False)
+
+
+def test_recovery_test_persists_each_result_as_atomic_synthetic_json(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    replaced = []
+    original_replace = os.replace
+
+    def record_replace(source, destination):
+        if Path(destination).parent == evidence_dir:
+            replaced.append(Path(destination))
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", record_replace)
+
+    first = run_recovery_test(sample_size=1)
+    second = run_recovery_test(sample_size=1)
+
+    assert first.get("synthetic_status") == second.get("synthetic_status") == "synthetic_passed"
+    first_id = first["evidence"]["run_id"]
+    second_id = second["evidence"]["run_id"]
+    assert first_id != second_id
+    first_path = evidence_dir / f"recovery-{first_id}.json"
+    second_path = evidence_dir / f"recovery-{second_id}.json"
+    assert json.loads(first_path.read_text(encoding="utf-8")) == first
+    assert json.loads(second_path.read_text(encoding="utf-8")) == second
+    assert first["evidence"] == {
+        "format": "json",
+        "synthetic": True,
+        "persisted": True,
+        "run_id": first_id,
+    }
+    assert replaced == [first_path, second_path]
+
+
 def test_recovery_command_distinguishes_integrity_and_restore_status():
     result = runner.invoke(app, ["recovery-test"])
 
@@ -34,7 +71,7 @@ def test_recovery_command_distinguishes_integrity_and_restore_status():
     payload = json.loads(result.output)
     assert payload["integrity"]["status"] == "integrity_verified"
     assert payload["restore"]["status"] == "restore_drill_passed"
-    assert payload["fixture"] == {"synthetic": True, "temporary": True, "bounded": True}
+    assert payload["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
 
 
 def test_recovery_drill_is_repeatable_and_sources_are_synthetic():
@@ -43,6 +80,143 @@ def test_recovery_drill_is_repeatable_and_sources_are_synthetic():
 
     assert first["status"] == second["status"] == "passed"
     assert first["restore"]["copied"] == second["restore"]["copied"]
+    assert first["selected_sample"] == second["selected_sample"]
+    assert first["selected_sample"]["count"] == first["restore"]["selected"]
+    assert first["selected_sample"]["items"]
+    assert all(not Path(item["path"]).is_absolute() for item in first["selected_sample"]["items"])
+    assert set(first["stages"]) == {"ingestion", "integrity", "restore", "verification"}
+    assert all(stage["status"] == "passed" for stage in first["stages"].values())
+    assert first["started_at_utc"].endswith("+00:00")
+    assert first["finished_at_utc"].endswith("+00:00")
+
+
+def test_recovery_sample_policy_is_reproducible_and_verifies_only_requested_size():
+    first = run_recovery_test(sample_size=2)
+    second = run_recovery_test(sample_size=2)
+
+    assert first["status"] == second["status"] == "passed"
+    assert first["selected_sample"]["limit"] == 2
+    assert first["selected_sample"]["order"] == "vault index id ascending"
+    assert first["selected_sample"]["count"] == 2
+    assert first["selected_sample"]["items"] == second["selected_sample"]["items"]
+    assert first["stages"]["restore"]["selected"] == 2
+    assert first["stages"]["verification"]["checked"] == 2
+    assert first["synthetic_status"] == "synthetic_passed"
+    assert first["evidence"]["format"] == "json"
+    assert first["evidence"]["synthetic"] is True
+    assert first["evidence"]["persisted"] is True
+
+
+@pytest.mark.parametrize("sample_size", [0, -1, 1001, True, 1.5, "2"])
+def test_recovery_sample_size_rejects_invalid_values_before_fixture_work(monkeypatch, sample_size):
+    def reject_fixture_setup(*_args, **_kwargs):
+        pytest.fail("invalid sample size started fixture setup")
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_fixture_setup)
+
+    with pytest.raises(ValueError, match="sample_size"):
+        run_recovery_test(sample_size)
+
+
+def test_recovery_test_cli_exposes_sample_size():
+    result = runner.invoke(app, ["recovery-test", "--sample-size", "1"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["selected_sample"]["limit"] == 1
+    assert payload["stages"]["verification"]["checked"] == 1
+
+
+def test_recovery_test_cleans_up_temporary_restored_destination(monkeypatch):
+    destinations = []
+    original_plan_restore = recovery.plan_restore
+
+    def record_destination(p, destination, **options):
+        destinations.append(destination)
+        return original_plan_restore(p, destination, **options)
+
+    monkeypatch.setattr(recovery, "plan_restore", record_destination)
+
+    result = run_recovery_test(sample_size=1)
+
+    assert result["status"] == "passed"
+    assert len(destinations) == 1
+    assert not destinations[0].exists()
+
+
+def test_recovery_report_keeps_injected_ingestion_failure_actionable(monkeypatch):
+    def fail_ingestion(*_args, **_kwargs):
+        raise OSError("synthetic ingestion interruption")
+
+    monkeypatch.setattr("localvault.recovery.ingest_photos_takeout", fail_ingestion)
+
+    result = run_recovery_test()
+
+    assert result["status"] == "failed"
+    assert result["stages"]["ingestion"]["status"] == "failed"
+    assert any(
+        failure["stage"] == "ingestion"
+        and failure["file_class"] == "photo-ingestion"
+        and "synthetic ingestion interruption" in failure["error"]
+        for failure in result["failures"]
+    )
+
+
+def test_recovery_report_keeps_injected_restore_item_failure_actionable(monkeypatch):
+    from localvault import recovery
+
+    original_execute_restore = recovery.execute_restore
+
+    def fail_item(p, plan):
+        result = original_execute_restore(p, plan)
+        result.plan.items[0].status = "error"
+        result.plan.items[0].error = "synthetic restore item interruption"
+        result.status = "partial"
+        return result
+
+    monkeypatch.setattr(recovery, "execute_restore", fail_item)
+
+    result = run_recovery_test()
+
+    assert result["status"] == "failed"
+    assert result["stages"]["restore"]["status"] == "failed"
+    assert any(
+        failure["stage"] == "restore"
+        and failure["file_class"]
+        and "synthetic restore item interruption" in failure["error"]
+        for failure in result["failures"]
+    )
+
+
+def test_recovery_report_fails_overall_when_verification_fails_after_restore(monkeypatch):
+    def fail_verification(_p, destination, **_kwargs):
+        assert destination.is_dir()
+        assert any(path.is_file() for path in destination.rglob("*"))
+        return [{
+            "file_class": "photo",
+            "item_path": "synthetic-photo.jpg",
+            "error": "synthetic post-restore verification mismatch",
+        }]
+
+    monkeypatch.setattr("localvault.recovery._restore_match_failures", fail_verification)
+
+    result = run_recovery_test()
+
+    assert result["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
+    assert result["stages"]["restore"]["status"] == "passed"
+    assert result["stages"]["restore"]["copied"] == result["stages"]["restore"]["selected"] > 0
+    assert result["stages"]["restore"]["errors"] == 0
+    assert result["stages"]["verification"]["status"] == "failed"
+    assert result["stages"]["verification"]["errors"] == 1
+    assert result["failures"] == [{
+        "stage": "verification",
+        "file_class": "photo",
+        "item_path": "synthetic-photo.jpg",
+        "error": "synthetic post-restore verification mismatch",
+    }]
+    assert result["status"] == "failed"
+    assert result["restore_drill_passed"] is False
+    assert result["restore"]["status"] == "restore_drill_failed"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows short-name alias behavior only applies on Windows")

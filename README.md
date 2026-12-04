@@ -228,7 +228,7 @@ python -m localvault schedule-install --root <VAULT_ROOT>
 
 `auto-takeout` preserva as fontes por padrao (`safety.never_delete_sources: true`) e copia somente ZIPs validos; apenas `false` habilita move apos verificacao. Restore exige destino separado, conflitos sao `skip` por padrao e replica usa staging, promocao atomica, hash e nunca remove itens do destino por desaparecimento na origem.
 
-`health-check --json` fornece metricas limitadas de espaco, indice, crescimento, duplicatas, erros, locks, temporarios e execucoes. `recovery-test` usa somente dados sinteticos temporarios e nao representa clone fisico.
+`health-check --json` fornece metricas limitadas de espaco, indice, crescimento, duplicatas, erros, locks, temporarios e execucoes. `recovery-test` usa somente dados sinteticos temporarios e nao representa clone fisico: o JSON identifica `fixture.synthetic=true`, `fixture.real_backup=false`, timestamps UTC, a amostra deterministica limitada e os resultados separados de ingestao, integridade, restore e verificacao, incluindo falhas por etapa e classe de arquivo.
 
 ## Clone de dados do Windows
 
