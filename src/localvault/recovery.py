@@ -138,37 +138,37 @@ def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, obj
         else:
             stages["verification"] = {"status": "not_run", "reason": "Restore stage did not produce a result."}
 
-    restore_drill_passed = stages["restore"]["status"] == "passed" and stages["verification"]["status"] == "passed"
-    visible_failures = failures[:RECOVERY_FAILURE_LIMIT]
-    stage_statuses = [stages[name]["status"] for name in ("ingestion", "integrity", "restore", "verification")]
-    result = {
-        "schema": 2,
-        "status": "passed" if stage_statuses == ["passed"] * 4 and not failures else "failed",
-        "synthetic_status": "synthetic_passed" if stage_statuses == ["passed"] * 4 and not failures else "synthetic_failed",
-        "started_at_utc": started_at,
-        "finished_at_utc": utc_now(),
-        "integrity_verified": stages["integrity"]["status"] == "passed",
-        "restore_drill_passed": restore_drill_passed,
-        "stages": {name: stages[name] for name in ("ingestion", "integrity", "restore", "verification")},
-        "integrity": {
-            "status": "integrity_verified" if stages["integrity"]["status"] == "passed" else "integrity_failed",
-            "checked": verify_report.imported_count,
-            "errors": verify_report.failed_count,
-        },
-        "restore": {
-            "status": "restore_drill_passed" if restore_drill_passed else "restore_drill_failed",
-            "selected": restore_result.public()["counts"]["selected"] if restore_result else 0,
-            "copied": restore_result.public()["counts"]["copied"] if restore_result else 0,
-            "bytes": restore_result.public()["counts"]["bytes"] if restore_result else 0,
-        },
-        "selected_sample": selected_sample,
-        "fixture": {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False},
-        "evidence": {"format": "json", "synthetic": True, "persisted": True, "run_id": run_id},
-        "failures": visible_failures,
-        "errors": [f"{item['stage']}: {item['error']}" for item in visible_failures[:5]],
-    }
-    report_path = RECOVERY_EVIDENCE_DIR / f"recovery-{run_id}.json"
-    atomic_write_text(report_path, json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        restore_drill_passed = stages["restore"]["status"] == "passed" and stages["verification"]["status"] == "passed"
+        visible_failures = failures[:RECOVERY_FAILURE_LIMIT]
+        stage_statuses = [stages[name]["status"] for name in ("ingestion", "integrity", "restore", "verification")]
+        result = {
+            "schema": 2,
+            "status": "passed" if stage_statuses == ["passed"] * 4 and not failures else "failed",
+            "synthetic_status": "synthetic_passed" if stage_statuses == ["passed"] * 4 and not failures else "synthetic_failed",
+            "started_at_utc": started_at,
+            "finished_at_utc": utc_now(),
+            "integrity_verified": stages["integrity"]["status"] == "passed",
+            "restore_drill_passed": restore_drill_passed,
+            "stages": {name: stages[name] for name in ("ingestion", "integrity", "restore", "verification")},
+            "integrity": {
+                "status": "integrity_verified" if stages["integrity"]["status"] == "passed" else "integrity_failed",
+                "checked": verify_report.imported_count,
+                "errors": verify_report.failed_count,
+            },
+            "restore": {
+                "status": "restore_drill_passed" if restore_drill_passed else "restore_drill_failed",
+                "selected": restore_result.public()["counts"]["selected"] if restore_result else 0,
+                "copied": restore_result.public()["counts"]["copied"] if restore_result else 0,
+                "bytes": restore_result.public()["counts"]["bytes"] if restore_result else 0,
+            },
+            "selected_sample": selected_sample,
+            "fixture": {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False},
+            "evidence": {"format": "json", "synthetic": True, "persisted": True, "run_id": run_id},
+            "failures": visible_failures,
+            "errors": [f"{item['stage']}: {item['error']}" for item in visible_failures[:5]],
+        }
+        report_path = RECOVERY_EVIDENCE_DIR / f"recovery-{run_id}.json"
+        atomic_write_text(report_path, json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return result
 
 
