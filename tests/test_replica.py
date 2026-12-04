@@ -114,15 +114,46 @@ def test_schema_one_replica_manifest_remains_verifiable(tmp_path: Path):
     destination = tmp_path / "replica"
     execute_replica(p, plan_replica(p, destination))
     current = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
-    legacy = {key: current[key] for key in ("status", "counts", "items", "errors")}
-    legacy["schema"] = 1
+    legacy = {
+        "schema": 1,
+        "status": "completed",
+        "source": "vault",
+        "destination": str(destination),
+        "counts": current["counts"],
+        "stale": False,
+        "incomplete": False,
+        "items": [
+            {
+                "path": item["path"],
+                "category": item["source_type"],
+                "action": item["action"],
+                "status": "copied",
+                "size": item["size"],
+                "sha256": item["sha256"],
+            }
+            for item in current["items"]
+        ],
+        "errors": [],
+        "manifest": MANIFEST_NAME,
+    }
     (destination / MANIFEST_NAME).write_text(json.dumps(legacy), encoding="utf-8")
 
-    result = verify_replica_manifest(destination)
+    legacy_result = verify_replica_manifest(destination)
 
-    assert result["status"] == "verified"
-    assert result["schema_version"] == 1
-    assert result["mismatches"] == []
+    assert legacy_result["status"] == "verified"
+    assert legacy_result["schema_version"] == 1
+    assert legacy_result["mismatches"] == []
+
+    legacy_raw = json.dumps(legacy, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    legacy_digest = hashlib.sha256(legacy_raw).hexdigest()
+    upgraded = execute_replica(p, plan_replica(p, destination))
+    assert upgraded.status == "completed"
+
+    pointer = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert pointer["schema"] == 2
+    assert pointer["previous_manifest_sha256"] == legacy_digest
+    assert (destination / ".localvault_manifests" / f"{legacy_digest}.json").read_bytes() == legacy_raw
+    assert verify_replica_manifest(destination)["status"] == "verified"
 
 
 def test_invalid_utf8_replica_manifest_pointer_returns_incomplete(tmp_path: Path):
@@ -150,6 +181,53 @@ def test_replica_manifest_chain_detects_removed_prior_version(tmp_path: Path):
     assert result["mismatches"] == [{
         "code": "manifest_chain_missing",
         "path": first.manifest_path.relative_to(destination).as_posix(),
+    }]
+
+
+def test_replica_manifest_chain_detects_tampered_prior_version(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    first = execute_replica(p, plan_replica(p, destination))
+    execute_replica(p, plan_replica(p, destination))
+
+    original = first.manifest_path.read_bytes()
+    tampered = original.replace(b'"status":"completed"', b'"status":"tampered "')
+    assert tampered != original
+    first.manifest_path.write_bytes(tampered)
+
+    result = verify_replica_manifest(destination)
+
+    assert result["status"] == "mismatch"
+    assert result["mismatches"] == [{
+        "code": "manifest_chain_digest_mismatch",
+        "path": first.manifest_path.relative_to(destination).as_posix(),
+        "expected": first.manifest_sha256,
+        "actual": hashlib.sha256(tampered).hexdigest(),
+    }]
+
+
+def test_replica_manifest_chain_detects_substituted_prior_version(tmp_path: Path):
+    p, _ = _fixture(tmp_path / "source")
+    other, _ = _fixture(tmp_path / "other_source")
+    destination = tmp_path / "replica"
+    other_destination = tmp_path / "other_replica"
+    first = execute_replica(p, plan_replica(p, destination))
+    execute_replica(p, plan_replica(p, destination))
+    alternate = execute_replica(other, plan_replica(other, other_destination))
+    alternate_raw = alternate.manifest_path.read_bytes()
+    assert hashlib.sha256(alternate_raw).hexdigest() == alternate.manifest_sha256
+    assert alternate.manifest_sha256 != first.manifest_sha256
+
+    first.manifest_path.write_bytes(alternate_raw)
+
+    result = verify_replica_manifest(destination)
+
+    assert result["status"] == "mismatch"
+    assert result["mismatches"] == [{
+        "code": "manifest_chain_digest_mismatch",
+        "path": first.manifest_path.relative_to(destination).as_posix(),
+        "expected": first.manifest_sha256,
+        "actual": alternate.manifest_sha256,
     }]
 
 
