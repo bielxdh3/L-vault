@@ -8,6 +8,7 @@ import secrets
 import ssl
 import stat
 import time
+from datetime import datetime
 from email import policy
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
@@ -32,6 +33,13 @@ from .timeline_projection import project_timeline
 from .vault_index import cleanup_missing_index_entries, dashboard_data, delete_local_file_and_index, open_in_explorer, safe_vault_path
 
 PACKAGE_DIR = Path(__file__).parent
+
+
+def _normalize_exif_timestamp(value: str) -> str:
+    try:
+        return datetime.strptime(value, "%Y:%m:%d %H:%M:%S").date().isoformat()
+    except ValueError:
+        return value
 
 
 class TLSConfigurationError(ValueError):
@@ -661,15 +669,24 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             })
 
         for row in photos:
-            evidence = [
-                {"field": field, "source": source, "value": str(row[field]), "confidence": confidence}
-                for field, source, confidence in (
-                    ("google_metadata_date", "google_metadata", "high"),
-                    ("exif_date", "exif", "medium"),
-                    ("creation_date", "photo_index", "low"),
-                )
-                if row[field]
-            ]
+            evidence = []
+            for field, source, confidence in (
+                ("google_metadata_date", "google_metadata", "high"),
+                ("exif_date", "exif", "medium"),
+                ("creation_date", "photo_index", "low"),
+            ):
+                if not row[field]:
+                    continue
+                raw_value = str(row[field])
+                value = _normalize_exif_timestamp(raw_value)
+                if field == "creation_date" and value != raw_value:
+                    source, confidence = "exif", "medium"
+                evidence.append({
+                    "field": field,
+                    "source": source,
+                    "value": value,
+                    "confidence": confidence,
+                })
             media_type = str(row["media_type"] or "photo")
             candidates.append({
                 "source": "photos",

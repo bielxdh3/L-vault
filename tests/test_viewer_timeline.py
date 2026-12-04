@@ -31,13 +31,24 @@ def test_timeline_is_authenticated_and_renders_paged_items_with_timestamp_proven
         )
         for number in range(20):
             day = number + 2
+            if number == 0:
+                creation_date = "2023:01:01 12:00:00"
+                google_metadata_date = None
+                exif_date = None
+            elif number == 1:
+                creation_date = None
+                google_metadata_date = None
+                exif_date = "2023:01:02 12:00:00"
+            else:
+                creation_date = f"2023-02-{day:02}T12:00:00+00:00"
+                google_metadata_date = creation_date
+                exif_date = f"2023-01-{day:02}T12:00:00+00:00"
             conn.execute(
                 """INSERT INTO photo_items
                    (filename, path, media_type, creation_date, google_metadata_date, exif_date)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (f"photo-{number:02}.jpg", str(tmp_path / "private" / f"photo-{number:02}.jpg"), "photo",
-                 f"2023-02-{day:02}T12:00:00+00:00", f"2023-02-{day:02}T12:00:00+00:00",
-                 f"2023-01-{day:02}T12:00:00+00:00"),
+                 creation_date, google_metadata_date, exif_date),
             )
 
     first = client.get("/timeline")
@@ -52,6 +63,12 @@ def test_timeline_is_authenticated_and_renders_paged_items_with_timestamp_proven
     assert "google_metadata_date" in first.text
     assert "google_metadata" in first.text
     assert "high" in first.text
+    assert "2023-01-01" in first.text
+    assert "2023-01-02" in first.text
+    assert "creation_date" in first.text
+    assert "exif_date" in first.text
+    assert "exif" in first.text
+    assert "photo_index" not in first.text
     assert "Confiança" in first.text
     assert "Precisão" in first.text
     assert 'href="/gmail/1"' in first.text
