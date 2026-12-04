@@ -27,6 +27,8 @@ The component maxima are 30 topology points, 20 backup-evidence points, and 50 r
 - Failure domains must be supplied explicitly. The evaluator trims and case-folds domain labels for comparison, treats an empty label as unknown, and never infers a domain from a path.
 - Media labels are compared after trimming and case-folding. Missing media is not counted as a known type.
 - A missing or unknown freshness, reachability, integrity, or restore fact does not earn points. Copies without a known failure domain do not count toward independent-domain, freshness, reachability, or integrity totals.
+- Evidence for freshness, reachability, and integrity is aggregated per failure domain. A domain is fresh when any copy has a backup timestamp within the 30-day window; otherwise it is stale when it has a non-future timestamp, and unknown when it has no usable timestamp. A domain is reachable or verified when any copy is explicitly `True`, is unreachable or unverified only when every copy is explicitly `False`, and is otherwise unknown. A future backup timestamp is not usable evidence.
+- Deduction reasons count domains, not copies. To earn additional freshness, reachability, or integrity points, provide qualifying evidence in additional independent domains; another copy in a domain already counted does not add domain points. Use the stale, unreachable/unverified, and unknown counts in the reason to choose whether to run a new backup or check, reconnect a domain, or gather missing evidence.
 - The result retains the original copy facts, restore evidence, and `as_of` value; normalization is used only for scoring.
 
 ## Approach

@@ -24,6 +24,54 @@ def test_same_failure_domain_counts_once_and_independent_offsite_copy_improves_t
     assert same_domain.topology.score < with_offsite.topology.score
 
 
+def test_old_unreachable_duplicates_are_explained_once_per_failure_domain():
+    as_of = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    copies = (
+        BackupCopy("old", "disk-a", "disk", False, False, as_of - timedelta(days=31), False, False),
+        BackupCopy("old-duplicate", " DISK-A ", "disk", False, False, as_of - timedelta(days=45), False, False),
+        BackupCopy("unknown", "cloud-b", "object-storage", True, True, None, None, None),
+    )
+
+    result = evaluate_backup_score(copies, as_of=as_of)
+    deductions = {item.factor: item for item in result.deductions}
+
+    assert result.independent_copy_count == 2
+    assert result.backup_evidence.score == 0
+    assert "Only 0 of 3 target independent domains" in deductions["freshness"].reason
+    assert "1 are stale" in deductions["freshness"].reason
+    assert "1 are unknown" in deductions["freshness"].reason
+    assert "Only 0 of 3 target independent domains" in deductions["reachability"].reason
+    assert "1 are unreachable" in deductions["reachability"].reason
+    assert "1 are unknown" in deductions["reachability"].reason
+    assert "Only 0 of 3 target independent domains" in deductions["integrity_verification"].reason
+    assert "1 are unverified" in deductions["integrity_verification"].reason
+    assert "1 are unknown" in deductions["integrity_verification"].reason
+    assert "within 30 days" in deductions["freshness"].action
+    assert "successful reachability check" in deductions["reachability"].action
+    assert "integrity verification" in deductions["integrity_verification"].action
+    assert all(deductions[factor].action for factor in ("freshness", "reachability", "integrity_verification"))
+
+
+def test_one_good_copy_supplies_evidence_for_its_shared_failure_domain():
+    as_of = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    copies = (
+        BackupCopy("old-unavailable", "disk-a", "disk", False, False, as_of - timedelta(days=31), False, False),
+        BackupCopy("current-available", " DISK-A ", "disk", False, False, as_of, True, True),
+    )
+
+    result = evaluate_backup_score(copies, as_of=as_of)
+    deductions = {item.factor: item for item in result.deductions}
+
+    assert result.independent_copy_count == 1
+    assert result.backup_evidence.score == 7
+    assert "Only 1 of 3 target independent domains" in deductions["freshness"].reason
+    assert "0 are stale and 0 are unknown" in deductions["freshness"].reason
+    assert "Only 1 of 3 target independent domains" in deductions["reachability"].reason
+    assert "0 are unreachable and 0 are unknown" in deductions["reachability"].reason
+    assert "Only 1 of 3 target independent domains" in deductions["integrity_verification"].reason
+    assert "0 are unverified and 0 are unknown" in deductions["integrity_verification"].reason
+
+
 def test_stale_unreachable_unverified_and_missing_evidence_are_deducted():
     as_of = datetime(2026, 12, 1, tzinfo=timezone.utc)
     copies = (
