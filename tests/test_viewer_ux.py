@@ -1,10 +1,12 @@
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import yaml
 
 from localvault import db
 from localvault.auth import set_password
 from localvault.config import ensure_directories
+from localvault.replica import MANIFEST_NAME
 from localvault.viewer import create_app
 
 
@@ -84,6 +86,23 @@ def test_dashboard_displays_advisory_score_unknowns_deductions_and_raw_replica_s
         "nao confirma ausencia de copias",
     ):
         assert marker in response.text
+
+
+def test_dashboard_stays_available_with_invalid_utf8_replica_manifest(tmp_path: Path):
+    client, p = _client(tmp_path)
+    replica = p.root / "replica"
+    replica.mkdir()
+    (replica / MANIFEST_NAME).write_bytes(b"\xff")
+    (p.config / "config.yaml").write_text(
+        yaml.safe_dump({"replica": {"destination": str(replica)}}),
+        encoding="utf-8",
+    )
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "Resiliencia do backup" in response.text
+    assert "Manifesto da replica: incomplete" in response.text
 
 
 def test_dashboard_does_not_count_a_synthetic_restore_run_as_real_restore_evidence(tmp_path: Path):
