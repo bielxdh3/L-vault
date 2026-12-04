@@ -256,17 +256,64 @@ def replica_status(p: VaultPaths) -> dict[str, Any]:
     destination = configured_destination(p)
     if destination is None:
         return {"status": "not_configured"}
-    manifest = destination.expanduser() / MANIFEST_NAME
-    if not manifest.is_file():
+    destination = destination.expanduser()
+    pointer_path = destination / MANIFEST_NAME
+    if not pointer_path.is_file():
         return {"status": "unavailable", "configured": True}
-    data = _read_manifest(manifest)
-    return {
+    data = _read_manifest(pointer_path)
+    result = {
         "status": str(data.get("status", "stale")),
         "configured": True,
         "manifest": MANIFEST_NAME,
         "manifest_sha256": data.get("manifest_sha256"),
         "schema_version": data.get("schema", 1),
     }
+    if data.get("schema") != 2:
+        return result
+
+    verification = verify_replica_manifest(destination)
+    if verification["status"] == "verified" and verification["manifest_sha256"] == data.get("manifest_sha256"):
+        relative = verification["manifest_path"]
+        manifest_path = destination / relative
+        try:
+            if not _safe_manifest_file(relative):
+                raise ReplicaValidationError("Replica manifest path is invalid.")
+            _reject_links(manifest_path, "Replica manifest")
+            _validate_regular(manifest_path, "Replica manifest")
+            raw = manifest_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != verification["manifest_sha256"]:
+                raise ReplicaValidationError("Replica manifest changed after verification.")
+            manifest = json.loads(raw)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReplicaValidationError):
+            verification = {
+                **verification,
+                "status": "mismatch",
+                "mismatches": [*verification["mismatches"], {
+                    "code": "manifest_changed_after_verification",
+                    "path": str(relative),
+                }],
+            }
+        else:
+            operation = manifest.get("operation") if isinstance(manifest, dict) else None
+            completed_at = operation.get("completed_at") if isinstance(operation, dict) else None
+            result["manifest"] = {"operation": {"completed_at": completed_at}}
+            result["manifest_path"] = relative
+    elif verification["status"] == "verified":
+        verification = {
+            **verification,
+            "status": "mismatch",
+            "mismatches": [*verification["mismatches"], {
+                "code": "manifest_pointer_changed_during_status",
+                "path": MANIFEST_NAME,
+            }],
+        }
+
+    result["manifest_pointer"] = MANIFEST_NAME
+    result["manifest_verification"] = verification
+    if verification["status"] != "verified":
+        result["manifest"] = None
+        result.pop("manifest_path", None)
+    return result
 
 
 def verify_replica_manifest(destination_root: Path) -> dict[str, Any]:

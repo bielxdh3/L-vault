@@ -47,6 +47,47 @@ def test_replica_fresh_incremental_changed_and_db_snapshot(tmp_path: Path):
     assert (destination / "vault" / "photos" / "one.bin").read_bytes() == b"changed"
 
 
+def test_replica_status_exposes_digest_bound_v2_verification_and_operation_time(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    pointer = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
+    manifest_path = destination / pointer["manifest_file"]
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    verification = verify_replica_manifest(destination)
+    status = replica_status(p)
+
+    assert status["schema_version"] == 2
+    assert status["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    assert status["manifest_verification"] == verification
+    assert status["manifest_verification"]["manifest_sha256"] == status["manifest_sha256"]
+    assert status["manifest_pointer"] == MANIFEST_NAME
+    assert status["manifest_path"] == pointer["manifest_file"]
+    assert status["manifest"]["operation"]["completed_at"] == manifest["operation"]["completed_at"]
+
+
+def test_replica_status_withholds_v2_manifest_time_when_object_verification_fails(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    (destination / "vault" / "photos" / "one.bin").write_bytes(b"tampered")
+
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] == "mismatch"
+    assert status["manifest"] is None
+
+
 def test_completed_replica_writes_versioned_manifest_and_detects_object_tampering(tmp_path: Path):
     p, _ = _fixture(tmp_path)
     destination = tmp_path / "replica"
