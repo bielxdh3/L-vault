@@ -10,6 +10,7 @@ import stat
 import time
 from email import policy
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -27,6 +28,7 @@ from .clone_roles import PROTECTED_ROLE, SOURCE_ROLE, TARGET_ROLE
 from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider, MODE_LABEL
 from .replica import replica_status
 from .scheduler import merge_automation_config
+from .timeline_projection import project_timeline
 from .vault_index import cleanup_missing_index_entries, dashboard_data, delete_local_file_and_index, open_in_explorer, safe_vault_path
 
 PACKAGE_DIR = Path(__file__).parent
@@ -619,6 +621,83 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             raise HTTPException(404)
         item = {**dict(row), "exists": bool(row["path"] and Path(row["path"]).exists())}
         return templates.TemplateResponse(request, "foto_detail.html", {"item": item})
+
+    @app.get("/timeline", response_class=HTMLResponse)
+    def timeline_page(request: Request, page: int = Query(1, ge=1)):
+        candidates = []
+        with db.connect(p.db) as conn:
+            messages = conn.execute(
+                "SELECT id,gmail_id,subject,sender,message_date,source FROM gmail_messages ORDER BY id"
+            ).fetchall()
+            photos = conn.execute(
+                "SELECT id,filename,media_type,creation_date,google_metadata_date,exif_date FROM photo_items ORDER BY id"
+            ).fetchall()
+
+        for row in messages:
+            evidence = []
+            if row["message_date"]:
+                value = str(row["message_date"])
+                try:
+                    value = parsedate_to_datetime(value).isoformat()
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    pass
+                evidence.append({
+                    "field": "message_date",
+                    "source": str(row["source"] or "gmail_index"),
+                    "value": value,
+                    "confidence": "medium",
+                })
+            identity = str(row["gmail_id"] or row["id"])
+            candidates.append({
+                "source": "gmail",
+                "source_identity": identity,
+                "source_ref": f"gmail://{identity}",
+                "media_type": "email",
+                "timestamp_evidence": evidence,
+                "title": str(row["subject"] or "(Sem assunto)"),
+                "summary": str(row["sender"] or ""),
+                "kind_label": "E-mail",
+                "detail_url": f"/gmail/{row['id']}",
+            })
+
+        for row in photos:
+            evidence = [
+                {"field": field, "source": source, "value": str(row[field]), "confidence": confidence}
+                for field, source, confidence in (
+                    ("google_metadata_date", "google_metadata", "high"),
+                    ("exif_date", "exif", "medium"),
+                    ("creation_date", "photo_index", "low"),
+                )
+                if row[field]
+            ]
+            media_type = str(row["media_type"] or "photo")
+            candidates.append({
+                "source": "photos",
+                "source_identity": str(row["id"]),
+                "source_ref": f"photos://{row['id']}",
+                "media_type": media_type,
+                "timestamp_evidence": evidence,
+                "title": str(row["filename"] or f"Mídia {row['id']}"),
+                "summary": "",
+                "kind_label": "Vídeo" if media_type == "video" else "Foto",
+                "detail_url": f"/fotos/{row['id']}",
+            })
+
+        page_size = 20
+        timeline = project_timeline(candidates, page=page, page_size=page_size)
+        return templates.TemplateResponse(
+            request,
+            "timeline.html",
+            {
+                "items": timeline.items,
+                "total": timeline.total,
+                "page": timeline.page,
+                "range_start": (page - 1) * page_size + 1 if timeline.total else 0,
+                "range_end": min(page * page_size, timeline.total),
+                "has_previous": page > 1,
+                "has_next": page * page_size < timeline.total,
+            },
+        )
 
     @app.get("/reports", response_class=HTMLResponse)
     def reports_page(request: Request):
