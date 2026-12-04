@@ -112,7 +112,7 @@ def test_recovery_sample_size_rejects_invalid_values_before_fixture_work(monkeyp
     def reject_fixture_setup(*_args, **_kwargs):
         pytest.fail("invalid sample size started fixture setup")
 
-    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_fixture_setup)
+    monkeypatch.setattr(recovery, "ensure_directories", reject_fixture_setup)
 
     with pytest.raises(ValueError, match="sample_size"):
         run_recovery_test(sample_size)
@@ -125,6 +125,71 @@ def test_recovery_test_cli_exposes_sample_size():
     payload = json.loads(result.output)
     assert payload["selected_sample"]["limit"] == 1
     assert payload["stages"]["verification"]["checked"] == 1
+
+
+def test_recovery_frequency_policy_skips_a_recent_run_before_fixture_work(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-prior.json").write_text(
+        json.dumps({"started_at_utc": datetime.now(timezone.utc).isoformat(), "fixture": {"synthetic": True}}),
+        encoding="utf-8",
+    )
+
+    def reject_fixture_setup(*_args, **_kwargs):
+        pytest.fail("frequency gate started fixture setup")
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_fixture_setup)
+
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "not_due"
+    assert result["frequency_policy"]["frequency"] == "daily"
+    assert result["frequency_policy"]["enforced"] is True
+
+
+def test_recovery_frequency_cli_returns_not_due_without_running_a_second_drill(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-prior.json").write_text(
+        json.dumps({"started_at_utc": datetime.now(timezone.utc).isoformat(), "fixture": {"synthetic": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        recovery,
+        "ensure_directories",
+        lambda *_args, **_kwargs: pytest.fail("frequency CLI started fixture setup"),
+    )
+
+    result = runner.invoke(app, ["recovery-test", "--sample-size", "1", "--frequency", "daily"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "not_due"
+    assert payload["frequency_policy"]["frequency"] == "daily"
+
+
+def test_recovery_frequency_rejects_unbounded_value_before_fixture_work(monkeypatch):
+    monkeypatch.setattr(
+        recovery,
+        "ensure_directories",
+        lambda *_args, **_kwargs: pytest.fail("invalid frequency started fixture setup"),
+    )
+
+    with pytest.raises(ValueError, match="frequency"):
+        recovery.run_recovery_test(frequency="hourly")
+
+
+def test_recovery_frequency_allows_the_first_opted_in_drill():
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "passed"
+    assert result["frequency_policy"] == {
+        "frequency": "daily",
+        "interval_seconds": 86400,
+        "enforced": True,
+        "next_eligible_at_utc": None,
+        "not_due": False,
+    }
 
 
 def test_recovery_test_cleans_up_temporary_restored_destination(monkeypatch):

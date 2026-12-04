@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from zipfile import ZipFile
@@ -23,12 +24,30 @@ from .verify import verify_vault
 RECOVERY_SAMPLE_LIMIT = MAX_ITEMS
 RECOVERY_FAILURE_LIMIT = 20
 RECOVERY_EVIDENCE_DIR = Path.home() / ".localvault" / "recovery-tests"
+RECOVERY_FREQUENCIES = {"daily": timedelta(days=1), "weekly": timedelta(days=7)}
 
 
-def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, object]:
+def run_recovery_test(
+    sample_size: int = RECOVERY_SAMPLE_LIMIT,
+    frequency: str | None = None,
+) -> dict[str, object]:
     """Run a bounded recovery drill entirely inside an ephemeral synthetic root."""
     if type(sample_size) is not int or not 1 <= sample_size <= RECOVERY_SAMPLE_LIMIT:
         raise ValueError(f"sample_size must be an integer between 1 and {RECOVERY_SAMPLE_LIMIT}.")
+    if frequency is not None and frequency not in RECOVERY_FREQUENCIES:
+        raise ValueError("frequency must be 'daily' or 'weekly'.")
+
+    now = datetime.now(timezone.utc)
+    frequency_policy = _recovery_frequency_policy(frequency, now)
+    if frequency_policy and frequency_policy["not_due"]:
+        return {
+            "schema": 2,
+            "status": "not_due",
+            "synthetic_status": "synthetic_not_run",
+            "checked_at_utc": now.isoformat(),
+            "frequency_policy": frequency_policy,
+            "evidence": {"format": "json", "synthetic": True, "persisted": False},
+        }
 
     run_id = uuid.uuid4().hex
     started_at = utc_now()
@@ -162,6 +181,7 @@ def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, obj
                 "bytes": restore_result.public()["counts"]["bytes"] if restore_result else 0,
             },
             "selected_sample": selected_sample,
+            "frequency_policy": frequency_policy,
             "fixture": {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False},
             "evidence": {"format": "json", "synthetic": True, "persisted": True, "run_id": run_id},
             "failures": visible_failures,
@@ -170,6 +190,42 @@ def run_recovery_test(sample_size: int = RECOVERY_SAMPLE_LIMIT) -> dict[str, obj
         report_path = RECOVERY_EVIDENCE_DIR / f"recovery-{run_id}.json"
         atomic_write_text(report_path, json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return result
+
+
+def _recovery_frequency_policy(
+    frequency: str | None,
+    now: datetime,
+) -> dict[str, object] | None:
+    if frequency is None:
+        return None
+
+    interval = RECOVERY_FREQUENCIES[frequency]
+    previous = _latest_synthetic_recovery_time()
+    next_eligible = previous + interval if previous else None
+    return {
+        "frequency": frequency,
+        "interval_seconds": int(interval.total_seconds()),
+        "enforced": True,
+        "next_eligible_at_utc": next_eligible.isoformat() if next_eligible else None,
+        "not_due": next_eligible is not None and now < next_eligible,
+    }
+
+
+def _latest_synthetic_recovery_time() -> datetime | None:
+    latest = None
+    for path in RECOVERY_EVIDENCE_DIR.glob("recovery-*.json"):
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+            if result.get("fixture", {}).get("synthetic") is not True:
+                continue
+            started_at = datetime.fromisoformat(result["started_at_utc"])
+            if started_at.tzinfo is None:
+                continue
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if latest is None or started_at > latest:
+            latest = started_at
+    return latest
 
 
 def _record_failure(

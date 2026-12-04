@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import typer
+import click
 import uvicorn
 from rich.console import Console
 from rich.table import Table
@@ -69,7 +70,7 @@ from .health import health_snapshot
 from .locks import BackupLock
 from .migrations import migrate_to_takeout_photos
 from .photos import ingest_photos_takeout, scan_existing_media
-from .recovery import RECOVERY_SAMPLE_LIMIT, run_recovery_test
+from .recovery import RECOVERY_FREQUENCIES, RECOVERY_SAMPLE_LIMIT, run_recovery_test
 from .replica import ReplicaValidationError, execute_replica, plan_replica
 from .reports import RunReport, finish_run, mark_stale_running_runs, start_run
 from .restore import RestoreValidationError, execute_restore, plan_restore
@@ -548,11 +549,17 @@ def recovery_test_command(
         max=RECOVERY_SAMPLE_LIMIT,
         help=f"Maximum synthetic files to restore and verify (1-{RECOVERY_SAMPLE_LIMIT}).",
     ),
+    frequency: Optional[str] = typer.Option(
+        None,
+        "--frequency",
+        click_type=click.Choice(sorted(RECOVERY_FREQUENCIES)),
+        help="Opt in to a minimum interval since the previous synthetic drill.",
+    ),
 ):
     """Run a bounded synthetic integrity and restore drill in temporary storage."""
-    result = run_recovery_test(sample_size=sample_size)
+    result = run_recovery_test(sample_size=sample_size, frequency=frequency)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    if result["status"] != "passed":
+    if result["status"] not in {"passed", "not_due"}:
         raise typer.Exit(1)
 
 
