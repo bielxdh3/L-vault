@@ -26,7 +26,7 @@ def _payload(*, schema_version=1, logical_path="objects/7", failed_items=0):
                 "id": 7,
                 "logical_path": logical_path,
                 "size": 3,
-                "sha256": "a" * 64,
+                "sha256": hashlib.sha256(b"abc").hexdigest(),
                 "source_type": "photos_takeout",
             }
         ],
@@ -43,13 +43,64 @@ def test_verifies_v1_import_manifest_without_sqlite(monkeypatch):
         payload = _payload()
         digest = hashlib.sha256(payload).hexdigest()
 
-        assert verifier.verify_import_manifest(payload, digest) == {
+        assert verifier.verify_import_manifest(payload, digest, object_bytes={7: b"abc"}) == {
             "status": "verified",
             "schema_version": 1,
             "operation_id": 23,
             "sha256": digest,
-            "object_bytes_verified": False,
+            "object_bytes_verified": True,
         }
+
+
+def test_reports_missing_import_object_bytes():
+    from localvault.import_manifest_verifier import verify_import_manifest
+
+    payload = _payload()
+    result = verify_import_manifest(payload, hashlib.sha256(payload).hexdigest(), object_bytes={})
+
+    assert result == {
+        "status": "error",
+        "error": "object_mismatch",
+        "mismatches": [{"code": "object_missing", "logical_path": "objects/7"}],
+    }
+
+
+def test_reports_tampered_import_object_bytes_deterministically():
+    from localvault.import_manifest_verifier import verify_import_manifest
+
+    payload = _payload()
+    digest = hashlib.sha256(payload).hexdigest()
+    first = verify_import_manifest(payload, digest, object_bytes={7: b"abd"})
+    second = verify_import_manifest(payload, digest, object_bytes={7: b"abd"})
+
+    assert first == second == {
+        "status": "error",
+        "error": "object_mismatch",
+        "mismatches": [{
+            "code": "object_digest_mismatch",
+            "logical_path": "objects/7",
+            "expected": hashlib.sha256(b"abc").hexdigest(),
+            "actual": hashlib.sha256(b"abd").hexdigest(),
+        }],
+    }
+
+
+def test_reports_unexpected_substitute_import_objects():
+    from localvault.import_manifest_verifier import verify_import_manifest
+
+    payload = _payload()
+    result = verify_import_manifest(
+        payload, hashlib.sha256(payload).hexdigest(), object_bytes={8: b"abc"}
+    )
+
+    assert result == {
+        "status": "error",
+        "error": "object_mismatch",
+        "mismatches": [
+            {"code": "object_missing", "logical_path": "objects/7"},
+            {"code": "object_unexpected", "logical_path": "objects/8"},
+        ],
+    }
 
 
 def test_rejects_tampered_import_manifest_bytes():

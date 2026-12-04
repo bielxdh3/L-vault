@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 
@@ -86,10 +87,16 @@ def _valid_v1_manifest(manifest: dict[str, Any]) -> bool:
     return True
 
 
-def verify_import_manifest(payload: bytes | str, expected_sha256: str) -> dict[str, Any]:
+def verify_import_manifest(
+    payload: bytes | str,
+    expected_sha256: str,
+    *,
+    object_bytes: Mapping[int, bytes] | None = None,
+) -> dict[str, Any]:
     """Verify an import manifest's bytes and v1 schema without opening SQLite.
 
-    Object bytes are not checked because v1 stores logical IDs, not storage paths.
+    Supply object bytes keyed by manifest object ID to verify the recorded set too.
+    The caller resolves IDs to storage without requiring this verifier to open SQLite.
     """
     if isinstance(payload, str):
         try:
@@ -120,10 +127,45 @@ def verify_import_manifest(payload: bytes | str, expected_sha256: str) -> dict[s
     if not _valid_v1_manifest(manifest):
         return {"status": "error", "error": "invalid_manifest"}
 
+    if object_bytes is not None:
+        if not isinstance(object_bytes, Mapping) or any(
+            type(object_id) is not int or object_id <= 0 or not isinstance(value, bytes)
+            for object_id, value in object_bytes.items()
+        ):
+            return {"status": "error", "error": "invalid_object_bytes"}
+        expected_ids = {item["id"] for item in manifest["objects"]}
+        mismatches = []
+        for item in sorted(manifest["objects"], key=lambda value: value["id"]):
+            object_id = item["id"]
+            logical_path = item["logical_path"]
+            if object_id not in object_bytes:
+                mismatches.append({"code": "object_missing", "logical_path": logical_path})
+                continue
+            raw_object = object_bytes[object_id]
+            if len(raw_object) != item["size"]:
+                mismatches.append({
+                    "code": "object_size_mismatch",
+                    "logical_path": logical_path,
+                    "expected": item["size"],
+                    "actual": len(raw_object),
+                })
+            actual_object_sha256 = hashlib.sha256(raw_object).hexdigest()
+            if actual_object_sha256 != item["sha256"]:
+                mismatches.append({
+                    "code": "object_digest_mismatch",
+                    "logical_path": logical_path,
+                    "expected": item["sha256"],
+                    "actual": actual_object_sha256,
+                })
+        for object_id in sorted(set(object_bytes) - expected_ids):
+            mismatches.append({"code": "object_unexpected", "logical_path": f"objects/{object_id}"})
+        if mismatches:
+            return {"status": "error", "error": "object_mismatch", "mismatches": mismatches}
+
     return {
         "status": "verified",
         "schema_version": 1,
         "operation_id": manifest["operation_id"],
         "sha256": actual_sha256,
-        "object_bytes_verified": False,
+        "object_bytes_verified": object_bytes is not None,
     }
