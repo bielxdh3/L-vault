@@ -58,7 +58,8 @@ def scan_existing_media(p: VaultPaths, report: RunReport, dry_run: bool = False)
             for path in root.rglob("*"):
                 if path.is_file():
                     digest = sha256_file(path)
-                    db.upsert_file(conn, sha256=digest, path=path, media_type="media", mime_type=guess_mime(path), size=path.stat().st_size, source="scan-media")
+                    if not dry_run:
+                        db.upsert_file(conn, sha256=digest, path=path, media_type="media", mime_type=guess_mime(path), size=path.stat().st_size, source="scan-media")
                     report.imported_count += 1
     return report
 
