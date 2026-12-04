@@ -10,6 +10,7 @@ from localvault.cli import prepare
 from localvault.gmail_takeout import ingest_gmail_takeout
 from localvault.photos import ingest_photos_takeout
 from localvault.reports import RunReport, finish_run, start_run
+from localvault.vault_index import cleanup_missing_index_entries, delete_local_file_and_index
 
 
 def _finish_photo_import(p, *, status="ok", fail_after_import=False):
@@ -147,6 +148,96 @@ def test_gmail_message_and_attachment_share_the_import_operation(tmp_path: Path)
     assert duplicate_manifest["status"] == "completed"
     assert duplicate_manifest["objects"] == []
     assert duplicate_manifest["counts"]["skipped_duplicates"] == 1
+
+
+@pytest.mark.parametrize("cleanup_missing", [False, True], ids=["normal-delete", "missing-file-cleanup"])
+def test_sealed_manifest_survives_catalog_file_deletion(tmp_path: Path, cleanup_missing: bool):
+    p = prepare(tmp_path / "vault")
+    source = p.google_takeout_inbox / "synthetic"
+    source.mkdir()
+    (source / "preserved.jpg").write_bytes(b"synthetic photo bytes")
+
+    report = _finish_photo_import(p)
+    manifest, payload, digest = _manifest(p, report.run_id)
+    object_id = manifest["objects"][0]["id"]
+    manifest_bytes = payload.encode("utf-8")
+    assert hashlib.sha256(manifest_bytes).hexdigest() == digest
+
+    with db.connect(p.db) as conn:
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        indexed_path = Path(conn.execute("SELECT path FROM files WHERE id=?", (object_id,)).fetchone()[0])
+
+    if cleanup_missing:
+        indexed_path.unlink()
+        assert cleanup_missing_index_entries(p) >= 2
+    else:
+        assert delete_local_file_and_index(p, indexed_path) >= 3
+
+    assert not indexed_path.exists()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files WHERE id=?", (object_id,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM photo_items WHERE path=?", (str(indexed_path),)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM import_run_objects WHERE run_id=? AND file_id=?",
+                            (report.run_id, object_id)).fetchone()[0] == 1
+        saved = conn.execute("SELECT payload,sha256 FROM import_manifests WHERE run_id=?",
+                             (report.run_id,)).fetchone()
+        assert saved["payload"].encode("utf-8") == manifest_bytes
+        assert saved["sha256"] == digest
+        assert hashlib.sha256(saved["payload"].encode("utf-8")).hexdigest() == saved["sha256"]
+
+
+def test_new_database_does_not_link_import_history_to_live_files(tmp_path: Path):
+    database = tmp_path / "new.sqlite"
+    db.init_db(database)
+
+    with db.connect(database) as conn:
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        referenced_tables = {row["table"] for row in conn.execute(
+            "PRAGMA foreign_key_list(import_run_objects)")}
+    assert referenced_tables == {"backup_runs"}
+
+
+def test_init_db_migrates_existing_import_associations_before_file_deletion(tmp_path: Path):
+    p = prepare(tmp_path / "vault")
+    with db.connect(p.db) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("""CREATE TABLE import_run_objects_legacy (
+            run_id INTEGER NOT NULL REFERENCES backup_runs(id),
+            file_id INTEGER NOT NULL REFERENCES files(id),
+            sha256 TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            source_type TEXT,
+            PRIMARY KEY(run_id, file_id)
+        )""")
+        conn.execute("DROP TABLE import_run_objects")
+        conn.execute("ALTER TABLE import_run_objects_legacy RENAME TO import_run_objects")
+
+    report = start_run(p.db, RunReport(source="legacy_fixture", mode="takeout"))
+    indexed_file = p.photos / "legacy.jpg"
+    indexed_file.write_bytes(b"legacy fixture bytes")
+    with db.connect(p.db) as conn:
+        object_id = db.upsert_file(conn, sha256=hashlib.sha256(indexed_file.read_bytes()).hexdigest(),
+                                   path=indexed_file, size=indexed_file.stat().st_size,
+                                   source="photos_takeout", run_id=report.run_id)
+        before = tuple(conn.execute(
+            "SELECT run_id,file_id,sha256,size,source_type FROM import_run_objects WHERE run_id=?",
+            (report.run_id,)).fetchone())
+        assert {row["table"] for row in conn.execute(
+            "PRAGMA foreign_key_list(import_run_objects)")} == {"backup_runs", "files"}
+
+    db.init_db(p.db)
+
+    with db.connect(p.db) as conn:
+        after = tuple(conn.execute(
+            "SELECT run_id,file_id,sha256,size,source_type FROM import_run_objects WHERE run_id=?",
+            (report.run_id,)).fetchone())
+        assert after == before
+        assert {row["table"] for row in conn.execute(
+            "PRAGMA foreign_key_list(import_run_objects)")} == {"backup_runs"}
+        conn.execute("DELETE FROM files WHERE id=?", (object_id,))
+        assert tuple(conn.execute(
+            "SELECT run_id,file_id,sha256,size,source_type FROM import_run_objects WHERE run_id=?",
+            (report.run_id,)).fetchone()) == before
 
 
 def _mbox_message_with_attachment() -> str:

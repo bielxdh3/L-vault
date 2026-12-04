@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS import_manifests (
 );
 CREATE TABLE IF NOT EXISTS import_run_objects (
   run_id INTEGER NOT NULL REFERENCES backup_runs(id),
-  file_id INTEGER NOT NULL REFERENCES files(id),
+  -- Historical object IDs outlive the mutable catalog rows they came from.
+  file_id INTEGER NOT NULL,
   sha256 TEXT NOT NULL,
   size INTEGER NOT NULL,
   source_type TEXT,
@@ -197,6 +198,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
 def init_db(db_path: Path) -> None:
     with connect(db_path) as conn:
         conn.executescript(SCHEMA)
+        _migrate_import_run_objects(conn)
         _ensure_column(conn, "gmail_attachments", "content_id", "TEXT")
         _ensure_column(conn, "gmail_attachments", "is_inline", "INTEGER NOT NULL DEFAULT 0")
         for column, definition in {
@@ -232,6 +234,26 @@ def init_db(db_path: Path) -> None:
             "start_window_decision": "TEXT",
         }.items():
             _ensure_column(conn, "disk_clone_runs", column, definition)
+
+
+def _migrate_import_run_objects(conn: sqlite3.Connection) -> None:
+    foreign_keys = conn.execute("PRAGMA foreign_key_list(import_run_objects)").fetchall()
+    if not any(row["table"] == "files" for row in foreign_keys):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("ALTER TABLE import_run_objects RENAME TO import_run_objects_legacy")
+    conn.execute("""CREATE TABLE import_run_objects (
+        run_id INTEGER NOT NULL REFERENCES backup_runs(id),
+        -- Historical object IDs outlive the mutable catalog rows they came from.
+        file_id INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        source_type TEXT,
+        PRIMARY KEY(run_id, file_id)
+    )""")
+    conn.execute("""INSERT INTO import_run_objects (run_id,file_id,sha256,size,source_type)
+        SELECT run_id,file_id,sha256,size,source_type FROM import_run_objects_legacy""")
+    conn.execute("DROP TABLE import_run_objects_legacy")
 
 
 def upsert_file(conn: sqlite3.Connection, *, sha256: str, path: Path, original_path: Path | None = None,
