@@ -143,31 +143,47 @@ def _restore_drill(drill: Mapping[str, Any] | None, now: datetime) -> dict[str, 
         return _result("restore_drill", "missing", "durable restore-drill record", None, "restore_evidence_missing", {})
     status = str(drill.get("status", "unknown"))
     fixture = drill.get("fixture")
-    synthetic = drill.get("synthetic") is True or (isinstance(fixture, Mapping) and fixture.get("synthetic") is True)
+    fixture = fixture if isinstance(fixture, Mapping) else {}
+    source_evidence = drill.get("evidence")
+    source_evidence = source_evidence if isinstance(source_evidence, Mapping) else {}
+    synthetic = (
+        drill.get("synthetic") is True
+        or fixture.get("synthetic") is True
+        or source_evidence.get("synthetic") is True
+        or source_evidence.get("persisted") is False
+    )
+    timestamp = drill.get("finished_at_utc") or drill.get("finished_at")
     evidence_source = "synthetic recovery-test output" if synthetic else "durable restore-drill record"
     evidence = {
         "restore_status": status,
         "evidence_type": "synthetic" if synthetic else "durable",
     }
+    if "fixture" in drill:
+        evidence["fixture"] = dict(fixture)
+    if "evidence" in drill:
+        evidence["source_evidence"] = dict(source_evidence)
+    if synthetic:
+        evidence["synthetic"] = True
+        evidence["persisted"] = False
+        evidence["real_restore_points_available"] = False
     if status in {"failed", "restore_drill_failed"}:
         return _result(
-            "restore_drill", "failed", evidence_source, drill.get("finished_at"),
+            "restore_drill", "failed", evidence_source, timestamp,
             "restore_drill_failed", evidence,
         )
     if synthetic:
-        timestamp = _parse_aware_datetime(drill.get("finished_at"))
-        evidence["real_restore_points_available"] = False
+        parsed = _parse_aware_datetime(timestamp)
         return _result(
             "restore_drill", "unknown", evidence_source,
-            timestamp.isoformat() if timestamp is not None else None,
+            parsed.isoformat() if parsed is not None else None,
             "synthetic_restore_evidence_not_real", evidence,
         )
     if status not in {"passed", "ok", "restore_drill_passed"}:
         return _result(
-            "restore_drill", "unknown", evidence_source, drill.get("finished_at"),
+            "restore_drill", "unknown", evidence_source, timestamp,
             "restore_status_unrecognized", evidence,
         )
-    return _freshness_result("restore_drill", evidence_source, drill.get("finished_at"), now, evidence)
+    return _freshness_result("restore_drill", evidence_source, timestamp, now, evidence)
 
 
 def _freshness_result(
