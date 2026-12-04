@@ -131,7 +131,12 @@ def test_recovery_frequency_policy_skips_a_recent_run_before_fixture_work(monkey
     evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
     evidence_dir.mkdir(parents=True)
     (evidence_dir / "recovery-prior.json").write_text(
-        json.dumps({"started_at_utc": datetime.now(timezone.utc).isoformat(), "fixture": {"synthetic": True}}),
+        json.dumps({
+            "status": "passed",
+            "synthetic_status": "synthetic_passed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
         encoding="utf-8",
     )
 
@@ -151,7 +156,12 @@ def test_recovery_frequency_cli_returns_not_due_without_running_a_second_drill(m
     evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
     evidence_dir.mkdir(parents=True)
     (evidence_dir / "recovery-prior.json").write_text(
-        json.dumps({"started_at_utc": datetime.now(timezone.utc).isoformat(), "fixture": {"synthetic": True}}),
+        json.dumps({
+            "status": "passed",
+            "synthetic_status": "synthetic_passed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -190,6 +200,53 @@ def test_recovery_frequency_allows_the_first_opted_in_drill():
         "next_eligible_at_utc": None,
         "not_due": False,
     }
+
+
+def test_recovery_frequency_ignores_absent_or_malformed_prior_evidence():
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+
+    assert recovery._latest_synthetic_recovery_time() is None
+
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-malformed.json").write_text("{", encoding="utf-8")
+
+    assert recovery._latest_synthetic_recovery_time() is None
+
+
+def test_recovery_frequency_does_not_gate_on_failed_synthetic_evidence():
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-failed.json").write_text(
+        json.dumps({
+            "status": "failed",
+            "synthetic_status": "synthetic_failed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
+        encoding="utf-8",
+    )
+
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "passed"
+    assert result["frequency_policy"]["not_due"] is False
+
+
+@pytest.mark.parametrize(
+    ("checked_at", "not_due"),
+    [
+        (datetime(2026, 12, 4, 11, 59, 59, tzinfo=timezone.utc), True),
+        (datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc), False),
+    ],
+)
+def test_recovery_frequency_boundary_is_deterministic(monkeypatch, checked_at, not_due):
+    previous = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(recovery, "_latest_synthetic_recovery_time", lambda: previous)
+
+    policy = recovery._recovery_frequency_policy("daily", checked_at)
+
+    assert policy["next_eligible_at_utc"] == "2026-12-04T12:00:00+00:00"
+    assert policy["not_due"] is not_due
 
 
 def test_recovery_test_cleans_up_temporary_restored_destination(monkeypatch):

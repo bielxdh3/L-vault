@@ -218,6 +218,8 @@ def _latest_synthetic_recovery_time() -> datetime | None:
             result = json.loads(path.read_text(encoding="utf-8"))
             if result.get("fixture", {}).get("synthetic") is not True:
                 continue
+            if result.get("status") != "passed":
+                continue
             started_at = datetime.fromisoformat(result["started_at_utc"])
             if started_at.tzinfo is None:
                 continue
