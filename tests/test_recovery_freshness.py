@@ -270,6 +270,82 @@ def test_replica_v2_timestamp_without_manifest_verification_remains_unknown():
     assert result["healthy"] is False
 
 
+def test_verified_replica_v2_freshness_requires_matching_manifest_digest():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    digest = "a" * 64
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica={
+            "status": "completed",
+            "schema_version": 2,
+            "manifest_sha256": digest,
+            "manifest": {"operation": {"completed_at": now.isoformat()}},
+            "manifest_verification": {"status": "verified", "manifest_sha256": digest},
+        },
+        now=now,
+    )
+
+    replica = result["sources"]["replica"]
+    assert replica["status"] == "current"
+    assert replica["timestamp"] == now.isoformat()
+    assert replica["evidence"]["manifest_verification"]["manifest_sha256"] == digest
+
+
+def test_verified_replica_v2_requires_completion_time_from_manifest():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    digest = "a" * 64
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica={
+            "status": "completed",
+            "schema_version": 2,
+            "manifest_sha256": digest,
+            "timestamp": now.isoformat(),
+            "manifest": {"operation": {}},
+            "manifest_verification": {"status": "verified", "manifest_sha256": digest},
+        },
+        now=now,
+    )
+
+    replica = result["sources"]["replica"]
+    assert replica["status"] == "unknown"
+    assert replica["timestamp"] is None
+    assert replica["reason"] == "replica_timestamp_missing"
+
+
+@pytest.mark.parametrize(
+    "verification",
+    [
+        {"status": "mismatch", "manifest_sha256": "a" * 64},
+        {"status": "verified", "manifest_sha256": "b" * 64},
+    ],
+)
+def test_replica_v2_invalid_or_unmatched_verification_stays_unknown(verification):
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica={
+            "status": "completed",
+            "schema_version": 2,
+            "manifest_sha256": "a" * 64,
+            "manifest": {"operation": {"completed_at": now.isoformat()}},
+            "manifest_verification": verification,
+        },
+        now=now,
+    )
+
+    replica = result["sources"]["replica"]
+    assert replica["status"] == "unknown"
+    assert replica["reason"] == "replica_manifest_verification_invalid"
+    assert result["healthy"] is False
+
+
 def test_failed_source_evidence_never_produces_healthy_projection():
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
     result = recovery_freshness_snapshot(
