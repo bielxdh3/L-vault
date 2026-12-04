@@ -5,7 +5,7 @@ from pathlib import Path
 from . import db
 from .backup_manifest import ManifestObject, catalog_snapshot, observe_object
 from .config import VaultPaths
-from .replica import MANIFEST_NAME, verify_replica_manifest
+from .replica import MANIFEST_NAME, clear_replica_verification, persist_replica_verification, verify_replica_manifest
 from .reports import RunReport
 from .utils import sha256_file
 
@@ -17,7 +17,15 @@ def verify_vault(
     if capture_manifest and (dry_run or sample_limit is not None):
         raise ValueError("manifest capture requires full verification")
     if (p.root / MANIFEST_NAME).is_file():
+        try:
+            clear_replica_verification(p.root)
+        except (OSError, ValueError):
+            pass
         evidence = verify_replica_manifest(p.root)
+        try:
+            persist_replica_verification(p.root, evidence)
+        except (OSError, ValueError):
+            pass
         report.manifest_evidence = evidence
         for mismatch in evidence["mismatches"]:
             path = mismatch.get("path", MANIFEST_NAME)

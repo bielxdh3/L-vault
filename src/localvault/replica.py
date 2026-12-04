@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,8 @@ from .utils import atomic_copy, atomic_write_text, copy_preserve, sha256_file, u
 
 MANIFEST_NAME = ".localvault_replica_manifest.json"
 MANIFEST_DIRECTORY = ".localvault_manifests"
+VERIFICATION_FIELD = "manifest_verification"
+VERIFICATION_TIME_FIELD = "manifest_verification_at"
 STAGING_PREFIX = ".localvault_replica_staging_"
 MAX_ITEMS = 10000
 MAX_MANIFEST_CHAIN = 10000
@@ -188,6 +191,7 @@ def execute_replica(p: VaultPaths, plan: ReplicaPlan, *, dry_run: bool = False) 
     skipped = 0
     errors: list[str] = []
     try:
+        clear_replica_verification(plan.destination_root)
         for item in plan.items:
             if item.status.startswith("source_missing"):
                 continue
@@ -233,6 +237,13 @@ def execute_replica(p: VaultPaths, plan: ReplicaPlan, *, dry_run: bool = False) 
                     plan.destination_root, plan, operation_id, started_at
                 )
                 pointer = _manifest_pointer(result.manifest_path, result.manifest_sha256, result.manifest_version)
+                if result.manifest_version == 2:
+                    pointer[VERIFICATION_FIELD] = _verification_result(
+                        "verified", 2,
+                        result.manifest_path.relative_to(plan.destination_root).as_posix(),
+                        result.manifest_sha256, len(plan.items), [],
+                    )
+                    pointer[VERIFICATION_TIME_FIELD] = utc_now()
                 pointer_path = plan.destination_root / MANIFEST_NAME
                 _reject_links(pointer_path, "Replica manifest pointer")
                 if pointer_path.exists():
@@ -258,7 +269,12 @@ def replica_status(p: VaultPaths) -> dict[str, Any]:
         return {"status": "not_configured"}
     destination = destination.expanduser()
     pointer_path = destination / MANIFEST_NAME
-    if not pointer_path.is_file():
+    try:
+        _reject_links(destination, "Replica destination")
+        _validate_regular(destination, "Replica destination", directory=True)
+        _reject_links(pointer_path, "Replica manifest pointer")
+        _validate_regular(pointer_path, "Replica manifest pointer")
+    except (OSError, ReplicaValidationError):
         return {"status": "unavailable", "configured": True}
     data = _read_manifest(pointer_path)
     result = {
@@ -270,50 +286,146 @@ def replica_status(p: VaultPaths) -> dict[str, Any]:
     }
     if data.get("schema") != 2:
         return result
-
-    verification = verify_replica_manifest(destination)
-    if verification["status"] == "verified" and verification["manifest_sha256"] == data.get("manifest_sha256"):
-        relative = verification["manifest_path"]
-        manifest_path = destination / relative
-        try:
-            if not _safe_manifest_file(relative):
-                raise ReplicaValidationError("Replica manifest path is invalid.")
-            _reject_links(manifest_path, "Replica manifest")
-            _validate_regular(manifest_path, "Replica manifest")
-            raw = manifest_path.read_bytes()
-            if hashlib.sha256(raw).hexdigest() != verification["manifest_sha256"]:
-                raise ReplicaValidationError("Replica manifest changed after verification.")
-            manifest = json.loads(raw)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReplicaValidationError):
-            verification = {
-                **verification,
-                "status": "mismatch",
-                "mismatches": [*verification["mismatches"], {
-                    "code": "manifest_changed_after_verification",
-                    "path": str(relative),
-                }],
-            }
-        else:
-            operation = manifest.get("operation") if isinstance(manifest, dict) else None
-            completed_at = operation.get("completed_at") if isinstance(operation, dict) else None
-            result["manifest"] = {"operation": {"completed_at": completed_at}}
-            result["manifest_path"] = relative
-    elif verification["status"] == "verified":
-        verification = {
-            **verification,
-            "status": "mismatch",
-            "mismatches": [*verification["mismatches"], {
-                "code": "manifest_pointer_changed_during_status",
-                "path": MANIFEST_NAME,
-            }],
-        }
-
     result["manifest_pointer"] = MANIFEST_NAME
-    result["manifest_verification"] = verification
-    if verification["status"] != "verified":
+    relative = data.get("manifest_file")
+    expected_digest = data.get("manifest_sha256")
+    if not isinstance(relative, str) or not _safe_manifest_file(relative):
+        result[VERIFICATION_FIELD] = _verification_result("invalid", 2, None, expected_digest, 0, [{"code": "invalid_manifest_path", "path": MANIFEST_NAME}])
         result["manifest"] = None
-        result.pop("manifest_path", None)
+        return result
+    manifest_path = destination / relative
+    try:
+        _reject_links(manifest_path, "Replica manifest")
+        _validate_regular(manifest_path, "Replica manifest")
+        raw = manifest_path.read_bytes()
+        actual_digest = hashlib.sha256(raw).hexdigest()
+        if actual_digest != expected_digest:
+            raise ReplicaValidationError("Replica manifest digest does not match its pointer.")
+        manifest = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReplicaValidationError):
+        result[VERIFICATION_FIELD] = _verification_result("mismatch", 2, relative, expected_digest, 0, [{"code": "manifest_digest_or_file_mismatch", "path": relative}])
+        result["manifest"] = None
+        return result
+
+    pointer_body = {key: value for key, value in data.items() if key not in {"schema", "manifest_file", "manifest_sha256", "errors", VERIFICATION_FIELD, VERIFICATION_TIME_FIELD}}
+    if not isinstance(manifest, dict) or manifest != pointer_body:
+        result[VERIFICATION_FIELD] = _verification_result("mismatch", 2, relative, actual_digest, 0, [{"code": "manifest_pointer_mismatch", "path": MANIFEST_NAME}])
+        result["manifest"] = None
+        return result
+
+    items = manifest.get("items")
+    if not isinstance(items, list) or len(items) > MAX_ITEMS:
+        result[VERIFICATION_FIELD] = _verification_result("invalid", 2, relative, actual_digest, 0, [{"code": "invalid_items", "path": relative}])
+        result["manifest"] = None
+        return result
+    verification = _validated_cached_verification(
+        data.get(VERIFICATION_FIELD), relative, actual_digest,
+        data.get(VERIFICATION_TIME_FIELD), len(items),
+    )
+    if verification["status"] in {"verified", "mismatch"}:
+        verification["verified_at"] = data[VERIFICATION_TIME_FIELD]
+    result[VERIFICATION_FIELD] = verification
+    if verification["status"] == "verified":
+        operation = manifest.get("operation")
+        completed_at = operation.get("completed_at") if isinstance(operation, dict) else None
+        result["manifest"] = {"operation": {"completed_at": completed_at}}
+        result["manifest_path"] = relative
+    else:
+        result["manifest"] = None
     return result
+
+
+def persist_replica_verification(destination_root: Path, verification: dict[str, Any]) -> None:
+    root = Path(destination_root)
+    pointer_path = root / MANIFEST_NAME
+    _reject_links(pointer_path, "Replica manifest pointer")
+    _validate_regular(pointer_path, "Replica manifest pointer")
+    pointer = _read_manifest(pointer_path)
+    if pointer.get("schema") != 2:
+        return
+    relative = pointer.get("manifest_file")
+    digest = pointer.get("manifest_sha256")
+    if not isinstance(relative, str) or not _safe_manifest_file(relative):
+        return
+    manifest_path = root / relative
+    _reject_links(manifest_path, "Replica manifest")
+    _validate_regular(manifest_path, "Replica manifest")
+    raw = manifest_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        return
+    manifest = json.loads(raw)
+    pointer_body = {key: value for key, value in pointer.items() if key not in {"schema", "manifest_file", "manifest_sha256", "errors", VERIFICATION_FIELD, VERIFICATION_TIME_FIELD}}
+    if not isinstance(manifest, dict) or manifest != pointer_body:
+        return
+    manifest_items = manifest.get("items") if isinstance(manifest, dict) else None
+    if not isinstance(manifest_items, list) or len(manifest_items) > MAX_ITEMS:
+        return
+    cached = _validated_cached_verification(verification, relative, digest, utc_now(), len(manifest_items))
+    if cached["status"] == "invalid":
+        return
+    pointer[VERIFICATION_FIELD] = cached
+    pointer[VERIFICATION_TIME_FIELD] = utc_now()
+    atomic_write_text(pointer_path, json.dumps(pointer, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def clear_replica_verification(destination_root: Path) -> None:
+    pointer_path = Path(destination_root) / MANIFEST_NAME
+    if not pointer_path.exists() and not pointer_path.is_symlink():
+        return
+    _reject_links(pointer_path, "Replica manifest pointer")
+    _validate_regular(pointer_path, "Replica manifest pointer")
+    pointer = _read_manifest(pointer_path)
+    if VERIFICATION_FIELD not in pointer and VERIFICATION_TIME_FIELD not in pointer:
+        return
+    pointer.pop(VERIFICATION_FIELD, None)
+    pointer.pop(VERIFICATION_TIME_FIELD, None)
+    atomic_write_text(pointer_path, json.dumps(pointer, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _validated_cached_verification(
+    value: Any, relative: str, digest: Any, checked_at: Any, item_count: int,
+) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return _verification_result("missing", 2, relative, digest, 0, [{"code": "verification_evidence_missing", "path": relative}])
+    mismatches = value.get("mismatches")
+    if (
+        set(value) != {"status", "schema_version", "manifest_path", "manifest_sha256", "checked_count", "mismatches"}
+        or value.get("schema_version") != 2
+        or value.get("manifest_sha256") != digest
+        or value.get("manifest_path") != relative
+        or value.get("status") not in {"verified", "mismatch"}
+        or type(value.get("checked_count")) is not int
+        or value["checked_count"] < 0
+        or value["checked_count"] > MAX_ITEMS
+        or not isinstance(digest, str)
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+        or not isinstance(checked_at, str)
+        or not _valid_verification_timestamp(checked_at)
+        or not isinstance(mismatches, list)
+        or len(mismatches) > MAX_ITEMS
+        or any(
+            not isinstance(item, dict)
+            or set(item) - {"code", "path", "expected", "actual"}
+            or not isinstance(item.get("code"), str)
+            or not isinstance(item.get("path"), str)
+            or any(not isinstance(item.get(key), str) for key in ("expected", "actual") if key in item)
+            or any(len(item.get(key, "")) > 512 for key in ("code", "path", "expected", "actual"))
+            for item in mismatches
+        )
+        or (value["status"] == "verified" and (mismatches or value["checked_count"] != item_count))
+        or (value["status"] == "mismatch" and not mismatches)
+    ):
+        return _verification_result("invalid", 2, relative, digest, 0, [{"code": "invalid_cached_verification", "path": relative}])
+    return {key: value[key] for key in ("status", "schema_version", "manifest_path", "manifest_sha256", "checked_count", "mismatches")}
+
+
+def _valid_verification_timestamp(value: str) -> bool:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() == timezone.utc.utcoffset(parsed)
 
 
 def verify_replica_manifest(destination_root: Path) -> dict[str, Any]:
@@ -360,7 +472,7 @@ def verify_replica_manifest(destination_root: Path) -> dict[str, Any]:
             return _verification_result("invalid", schema, relative, manifest_sha256, 0, [{"code": "invalid_manifest_json", "path": relative}])
         if not isinstance(manifest, dict) or manifest.get("schema_version") != 2 or manifest.get("status") != "completed":
             return _verification_result("invalid", schema, relative, manifest_sha256, 0, [{"code": "invalid_manifest_schema", "path": relative}])
-        pointer_body = {key: value for key, value in pointer.items() if key not in {"schema", "manifest_file", "manifest_sha256", "errors"}}
+        pointer_body = {key: value for key, value in pointer.items() if key not in {"schema", "manifest_file", "manifest_sha256", "errors", VERIFICATION_FIELD, VERIFICATION_TIME_FIELD}}
         if manifest != pointer_body:
             return _verification_result("mismatch", schema, relative, manifest_sha256, 0, [{"code": "manifest_pointer_mismatch", "path": MANIFEST_NAME}])
         chain_mismatches = _verify_manifest_chain(root, manifest, manifest_sha256)

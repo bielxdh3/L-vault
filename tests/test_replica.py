@@ -64,7 +64,8 @@ def test_replica_status_exposes_digest_bound_v2_verification_and_operation_time(
 
     assert status["schema_version"] == 2
     assert status["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    assert status["manifest_verification"] == verification
+    assert {key: value for key, value in status["manifest_verification"].items() if key != "verified_at"} == verification
+    assert status["manifest_verification"]["verified_at"]
     assert status["manifest_verification"]["manifest_sha256"] == status["manifest_sha256"]
     assert status["manifest_pointer"] == MANIFEST_NAME
     assert status["manifest_path"] == pointer["manifest_file"]
@@ -82,9 +83,101 @@ def test_replica_status_withholds_v2_manifest_time_when_object_verification_fail
 
     (destination / "vault" / "photos" / "one.bin").write_bytes(b"tampered")
 
+    report = verify_vault(paths(destination), RunReport(source="vault", mode="verify_full"))
     status = replica_status(p)
 
+    assert report.failed_count > 0
     assert status["manifest_verification"]["status"] == "mismatch"
+    assert status["manifest"] is None
+
+
+def test_replica_status_uses_digest_bound_verification_without_hashing_objects(monkeypatch, tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    def unexpected_object_hash(_path):
+        raise AssertionError("status must not hash replica objects")
+
+    monkeypatch.setattr("localvault.replica.sha256_file", unexpected_object_hash)
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] == "verified"
+    assert status["manifest_verification"]["manifest_sha256"] == status["manifest_sha256"]
+    assert status["manifest_verification"]["mismatches"] == []
+    assert status["manifest"]["operation"]["completed_at"]
+
+
+def test_replica_status_fails_closed_when_cached_evidence_digest_differs(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+    pointer_path = destination / MANIFEST_NAME
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    pointer["manifest_verification"] = {
+        "status": "verified",
+        "schema_version": 2,
+        "manifest_path": pointer["manifest_file"],
+        "manifest_sha256": "0" * 64,
+        "checked_count": 1,
+        "mismatches": [],
+    }
+    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] != "verified"
+    assert status["manifest"] is None
+
+
+@pytest.mark.parametrize("evidence", [None, {"status": "verified", "schema_version": 2, "manifest_path": ".localvault_manifests/fake.json", "manifest_sha256": "0" * 64, "checked_count": 1, "mismatches": ["untrusted"]}])
+def test_replica_status_fails_closed_on_missing_or_malformed_cached_evidence(tmp_path: Path, evidence):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+    pointer_path = destination / MANIFEST_NAME
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    if evidence is None:
+        pointer.pop("manifest_verification")
+        pointer.pop("manifest_verification_at")
+    else:
+        pointer["manifest_verification"] = evidence
+    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] in {"missing", "invalid"}
+    assert status["manifest"] is None
+
+
+def test_replica_status_fails_closed_on_untrusted_verification_time(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+    pointer_path = destination / MANIFEST_NAME
+    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+    pointer["manifest_verification_at"] = "untrusted"
+    pointer_path.write_text(json.dumps(pointer), encoding="utf-8")
+
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] == "invalid"
     assert status["manifest"] is None
 
 
