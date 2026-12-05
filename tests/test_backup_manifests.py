@@ -8,6 +8,7 @@ from typer.testing import CliRunner
 
 from localvault import db
 from localvault.cli import app, prepare
+from localvault.replica import MANIFEST_NAME
 
 runner = CliRunner()
 
@@ -72,6 +73,45 @@ def test_completed_backup_seals_catalog_objects_and_verifies_bytes(vault):
     missing = _verify(p, row["run_id"])
     assert missing.exit_code == 1
     assert json.loads(missing.output)["mismatches"] == [{"id": 1, "reason": "missing"}]
+
+
+def test_replica_manifest_does_not_suppress_daily_backup_capture_or_verification(vault, monkeypatch):
+    from localvault import cli
+
+    p, target = vault
+    relative = target.relative_to(p.root).as_posix()
+    (p.root / MANIFEST_NAME).write_text(json.dumps({
+        "schema": 1,
+        "status": "completed",
+        "items": [{
+            "path": relative,
+            "size": target.stat().st_size,
+            "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        }],
+    }), encoding="utf-8")
+
+    verified_reports = []
+    verify = cli.verify_vault
+
+    def capture_report(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        verified_reports.append(args[1])
+        return result
+
+    monkeypatch.setattr(cli, "verify_vault", capture_report)
+
+    backup = _backup(p)
+
+    assert backup.exit_code == 0, backup.output
+    report, = verified_reports
+    replica_evidence = getattr(report, "manifest_evidence", None)
+    assert replica_evidence is not None
+    assert replica_evidence["status"] == "verified"
+    assert report._manifest_objects is not None
+    row, = _rows(p)
+    verified_backup = _verify(p, row["run_id"])
+    assert verified_backup.exit_code == 0, verified_backup.output
+    assert json.loads(verified_backup.output)["status"] == "ok"
 
 
 @pytest.mark.parametrize("status", ["dry", "warning", "failed"])
