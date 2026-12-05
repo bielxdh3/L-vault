@@ -1,3 +1,5 @@
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -121,3 +123,69 @@ def test_dashboard_does_not_count_a_synthetic_restore_run_as_real_restore_eviden
     assert "0 / 50 pontos" in response.text
     assert "Restore-drill status is missing or unknown" in response.text
     assert "Synthetic drills are not proof of real vault recovery." in response.text
+
+
+def test_dashboard_shows_and_scores_latest_real_restore_drill(tmp_path: Path):
+    client, p = _client(tmp_path)
+    evidence_dir = p.reports / "restore-drills"
+    evidence_dir.mkdir()
+    finished = datetime.now(timezone.utc).isoformat()
+    (evidence_dir / "restore-drill-1.json").write_text(json.dumps({
+        "schema": 1,
+        "status": "passed",
+        "finished_at_utc": finished,
+        "selected_sample": {"count": 2},
+        "fixture": {"synthetic": False, "temporary": True, "bounded": True, "real_backup": True},
+        "evidence": {"synthetic": False, "persisted": True, "run_id": "fixture-run"},
+    }), encoding="utf-8")
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "Evidencia de restauracao" in response.text
+    assert "50 / 50 pontos" in response.text
+    assert "Restore drill: passed" in response.text
+    assert "2 arquivo(s) verificado(s)" in response.text
+
+
+def test_dashboard_keeps_synthetic_drill_unknown(tmp_path: Path):
+    client, p = _client(tmp_path)
+    evidence_dir = p.reports / "restore-drills"
+    evidence_dir.mkdir()
+    (evidence_dir / "restore-drill-1.json").write_text(json.dumps({
+        "schema": 1,
+        "status": "passed",
+        "finished_at_utc": datetime.now(timezone.utc).isoformat(),
+        "fixture": {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False},
+        "evidence": {"synthetic": True, "persisted": True, "run_id": "fixture-run"},
+    }), encoding="utf-8")
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "0 / 50 pontos" in response.text
+    assert "Restore drill: unknown" in response.text
+    assert "Synthetic drills are not proof of real vault recovery." in response.text
+
+
+def test_dashboard_displays_real_drill_failure_stage_without_file_paths(tmp_path: Path):
+    client, p = _client(tmp_path)
+    evidence_dir = p.reports / "restore-drills"
+    evidence_dir.mkdir()
+    (evidence_dir / "restore-drill-failed.json").write_text(json.dumps({
+        "schema": 1,
+        "status": "failed",
+        "finished_at_utc": datetime.now(timezone.utc).isoformat(),
+        "selected_sample": {"count": 1},
+        "fixture": {"synthetic": False, "temporary": True, "bounded": True, "real_backup": True},
+        "evidence": {"synthetic": False, "persisted": True, "run_id": "fixture-run"},
+        "failures": [{"stage": "restore", "file_class": "photo", "item_path": "private-photo.jpg", "error": "copy failed"}],
+    }), encoding="utf-8")
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "Restore drill: failed" in response.text
+    assert "Failed stage: restore (photo)" in response.text
+    assert "arquivo(s) verificado(s)" not in response.text
+    assert "private-photo.jpg" not in response.text

@@ -637,3 +637,175 @@ def _indexed_fixture(tmp_path: Path):
     with db.connect(p.db) as conn:
         db.upsert_file(conn, sha256=hashlib.sha256(data).hexdigest(), path=source, media_type="photo", size=len(data), source="synthetic")
     return p, source
+
+
+def _restore_drill_vault(tmp_path: Path):
+    p = ensure_directories(tmp_path / "drill-vault")
+    db.init_db(p.db)
+    files = []
+    with db.connect(p.db) as conn:
+        for name, data in (("one.jpg", b"synthetic-photo-one"), ("two.jpg", b"synthetic-photo-two"), ("three.jpg", b"synthetic-photo-three")):
+            path = p.photos / "2026" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            db.upsert_file(conn, sha256=hashlib.sha256(data).hexdigest(), path=path, media_type="photo", size=len(data), source="synthetic-test")
+            files.append((path, data))
+    return p, files
+
+
+def test_real_restore_drill_is_bounded_repeatable_and_cleans_up_synthetic_fixture(tmp_path: Path, monkeypatch):
+    assert callable(getattr(recovery, "run_restore_drill", None)), "real restore drill API is missing"
+    assert callable(getattr(recovery, "latest_restore_drill", None)), "real restore drill evidence loader is missing"
+    p, source_files = _restore_drill_vault(tmp_path)
+    monkeypatch.setattr(recovery.tempfile, "tempdir", str(tmp_path))
+    source_before = {path: path.read_bytes() for path, _ in source_files}
+
+    first = recovery.run_restore_drill(p.root, sample_size=2, max_bytes=1024, synthetic=True)
+    second = recovery.run_restore_drill(p.root, sample_size=2, max_bytes=1024, synthetic=True)
+
+    assert first["status"] == second["status"] == "passed"
+    assert first["selected_sample"] == second["selected_sample"]
+    assert first["selected_sample"]["order"] == "vault index id ascending"
+    assert first["selected_sample"]["count"] == 2
+    assert first["selected_sample"]["total_bytes"] <= 1024
+    assert first["stages"]["restore"]["copied"] == 2
+    assert first["stages"]["verification"]["checked"] == 2
+    assert first["stages"]["cleanup"]["status"] == "passed"
+    assert first["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
+    assert {path: path.read_bytes() for path, _ in source_files} == source_before
+    assert list(tmp_path.glob("localvault-restore-drill-*")) == []
+    assert first["evidence"]["persisted"] is True
+    assert recovery.latest_restore_drill(p.root)["evidence"]["run_id"] == second["evidence"]["run_id"]
+
+
+def test_restore_drill_rejects_a_sample_over_the_byte_budget_before_copying(tmp_path: Path):
+    p, _source_files = _restore_drill_vault(tmp_path)
+
+    result = recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1, synthetic=True)
+
+    assert result["status"] == "failed"
+    assert result["stages"]["preflight"]["status"] == "failed"
+    assert result["stages"]["restore"]["status"] == "not_run"
+    assert result["failures"][0]["stage"] == "preflight"
+    assert result["failures"][0]["file_class"] == "photo"
+    assert result["stages"]["cleanup"]["status"] == "passed"
+
+
+def test_restore_drill_uses_actual_source_size_for_its_byte_budget(tmp_path: Path):
+    p, source_files = _restore_drill_vault(tmp_path)
+    source, _original_data = source_files[0]
+    expanded_data = b"synthetic-expanded-file" * 100
+    source.write_bytes(expanded_data)
+    with db.connect(p.db) as conn:
+        conn.execute(
+            "UPDATE files SET sha256 = ?, size = 1 WHERE path = ?",
+            (hashlib.sha256(expanded_data).hexdigest(), str(source)),
+        )
+
+    result = recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True)
+
+    assert result["status"] == "failed"
+    assert result["stages"]["preflight"]["status"] == "failed"
+    assert result["stages"]["restore"]["status"] == "not_run"
+    assert result["selected_sample"]["total_bytes"] == len(expanded_data)
+
+
+def test_restore_drill_records_temporary_destination_setup_failure(tmp_path: Path, monkeypatch):
+    p, _source_files = _restore_drill_vault(tmp_path)
+
+    def reject_temporary_destination(*_args, **_kwargs):
+        raise OSError("synthetic temp setup failure")
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_temporary_destination)
+
+    result = recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True)
+
+    assert result["status"] == "failed"
+    assert result["stages"]["preflight"]["status"] == "failed"
+    assert result["stages"]["cleanup"]["status"] == "passed"
+    assert result["failures"][0]["stage"] == "preflight"
+    assert result["failures"][0]["file_class"] == "temporary-storage"
+    assert result["evidence"]["persisted"] is True
+
+
+def test_restore_drill_frequency_skips_after_a_recent_success(tmp_path: Path, monkeypatch):
+    p, _source_files = _restore_drill_vault(tmp_path)
+    monkeypatch.setattr(recovery.tempfile, "tempdir", str(tmp_path))
+    recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True)
+
+    result = recovery.run_restore_drill(p.root, sample_size=1, frequency="weekly", max_bytes=1024, synthetic=True)
+
+    assert result["status"] == "not_due"
+    assert result["frequency_policy"]["frequency"] == "weekly"
+    assert result["evidence"]["persisted"] is False
+
+
+def test_restore_drill_weekly_schedule_is_due_seven_days_after_run_started(tmp_path: Path):
+    p, _source_files = _restore_drill_vault(tmp_path)
+    result = recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True)
+    started_at = datetime.fromisoformat(result["started_at_utc"])
+    result["finished_at_utc"] = (started_at + timedelta(seconds=30)).isoformat()
+    report_path = p.reports / "restore-drills" / f"restore-drill-{result['evidence']['run_id']}.json"
+    report_path.write_text(json.dumps(result), encoding="utf-8")
+
+    policy = recovery._restore_drill_frequency_policy(
+        p.root,
+        "weekly",
+        started_at + timedelta(days=7),
+        synthetic=True,
+    )
+
+    assert policy["not_due"] is False
+
+
+def test_restore_drill_rejects_unbounded_options_before_reading_the_vault(tmp_path: Path, monkeypatch):
+    p, _source_files = _restore_drill_vault(tmp_path)
+
+    def fail_if_planning(*_args, **_kwargs):
+        pytest.fail("invalid drill options reached restore planning")
+
+    monkeypatch.setattr(recovery, "plan_restore", fail_if_planning)
+    with pytest.raises(ValueError, match="sample_size"):
+        recovery.run_restore_drill(p.root, sample_size=0, max_bytes=1024)
+    with pytest.raises(ValueError, match="max_bytes"):
+        recovery.run_restore_drill(p.root, sample_size=1, max_bytes=0)
+
+
+def test_latest_restore_drill_fails_closed_on_newer_malformed_evidence(tmp_path: Path):
+    p, _source_files = _restore_drill_vault(tmp_path)
+    recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True)
+    malformed = p.reports / "restore-drills" / "restore-drill-newer.json"
+    malformed.write_text("{", encoding="utf-8")
+    info = malformed.stat()
+    os.utime(malformed, ns=(info.st_atime_ns, info.st_mtime_ns + 10_000_000_000))
+
+    result = recovery.latest_restore_drill(p.root)
+
+    assert result["status"] == "unknown"
+    assert result["evidence"]["persisted"] is True
+
+
+def test_latest_restore_drill_fails_closed_when_evidence_directory_is_unsafe(tmp_path: Path, monkeypatch):
+    p, _source_files = _restore_drill_vault(tmp_path)
+
+    def reject_evidence_path(_root):
+        raise recovery.RestoreValidationError("unsafe evidence directory")
+
+    monkeypatch.setattr(recovery, "_restore_drill_evidence_dir", reject_evidence_path)
+
+    result = recovery.latest_restore_drill(p.root)
+
+    assert result["status"] == "unknown"
+    assert result["evidence"]["persisted"] is True
+
+
+def test_recovery_drill_cli_uses_a_synthetic_fixture_and_omits_sample_paths(tmp_path: Path):
+    p, _source_files = _restore_drill_vault(tmp_path)
+
+    result = runner.invoke(app, ["recovery-drill", "--root", str(p.root), "--sample-size", "1", "--max-bytes", "1024"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "passed"
+    assert payload["selected_count"] == 1
+    assert "one.jpg" not in result.output

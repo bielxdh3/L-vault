@@ -85,6 +85,14 @@ automation:
       time: 04:00
       days:
       - Sunday
+    restore_drill:
+      enabled: false
+      name: Weekly Restore Drill
+      command: recovery-drill --sample-size 20 --max-bytes 1073741824 --frequency weekly
+      frequency: weekly
+      time: '05:00'
+      days:
+      - Sunday
     disk_clone:
       enabled: false
       name: Legacy Bootable Disk Clone

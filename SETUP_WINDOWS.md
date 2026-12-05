@@ -71,7 +71,7 @@ python -m localvault replica-plan --root <VAULT_ROOT> --destination <REPLICA_ROO
 python -m localvault replica --root <VAULT_ROOT> --destination <REPLICA_ROOT>
 ```
 
-Os nomes e horários padrão do agendador são: Daily Backup 02:00, Weekly Takeout Import 03:00 aos domingos e Verify Weekly 04:00 aos domingos. A tarefa Legacy Bootable Disk Clone é legada, desabilitada em novas instalações e não define o clone normal de dados.
+Os nomes e horários padrão do agendador são: Daily Backup 02:00, Weekly Takeout Import 03:00 aos domingos, Verify Weekly 04:00 aos domingos e Weekly Restore Drill 05:00 aos domingos. Restore Drill fica desabilitado por padrão; habilite `automation.tasks.restore_drill` para registrar o teste real no agendador. A tarefa Legacy Bootable Disk Clone é legada, desabilitada em novas instalações e não define o clone normal de dados.
 
 ## Clone de dados do Windows
 

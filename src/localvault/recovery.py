@@ -4,20 +4,30 @@ import ctypes
 import email.policy
 import json
 import os
+import shutil
+import stat
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 from zipfile import ZipFile
 
 from . import db
-from .config import ensure_directories
+from .config import ensure_directories, paths
 from .gmail_takeout import ingest_gmail_takeout
 from .photos import ingest_photos_takeout
 from .reports import RunReport
-from .restore import MAX_ITEMS, execute_restore, plan_restore
+from .restore import (
+    MAX_ITEMS,
+    MANIFEST_NAME,
+    RestoreValidationError,
+    _is_link_or_reparse,
+    _reject_link_components,
+    execute_restore,
+    plan_restore,
+)
 from .utils import atomic_write_text, sha256_file, utc_now
 from .verify import verify_vault
 
@@ -26,6 +36,10 @@ RECOVERY_SAMPLE_LIMIT = MAX_ITEMS
 RECOVERY_FAILURE_LIMIT = 20
 RECOVERY_EVIDENCE_DIR = Path.home() / ".localvault" / "recovery-tests"
 RECOVERY_FREQUENCIES = {"daily": timedelta(days=1), "weekly": timedelta(days=7)}
+DEFAULT_RECOVERY_DRILL_SAMPLE_SIZE = 20
+DEFAULT_RECOVERY_DRILL_MAX_BYTES = 1024 ** 3
+RECOVERY_DRILL_MAX_BYTES = 10 * 1024 ** 3
+RECOVERY_DRILL_EVIDENCE_DIR = "restore-drills"
 
 
 def run_recovery_test(
@@ -202,6 +216,409 @@ def run_recovery_test(
         report_path = RECOVERY_EVIDENCE_DIR / f"recovery-{run_id}.json"
         atomic_write_text(report_path, json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return result
+
+
+def run_restore_drill(
+    root: Path,
+    sample_size: int = DEFAULT_RECOVERY_DRILL_SAMPLE_SIZE,
+    frequency: str | None = None,
+    max_bytes: int = DEFAULT_RECOVERY_DRILL_MAX_BYTES,
+    *,
+    synthetic: bool = False,
+) -> dict[str, object]:
+    """Restore and verify a bounded sample from this vault in temporary storage."""
+    if type(sample_size) is not int or not 1 <= sample_size <= RECOVERY_SAMPLE_LIMIT:
+        raise ValueError(f"sample_size must be an integer between 1 and {RECOVERY_SAMPLE_LIMIT}.")
+    if type(max_bytes) is not int or not 1 <= max_bytes <= RECOVERY_DRILL_MAX_BYTES:
+        raise ValueError(f"max_bytes must be an integer between 1 and {RECOVERY_DRILL_MAX_BYTES}.")
+    if frequency is not None and frequency not in RECOVERY_FREQUENCIES:
+        raise ValueError("frequency must be 'daily' or 'weekly'.")
+
+    p = paths(Path(root).expanduser())
+    now = datetime.now(timezone.utc)
+    frequency_policy = _restore_drill_frequency_policy(p.root, frequency, now, synthetic=synthetic)
+    if frequency_policy and frequency_policy["not_due"]:
+        return {
+            "schema": 1,
+            "status": "not_due",
+            "started_at_utc": None,
+            "finished_at_utc": now.isoformat(),
+            "frequency_policy": frequency_policy,
+            "fixture": {"synthetic": synthetic, "temporary": True, "bounded": True, "real_backup": not synthetic},
+            "evidence": {"format": "json", "synthetic": synthetic, "persisted": False},
+        }
+
+    run_id = uuid.uuid4().hex
+    started_at = utc_now()
+    vault_root = p.root / "vault"
+    selected_sample: dict[str, object] = {
+        "limit": sample_size,
+        "max_bytes": max_bytes,
+        "order": "vault index id ascending",
+        "count": 0,
+        "total_bytes": 0,
+        "items": [],
+    }
+    stages: dict[str, dict[str, object]] = {
+        "preflight": {"status": "not_run"},
+        "restore": {"status": "not_run"},
+        "verification": {"status": "not_run"},
+        "cleanup": {"status": "pending"},
+    }
+    failures: list[dict[str, str]] = []
+    restore_counts = {"selected": 0, "copied": 0, "errors": 0, "bytes": 0}
+    try:
+        temporary = tempfile.TemporaryDirectory(prefix="localvault-restore-drill-")
+    except Exception as exc:
+        _record_failure(failures, "preflight", "temporary-storage", "temporary-storage", exc)
+        stages["preflight"] = {"status": "failed", "selected": 0, "bytes": 0, "max_bytes": max_bytes}
+        stages["cleanup"] = {"status": "passed", "temporary_data_removed": True}
+        result = _restore_drill_report(
+            run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures, "failed"
+        )
+        _persist_restore_drill(p.root, result)
+        return result
+    destination = Path(temporary.name) / "restore"
+    plan = None
+    try:
+        try:
+            plan = plan_restore(p, destination, limit=sample_size)
+            selected_sample = _selected_sample(plan, vault_root, sample_size)
+            selected_sample["max_bytes"] = max_bytes
+            restore_counts["selected"] = len(plan.items)
+            checked_sources: list[tuple[Path, int]] = []
+            if not plan.items:
+                _record_failure(failures, "preflight", "vault-index", "vault-index", "No indexed files are eligible for restoration.")
+            for item in plan.items:
+                if item.status == "error":
+                    _record_failure(
+                        failures,
+                        "preflight",
+                        _file_class(item.source_path),
+                        _relative_item_path(item.source_path, vault_root),
+                        item.error or "Restore selection rejected this source file.",
+                    )
+                    continue
+                try:
+                    source_info = os.lstat(item.source_path)
+                except OSError as exc:
+                    _record_failure(
+                        failures,
+                        "preflight",
+                        _file_class(item.source_path),
+                        _relative_item_path(item.source_path, vault_root),
+                        exc,
+                    )
+                    continue
+                if _is_link_or_reparse(source_info) or not stat.S_ISREG(source_info.st_mode):
+                    _record_failure(
+                        failures,
+                        "preflight",
+                        _file_class(item.source_path),
+                        _relative_item_path(item.source_path, vault_root),
+                        "Indexed source is not a regular non-link file.",
+                    )
+                    continue
+                checked_sources.append((item.source_path, source_info.st_size))
+                if source_info.st_size != item.source_size:
+                    _record_failure(
+                        failures,
+                        "preflight",
+                        _file_class(item.source_path),
+                        _relative_item_path(item.source_path, vault_root),
+                        "Indexed source size does not match the actual file size.",
+                    )
+            selected_sample["total_bytes"] = sum(size for _path, size in checked_sources)
+            if selected_sample["total_bytes"] > max_bytes:
+                cumulative_bytes = 0
+                for source_path, size in checked_sources:
+                    cumulative_bytes += size
+                    if cumulative_bytes > max_bytes:
+                        _record_failure(
+                            failures,
+                            "preflight",
+                            _file_class(source_path),
+                            _relative_item_path(source_path, vault_root),
+                            f"Selected sample exceeds the {max_bytes}-byte drill limit.",
+                        )
+                        break
+            stages["preflight"] = {
+                "status": "failed" if failures else "passed",
+                "selected": len(plan.items),
+                "bytes": selected_sample["total_bytes"],
+                "max_bytes": max_bytes,
+            }
+            if stages["preflight"]["status"] == "passed":
+                free_bytes = shutil.disk_usage(temporary.name).free
+                if free_bytes < selected_sample["total_bytes"]:
+                    _record_failure(
+                        failures,
+                        "preflight",
+                        "temporary-storage",
+                        "temporary-storage",
+                        "The temporary destination does not have enough free space for the selected sample.",
+                    )
+                    stages["preflight"]["status"] = "failed"
+                    stages["preflight"]["free_bytes"] = free_bytes
+        except Exception as exc:
+            _record_failure(failures, "preflight", "vault-index", "vault-index", exc)
+            stages["preflight"] = {"status": "failed", "selected": 0, "bytes": 0, "max_bytes": max_bytes}
+
+        selected_source_paths = {item.source_path for item in plan.items} if plan is not None else set()
+        if stages["preflight"]["status"] == "passed":
+            try:
+                result = execute_restore(p, plan)
+                restore_counts = result.public()["counts"]
+                for item in plan.items:
+                    if item.status == "error":
+                        _record_failure(
+                            failures,
+                            "restore",
+                            _file_class(item.source_path),
+                            _relative_item_path(item.source_path, vault_root),
+                            item.error or "Restore item failed without an error message.",
+                        )
+                restored = result.status == "completed" and restore_counts["copied"] == restore_counts["selected"] and restore_counts["errors"] == 0
+                if not restored and not any(item["stage"] == "restore" for item in failures):
+                    _record_failure(failures, "restore", "restore-output", "restore-output", "Not every selected file was restored.")
+                stages["restore"] = {
+                    "status": "passed" if restored else "failed",
+                    "selected": restore_counts["selected"],
+                    "copied": restore_counts["copied"],
+                    "errors": restore_counts["errors"],
+                    "bytes": restore_counts["bytes"],
+                }
+            except Exception as exc:
+                _record_failure(failures, "restore", "restore-output", "restore-output", exc)
+                stages["restore"] = {"status": "failed", "selected": len(plan.items), "copied": 0, "errors": 1, "bytes": 0}
+
+            if stages["restore"]["status"] == "passed":
+                try:
+                    verification_failures = _restore_match_failures(p, destination, source_paths=selected_source_paths)
+                    verification_failures.extend(_restore_structure_failures(destination, plan, vault_root))
+                    for failure in verification_failures:
+                        _record_failure(failures, "verification", failure["file_class"], failure["item_path"], failure["error"])
+                    stages["verification"] = {
+                        "status": "passed" if not verification_failures else "failed",
+                        "checked": len(selected_source_paths),
+                        "errors": len(verification_failures),
+                    }
+                except Exception as exc:
+                    _record_failure(failures, "verification", "restored-file", "restore-output", exc)
+                    stages["verification"] = {"status": "failed", "checked": 0, "errors": 1}
+            else:
+                stages["verification"] = {"status": "not_run", "reason": "Restore stage did not pass."}
+
+        result = _restore_drill_report(
+            run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures, "running"
+        )
+        _persist_restore_drill(p.root, result)
+    finally:
+        try:
+            temporary.cleanup()
+            stages["cleanup"] = {"status": "passed", "temporary_data_removed": True}
+        except Exception as exc:
+            _record_failure(failures, "cleanup", "temporary-restore", "temporary-restore", exc)
+            stages["cleanup"] = {"status": "failed", "temporary_data_removed": False}
+
+    status = "passed" if all(stages[name]["status"] == "passed" for name in stages) and not failures else "failed"
+    result = _restore_drill_report(
+        run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures, status
+    )
+    _persist_restore_drill(p.root, result)
+    return result
+
+
+def _restore_drill_report(
+    run_id: str,
+    started_at: str,
+    synthetic: bool,
+    frequency_policy: dict[str, object] | None,
+    selected_sample: dict[str, object],
+    stages: dict[str, dict[str, object]],
+    restore_counts: dict[str, int],
+    failures: list[dict[str, str]],
+    status: str,
+) -> dict[str, object]:
+    return {
+        "schema": 1,
+        "status": status,
+        "started_at_utc": started_at,
+        "finished_at_utc": utc_now(),
+        "stages": stages,
+        "restore": restore_counts,
+        "selected_sample": selected_sample,
+        "frequency_policy": frequency_policy,
+        "fixture": {"synthetic": synthetic, "temporary": True, "bounded": True, "real_backup": not synthetic},
+        "evidence": {"format": "json", "synthetic": synthetic, "persisted": True, "run_id": run_id},
+        "failure_count": len(failures),
+        "failures": failures[:RECOVERY_FAILURE_LIMIT],
+        "failures_truncated": len(failures) > RECOVERY_FAILURE_LIMIT,
+        "synthetic_status": (
+            f"synthetic_{status}" if synthetic else None
+        ),
+    }
+
+
+def latest_restore_drill(root: Path) -> dict[str, object] | None:
+    """Return the latest durable restore-drill record, failing closed on corruption."""
+    try:
+        evidence_dir = _restore_drill_evidence_dir(root)
+        if not evidence_dir.exists():
+            return None
+        _reject_link_components(evidence_dir, "Recovery evidence directory")
+        candidates = []
+        for path in evidence_dir.glob("restore-drill-*.json"):
+            info = os.lstat(path)
+            candidates.append((info.st_mtime_ns, path, info))
+    except (OSError, RestoreValidationError):
+        return _invalid_restore_drill_record()
+    if not candidates:
+        return None
+    _mtime, path, info = max(candidates, key=lambda item: item[0])
+    if _is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
+        return _invalid_restore_drill_record()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return _invalid_restore_drill_record()
+    if not _valid_restore_drill_record(value):
+        return _invalid_restore_drill_record()
+    return value
+
+
+def _restore_drill_frequency_policy(
+    root: Path,
+    frequency: str | None,
+    now: datetime,
+    *,
+    synthetic: bool = False,
+) -> dict[str, object] | None:
+    if frequency is None:
+        return None
+    interval = RECOVERY_FREQUENCIES[frequency]
+    previous = None
+    evidence_dir = _restore_drill_evidence_dir(root)
+    try:
+        for path in evidence_dir.glob("restore-drill-*.json"):
+            info = os.lstat(path)
+            if _is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                continue
+            if (
+                not _valid_restore_drill_record(record)
+                or record["status"] != "passed"
+                or record["fixture"]["synthetic"] is not synthetic
+            ):
+                continue
+            timestamp = _parse_recovery_timestamp(record.get("started_at_utc"))
+            if timestamp is not None and (previous is None or timestamp > previous):
+                previous = timestamp
+    except (OSError, RestoreValidationError):
+        previous = None
+    next_eligible = previous + interval if previous else None
+    return {
+        "frequency": frequency,
+        "interval_seconds": int(interval.total_seconds()),
+        "enforced": True,
+        "next_eligible_at_utc": next_eligible.isoformat() if next_eligible else None,
+        "not_due": next_eligible is not None and now < next_eligible,
+    }
+
+
+def _parse_recovery_timestamp(value: object) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _restore_drill_evidence_dir(root: Path) -> Path:
+    evidence_dir = paths(Path(root).expanduser()).reports / RECOVERY_DRILL_EVIDENCE_DIR
+    _reject_link_components(evidence_dir, "Recovery evidence directory")
+    return evidence_dir
+
+
+def _persist_restore_drill(root: Path, result: Mapping[str, object]) -> Path:
+    evidence_dir = _restore_drill_evidence_dir(root)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    _reject_link_components(evidence_dir, "Recovery evidence directory")
+    run_id = str(result["evidence"]["run_id"])
+    path = evidence_dir / f"restore-drill-{run_id}.json"
+    atomic_write_text(path, json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+def _valid_restore_drill_record(value: object) -> bool:
+    if not isinstance(value, dict) or value.get("schema") != 1:
+        return False
+    if value.get("status") not in {"passed", "failed", "running", "unknown"}:
+        return False
+    fixture = value.get("fixture")
+    evidence = value.get("evidence")
+    if not isinstance(fixture, Mapping) or not isinstance(evidence, Mapping):
+        return False
+    synthetic = fixture.get("synthetic")
+    return (
+        type(synthetic) is bool
+        and fixture.get("real_backup") is (not synthetic)
+        and fixture.get("temporary") is True
+        and fixture.get("bounded") is True
+        and evidence.get("synthetic") is synthetic
+        and evidence.get("persisted") is True
+        and isinstance(evidence.get("run_id"), str)
+    )
+
+
+def _invalid_restore_drill_record() -> dict[str, object]:
+    return {
+        "schema": 1,
+        "status": "unknown",
+        "finished_at_utc": None,
+        "fixture": {"synthetic": False, "temporary": True, "bounded": True, "real_backup": False},
+        "evidence": {"format": "json", "synthetic": False, "persisted": True, "run_id": None},
+    }
+
+
+def _restore_structure_failures(destination: Path, plan, vault_root: Path) -> list[dict[str, str]]:
+    vault_root = vault_root.resolve(strict=False)
+    expected = {
+        item.source_path.relative_to(vault_root).as_posix()
+        for item in plan.items
+        if item.status == "copied"
+    }
+    actual: set[str] = set()
+    failures: list[dict[str, str]] = []
+    for path in destination.rglob("*"):
+        relative = path.relative_to(destination).as_posix()
+        try:
+            info = os.lstat(path)
+        except OSError as exc:
+            failures.append({"file_class": "restore-output", "item_path": relative, "error": str(exc)})
+            continue
+        if _is_link_or_reparse(info):
+            failures.append({"file_class": "restore-output", "item_path": relative, "error": "Restored output contains a link."})
+        elif stat.S_ISDIR(info.st_mode):
+            continue
+        elif stat.S_ISREG(info.st_mode):
+            if path == destination / MANIFEST_NAME:
+                continue
+            actual.add(relative)
+        else:
+            failures.append({"file_class": "restore-output", "item_path": relative, "error": "Restored output contains a non-regular entry."})
+    for relative in sorted(expected - actual):
+        failures.append({"file_class": "restore-output", "item_path": relative, "error": "Restored file structure does not match the selected sample."})
+    for relative in sorted(actual - expected):
+        failures.append({"file_class": "restore-output", "item_path": relative, "error": "Unexpected file exists in the restored sample."})
+    return failures
 
 
 def _recovery_frequency_policy(

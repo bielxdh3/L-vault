@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -395,6 +396,44 @@ def test_all_policy_qualified_synthetic_evidence_is_current():
     assert {source["status"] for source in result["sources"].values()} == {"current"}
     assert result["healthy"] is True
     assert result["status"] == "healthy"
+
+
+def test_health_snapshot_uses_latest_persisted_real_restore_drill(tmp_path, monkeypatch):
+    p = _prepared_health(tmp_path, monkeypatch)
+    finished = datetime.now(timezone.utc).isoformat()
+    evidence_dir = p.reports / "restore-drills"
+    evidence_dir.mkdir()
+    (evidence_dir / "restore-drill-1.json").write_text(json.dumps({
+        "schema": 1,
+        "status": "passed",
+        "finished_at_utc": finished,
+        "fixture": {"synthetic": False, "temporary": True, "bounded": True, "real_backup": True},
+        "evidence": {"synthetic": False, "persisted": True, "run_id": "fixture-run"},
+    }), encoding="utf-8")
+
+    source = health_snapshot(p)["metrics"]["recovery_freshness"]["sources"]["restore_drill"]
+
+    assert source["status"] == "current"
+    assert source["timestamp"] == finished
+    assert source["evidence"]["evidence_type"] == "durable"
+
+
+def test_health_snapshot_does_not_count_synthetic_restore_drill_json(tmp_path, monkeypatch):
+    p = _prepared_health(tmp_path, monkeypatch)
+    evidence_dir = p.reports / "restore-drills"
+    evidence_dir.mkdir()
+    (evidence_dir / "restore-drill-1.json").write_text(json.dumps({
+        "schema": 1,
+        "status": "passed",
+        "finished_at_utc": datetime.now(timezone.utc).isoformat(),
+        "fixture": {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False},
+        "evidence": {"synthetic": True, "persisted": True, "run_id": "fixture-run"},
+    }), encoding="utf-8")
+
+    source = health_snapshot(p)["metrics"]["recovery_freshness"]["sources"]["restore_drill"]
+
+    assert source["status"] == "unknown"
+    assert source["reason"] == "synthetic_restore_evidence_not_real"
 
 
 def test_explicit_stale_replica_state_stays_stale():

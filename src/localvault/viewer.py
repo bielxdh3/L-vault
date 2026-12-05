@@ -22,13 +22,15 @@ from jinja2 import pass_context
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import db
-from .backup_score import evaluate_backup_score
+from .backup_score import RestoreEvidence, evaluate_backup_score
 from .config import load_config, paths
 from .auth import SESSION_MAX_AGE, load_auth, verify_password
 from .control_panel import control_panel_data, start_background_command
 from .clone_roles import PROTECTED_ROLE, SOURCE_ROLE, TARGET_ROLE
 from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider, MODE_LABEL
 from .replica import replica_status
+from .recovery import latest_restore_drill
+from .recovery_freshness import recovery_freshness_snapshot
 from .scheduler import merge_automation_config
 from .timeline_projection import project_timeline
 from .vault_index import cleanup_missing_index_entries, dashboard_data, delete_local_file_and_index, open_in_explorer, safe_vault_path
@@ -330,8 +332,54 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     def dashboard(request: Request):
         data = dashboard_data(p)
         data["request"] = request
-        # No dashboard source records explicit failure domains or real restore-drill evidence yet.
-        data["resilience_score"] = evaluate_backup_score((), as_of=datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        restore_drill = latest_restore_drill(p.root)
+        restore_freshness = recovery_freshness_snapshot(
+            daily_backup=None,
+            daily_backup_capture="missing",
+            full_verification=None,
+            replica=None,
+            restore_drill=restore_drill,
+            now=now,
+        )["sources"]["restore_drill"]
+        restore_evidence = None
+        restore_status = "unknown"
+        verified_count = 0
+        failure_summary = None
+        if restore_drill is not None and restore_freshness["evidence"].get("evidence_type") == "durable":
+            report_status = restore_drill.get("status")
+            timestamp = restore_freshness.get("timestamp")
+            if report_status == "failed":
+                restore_status = "failed"
+                restore_evidence = RestoreEvidence(status="failed")
+                failures = restore_drill.get("failures")
+                first_failure = next(
+                    (failure for failure in failures if isinstance(failure, dict)),
+                    None,
+                ) if isinstance(failures, list) else None
+                if first_failure is not None:
+                    stage = first_failure.get("stage")
+                    file_class = first_failure.get("file_class")
+                    if isinstance(stage, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", stage):
+                        if isinstance(file_class, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", file_class):
+                            failure_summary = f"Failed stage: {stage} ({file_class})"
+                        else:
+                            failure_summary = f"Failed stage: {stage}"
+            elif report_status == "passed" and restore_freshness["status"] in {"current", "stale"}:
+                restore_status = "passed" if restore_freshness["status"] == "current" else "stale"
+                parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if timestamp else None
+                restore_evidence = RestoreEvidence(status="passed", last_drill_at=parsed_timestamp)
+            elif report_status == "passed" and restore_freshness["status"] == "failed":
+                restore_status = "failed"
+            sample = restore_drill.get("selected_sample")
+            if report_status == "passed" and isinstance(sample, dict) and type(sample.get("count")) is int and sample["count"] >= 0:
+                verified_count = sample["count"]
+        data["restore_drill"] = {
+            "status": restore_status,
+            "verified_count": verified_count,
+            "failure_summary": failure_summary,
+        }
+        data["resilience_score"] = evaluate_backup_score((), restore_evidence, as_of=now)
         data["replica_evidence"] = replica_status(p)
         data["backup_choices"] = {
             "photos-ingest-takeout": "Importar Takeout/Fotos",

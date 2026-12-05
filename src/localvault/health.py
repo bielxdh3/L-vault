@@ -13,6 +13,7 @@ from .config import VaultPaths, load_config
 from .disk_clone import disk_clone_dashboard_data
 from .locks import lock_is_stale
 from .recovery_freshness import recovery_freshness_snapshot
+from .recovery import latest_restore_drill
 from .replica import replica_status
 
 
@@ -59,6 +60,7 @@ def health_snapshot(p: VaultPaths) -> dict[str, Any]:
         daily_backup_capture=daily_backup_capture,
         full_verification=_freshness_run(last_verification_attempt_row),
         replica=replica,
+        restore_drill=latest_restore_drill(p.root),
     )
     metrics = {
         "filesystem": filesystem,

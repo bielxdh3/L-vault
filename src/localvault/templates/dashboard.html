@@ -30,7 +30,7 @@
   <ul>
     <li>Ultima execucao registrada: {% if stats.last_run %}{{ stats.last_run.source }} - {{ stats.last_run.mode }} - {{ stats.last_run.status }}{% else %}indisponivel{% endif %}.</li>
     <li>Manifesto da replica: {{ replica_evidence.get("status", "unknown") }}. Esse status nao identifica dominio fisico nem comprova uma restauracao.</li>
-    <li>Restore drill: unknown. Synthetic drills are not proof of real vault recovery.</li>
+    <li>Restore drill: {{ restore_drill.status }}{% if restore_drill.verified_count %}; {{ restore_drill.verified_count }} arquivo(s) verificado(s){% endif %}.{% if restore_drill.failure_summary %} {{ restore_drill.failure_summary }}.{% endif %}{% if restore_drill.status == "unknown" %} Synthetic drills are not proof of real vault recovery.{% endif %}</li>
   </ul>
   <h3>Motivos das deducoes e proximas acoes</h3>
   <ul>
