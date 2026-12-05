@@ -19,6 +19,8 @@ VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp", ".m4v"}
 
 
 def ingest_photos_takeout(p: VaultPaths, report: RunReport, dry_run: bool = False, zip_paths: Iterable[Path] | None = None) -> RunReport:
+    if not dry_run:
+        report._import_manifest_enabled = True
     extracted_root = p.manual_imports_inbox / "extracted_google_takeout"
     roots = []
     selected_zips = sorted(zip_paths) if zip_paths is not None else sorted(p.google_takeout_inbox.glob("*.zip"))
@@ -58,7 +60,8 @@ def scan_existing_media(p: VaultPaths, report: RunReport, dry_run: bool = False)
             for path in root.rglob("*"):
                 if path.is_file():
                     digest = sha256_file(path)
-                    db.upsert_file(conn, sha256=digest, path=path, media_type="media", mime_type=guess_mime(path), size=path.stat().st_size, source="scan-media")
+                    if not dry_run:
+                        db.upsert_file(conn, sha256=digest, path=path, media_type="media", mime_type=guess_mime(path), size=path.stat().st_size, source="scan-media")
                     report.imported_count += 1
     return report
 
@@ -90,7 +93,7 @@ def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunRepor
         sidecar_dest = unique_path(dest.with_name(dest.name + ".json"))
         copy_preserve(sidecar, sidecar_dest, dry_run=dry_run)
     if not dry_run:
-        db.upsert_file(conn, sha256=digest, path=dest, original_path=media, media_type=kind, mime_type=guess_mime(dest), size=size, source=source)
+        db.upsert_file(conn, sha256=digest, path=dest, original_path=media, media_type=kind, mime_type=guess_mime(dest), size=size, source=source, run_id=report.run_id)
         conn.execute("""INSERT OR IGNORE INTO photo_items
         (filename,path,sidecar_path,original_path,creation_date,exif_date,google_metadata_date,file_size,mime_type,sha256,width,height,album,media_type)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",

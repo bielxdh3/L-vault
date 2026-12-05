@@ -10,6 +10,8 @@ license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115",
+  # FastAPI 0.165.1 passes logger metadata positionally; OpenTelemetry 1.46 makes it keyword-only.
+  "opentelemetry-api>=1.45.2,<1.46",
   "python-multipart>=0.0.20",
   "itsdangerous>=2.2",
   "uvicorn[standard]>=0.30",

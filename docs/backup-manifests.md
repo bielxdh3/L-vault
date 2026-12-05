@@ -29,6 +29,32 @@ added catalog IDs as part of an older backup. These checks can detect
 persistent catalog changes during verification, but are not an atomic view
 of the database and filesystem.
 
+## Import operation manifests, version 1
+
+Each non-dry import run stores a canonical manifest in `import_manifests`.
+Membership comes only from the operation's explicit `import_run_objects`
+associations, recorded with the file write, and the manifest snapshots each
+object's catalog ID, size, hash and source type. It does not scan the current
+global catalog to infer membership. Objects use logical IDs such as
+`objects/42`; host paths and filenames are omitted. Existing imports are not
+backfilled.
+
+Already-known duplicates and other skipped inputs are not objects captured by
+that run. Their duplicate and failure totals remain in the operation counts, so
+a successful duplicate-only import can have a completed manifest with an empty
+object set. If a duplicate Gmail message causes a missing derived catalog file
+to be materialized, that new file is still associated with the run. Warning or
+failed runs receive `incomplete` status and retain only
+the objects associated before the issue; only a run with status `ok` is marked
+`completed`. Dry runs do not create import manifests.
+
+The manifest digest is stored alongside its canonical JSON in the same local
+SQLite database, and a short digest reference is included in the operation
+report. This slice does not add standalone import-manifest verification, an
+external trust anchor, or a hash chain. The digest therefore detects a payload
+change when the stored digest is trusted separately, but does not authenticate
+a database whose payload and digest were both rewritten.
+
 Object lookup is confined to the managed storage roots. POSIX opens each
 component relative to its parent descriptor with no-follow flags. Windows
 uses directory-relative native handles from a drive root, rejects reparse
@@ -36,4 +62,7 @@ points, and checks the final handle attributes and normalized path. Unsupported
 opening or path forms (including Windows UNC) fail closed, with no pathname
 fallback. This is not a filesystem snapshot: the operator still controls the
 vault directory, and the seal does not pin objects after verification ends.
-Other backup operations and portable verification are outside v1.
+The daily-backup verifier applies only to `backup_manifests`; import manifests
+have a separate operation-specific object set and are not part of that seal.
+Other backup operations and portable verification remain outside the daily
+backup verifier.

@@ -22,6 +22,8 @@ class TakeoutMove:
 
 
 def auto_takeout(p: VaultPaths, report: RunReport, dry_run: bool = False) -> RunReport:
+    if not dry_run:
+        report._import_manifest_enabled = True
     moves = _planned_moves(p, report, dry_run=dry_run)
     never_delete_sources = bool(load_config(p.root).get("safety", {}).get("never_delete_sources", True))
     if dry_run:
