@@ -24,6 +24,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import db
 from .backup_score import RestoreEvidence, evaluate_backup_score
+from .backup_topology import build_backup_copies
 from .config import VaultPaths, load_config, paths
 from .auth import SESSION_MAX_AGE, load_auth, verify_password
 from .control_panel import control_panel_data, start_background_command
@@ -235,9 +236,16 @@ def recovery_dashboard_data(p: VaultPaths) -> dict[str, Any]:
         ).fetchone()
     metrics = health["metrics"]
     freshness = metrics["recovery_freshness"]
+    copies, topology_copies, topology_config_errors = build_backup_copies(
+        load_config(p.root).get("backup_topology"),
+        freshness,
+        metrics.get("replica"),
+        local_reachable=p.root.is_dir(),
+    )
     restore_summary, restore_evidence = _restore_drill_dashboard_summary(
         latest_restore_drill(p.root), freshness["sources"]["restore_drill"]
     )
+    as_of = datetime.now(timezone.utc)
     return {
         "freshness": freshness,
         "filesystem": metrics["filesystem"],
@@ -246,7 +254,9 @@ def recovery_dashboard_data(p: VaultPaths) -> dict[str, Any]:
         "incomplete_runs": [dict(row) for row in incomplete_runs],
         "latest_synthetic_test": dict(synthetic_test) if synthetic_test else None,
         "restore_drill": restore_summary,
-        "resilience_score": evaluate_backup_score((), restore_evidence, as_of=datetime.now(timezone.utc)),
+        "topology_copies": topology_copies,
+        "topology_config_errors": topology_config_errors,
+        "resilience_score": evaluate_backup_score(copies, restore_evidence, as_of=as_of),
     }
 
 

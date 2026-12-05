@@ -48,6 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "google_takeout_sources": [DEFAULT_DOWNLOADS],
     },
+    "backup_topology": {"copies": []},
     "safety": {"minimum_free_gb": 20, "hash_algorithm": "sha256", "never_delete_sources": True},
     "disk_clone": {
         "enabled": False,

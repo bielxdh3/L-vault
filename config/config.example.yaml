@@ -69,6 +69,10 @@ disk_clone:
 # Optional independent replica destination. Leave unset to keep replica disabled.
 # replica:
 #   destination: D:\LocalVault-Replica
+# Declare physical copies explicitly; paths and aliases are not used as domains.
+# Set evidence_source only for the local vault or configured file replica.
+backup_topology:
+  copies: []
 automation:
   task_prefix: LocalVault
   execution_time_limit_hours: 8
