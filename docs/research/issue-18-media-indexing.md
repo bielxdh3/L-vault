@@ -1,6 +1,6 @@
 # Issue #18 media gallery and indexing research
 
-Snapshot date: 2026-12-04. Current L-vault main: `50390c4cfa91e326f27bc51d2549229ee12343ec`. Immich reference: pinned main snapshot `a703878dd77033f004c065951ab13622e35190bf`. Issue #18 is open. The owner approved research, not full Immich adoption.
+Snapshot date: 2026-12-04. L-vault main at the snapshot: `50390c4cfa91e326f27bc51d2549229ee12343ec`. Immich reference: pinned main snapshot `a703878dd77033f004c065951ab13622e35190bf`. Issue #18 is open. The owner approved research, not full Immich adoption.
 
 ## Finding
 
@@ -24,7 +24,7 @@ Immich is AGPL-3.0; L-vault is Apache-2.0. Do not copy Immich code or models wit
 
 ## Synthetic gallery route benchmark
 
-The available run used L-vault source at `10c61d334827e4909ed23dfce6b000d7be73946b8`. The copied `source/src` tree matches all 62 Python, template, and static files at that commit. Since then, the relevant gallery template and photo schema are unchanged; main added the timeline and the separately merged scanner dry-run fix in PR #44.
+The available run used L-vault source at `10c61d334827e4909ed23dfce6b000e2d75728b8`. The copied `source/src` tree matches all 62 Python, template, and static files at that commit. Since then, the relevant gallery template and photo schema are unchanged; main added the timeline and the separately merged scanner dry-run fix in PR #44.
 
 The benchmark used FastAPI `TestClient` in-process, three warmups, and 25 timed requests per page. It did not run a browser or measure network, gzip, layout, indexing, thumbnail generation, CPU, RAM, or disk throughput.
 
