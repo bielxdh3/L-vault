@@ -11,7 +11,6 @@ import time
 from datetime import date, datetime, timezone
 from email import policy
 from email.message import EmailMessage
-from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -34,22 +33,10 @@ from .health import health_snapshot
 from .recovery import latest_restore_drill
 from .replica import replica_status
 from .scheduler import merge_automation_config
-from .timeline_projection import project_timeline
+from .timeline_query import query_timeline_page, timeline_filter_options
 from .vault_index import cleanup_missing_index_entries, dashboard_data, delete_local_file_and_index, open_in_explorer, safe_vault_path
 
 PACKAGE_DIR = Path(__file__).parent
-
-
-def _normalize_exif_timestamp(value: str) -> str:
-    try:
-        return datetime.strptime(value, "%Y:%m:%d %H:%M:%S").date().isoformat()
-    except ValueError:
-        return value
-
-
-def _timeline_people(*values: str | None) -> list[str]:
-    addresses = getaddresses([value for value in values if value])
-    return sorted({part.strip().casefold() for name, address in addresses for part in (name, address) if part.strip()})
 
 
 class TLSConfigurationError(ValueError):
@@ -748,81 +735,26 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         date_from: date | None = None,
         date_to: date | None = None,
         person: str = "",
+        location_filter: str = Query("", alias="location"),
     ):
         if date_from is not None and date_to is not None and date_from > date_to:
             raise HTTPException(422, "date_from must not be after date_to")
-        candidates = []
-        with db.connect(p.db) as conn:
-            messages = conn.execute(
-                "SELECT id,gmail_id,subject,sender,recipients,cc,bcc,message_date,source FROM gmail_messages ORDER BY id"
-            ).fetchall()
-            photos = conn.execute(
-                "SELECT id,filename,media_type,creation_date,google_metadata_date,exif_date FROM photo_items ORDER BY id"
-            ).fetchall()
-
-        for row in messages:
-            evidence = []
-            if row["message_date"]:
-                value = str(row["message_date"])
-                try:
-                    value = parsedate_to_datetime(value).isoformat()
-                except (TypeError, ValueError, IndexError, OverflowError):
-                    pass
-                evidence.append({
-                    "field": "message_date",
-                    "source": "email_date_header",
-                    "value": value,
-                    "confidence": "medium",
-                })
-            identity = str(row["gmail_id"] or row["id"])
-            candidates.append({
-                "source": "gmail",
-                "source_identity": identity,
-                "source_ref": f"gmail://{identity}",
-                "media_type": "email",
-                "timestamp_evidence": evidence,
-                "title": str(row["subject"] or "(Sem assunto)"),
-                "summary": str(row["sender"] or ""),
-                "entities": _timeline_people(row["sender"], row["recipients"], row["cc"], row["bcc"]),
-                "kind_label": "E-mail",
-                "detail_url": f"/gmail/{row['id']}",
-            })
-
-        for row in photos:
-            evidence = []
-            for field, source, confidence in (
-                ("google_metadata_date", "google_metadata", "high"),
-                ("exif_date", "exif", "medium"),
-                ("creation_date", "photo_index", "low"),
-            ):
-                if not row[field]:
-                    continue
-                raw_value = str(row[field])
-                value = _normalize_exif_timestamp(raw_value)
-                if field == "creation_date" and value != raw_value:
-                    source, confidence = "exif", "medium"
-                evidence.append({
-                    "field": field,
-                    "source": source,
-                    "value": value,
-                    "confidence": confidence,
-                })
-            media_type = str(row["media_type"] or "photo")
-            candidates.append({
-                "source": "photos",
-                "source_identity": str(row["id"]),
-                "source_ref": f"photos://{row['id']}",
-                "media_type": media_type,
-                "timestamp_evidence": evidence,
-                "title": str(row["filename"] or f"Mídia {row['id']}"),
-                "summary": "",
-                "kind_label": "Vídeo" if media_type == "video" else "Foto",
-                "detail_url": f"/fotos/{row['id']}",
-            })
-
         page_size = 20
-        sources = sorted({str(item["source"]) for item in candidates})
-        media_types = sorted({str(item["media_type"]) for item in candidates})
+        with db.connect(p.db) as conn:
+            options = timeline_filter_options(conn)
+            if location_filter.strip() and not options.location_available:
+                raise HTTPException(422, "location filter requires catalog location metadata")
+            timeline = query_timeline_page(
+                conn,
+                source=source_filter.strip() or None,
+                media_type=media_filter.strip() or None,
+                date_from=date_from,
+                date_to=date_to,
+                entity=person.strip().casefold() or None,
+                location=location_filter.strip() or None,
+                page=page,
+                page_size=page_size,
+            )
         filters = {
             key: value
             for key, value in (
@@ -831,19 +763,10 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 ("date_from", date_from.isoformat() if date_from else ""),
                 ("date_to", date_to.isoformat() if date_to else ""),
                 ("person", person.strip()),
+                ("location", location_filter.strip()),
             )
             if value
         }
-        timeline = project_timeline(
-            candidates,
-            source=source_filter.strip() or None,
-            media_type=media_filter.strip() or None,
-            date_from=date_from,
-            date_to=date_to,
-            entity=person.strip().casefold() or None,
-            page=page,
-            page_size=page_size,
-        )
         last_page = max(1, (timeline.total + page_size - 1) // page_size)
         if page > last_page:
             return RedirectResponse(f"/timeline?{urlencode({'page': last_page, **filters})}", status_code=303)
@@ -867,8 +790,10 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 "date_from": date_from.isoformat() if date_from else "",
                 "date_to": date_to.isoformat() if date_to else "",
                 "person": person.strip(),
-                "sources": sources,
-                "media_types": media_types,
+                "sources": options.sources,
+                "media_types": options.media_types,
+                "location_available": options.location_available,
+                "location": location_filter.strip(),
             },
         )
 
