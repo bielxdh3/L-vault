@@ -189,6 +189,18 @@ def test_safe_vault_path_can_require_storage_folder(tmp_path: Path):
         raise AssertionError("expected inbox path to be blocked")
 
 
+def test_safe_vault_path_preserves_case_sensitive_path_spelling(monkeypatch, tmp_path: Path):
+    p = ensure_directories(tmp_path / "Vault")
+    target = p.photos / "MixedCase.JPG"
+    target.write_bytes(b"photo")
+    monkeypatch.setattr(os.path, "normcase", lambda path: os.fspath(path).lower())
+    monkeypatch.setattr(os.path, "realpath", lambda path: os.fspath(path))
+
+    resolved = safe_vault_path(p.root, str(target), require_vault=True)
+
+    assert os.fspath(resolved) == os.fspath(target)
+
+
 def test_safe_vault_path_rejects_symlink_escape(tmp_path: Path):
     p = ensure_directories(tmp_path / "vault")
     outside = tmp_path / "outside"
