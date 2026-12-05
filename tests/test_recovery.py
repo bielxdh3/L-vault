@@ -29,13 +29,13 @@ runner = CliRunner()
 
 
 def _public_recovery_json(report: dict[str, object]) -> str:
-    stable = dict(report)
-    stable.pop("started_at_utc", None)
-    stable.pop("finished_at_utc", None)
-    evidence = dict(stable["evidence"])
+    normalized = dict(report)
+    normalized.pop("started_at_utc", None)
+    normalized.pop("finished_at_utc", None)
+    evidence = dict(normalized.get("evidence", {}))
     evidence.pop("run_id", None)
-    stable["evidence"] = evidence
-    return json.dumps(stable, ensure_ascii=False, separators=(",", ":"))
+    normalized["evidence"] = evidence
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
 
 
 @pytest.fixture(autouse=True)
