@@ -14,6 +14,7 @@ import tempfile
 from typing import Callable, Iterator
 
 from .semantic_archive import ArchiveChunk, SemanticArchive
+from .semantic_embeddings import LocalEmbeddingConfig, embed_text
 
 
 _IMAGE_EXTENSIONS = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
@@ -40,6 +41,9 @@ class MediaSource:
 @dataclass(frozen=True, slots=True)
 class MediaProcessingConfig:
     index_dir: Path | None = None
+    semantic_enabled: bool = False
+    embedding_executable: Path | None = None
+    embedding_model: Path | None = None
     ocr_enabled: bool = False
     ocr_executable: Path | None = None
     transcription_enabled: bool = False
@@ -254,8 +258,23 @@ def process_media(
             metadata["mime_type"] = source.mime_type[:512]
         if model_sha256:
             metadata["model_sha256"] = model_sha256
+        embedding = None
+        if config.semantic_enabled is True:
+            result = embed_text(
+                text,
+                config=LocalEmbeddingConfig(
+                    True,
+                    config.embedding_executable,
+                    config.embedding_model,
+                    Path(temporary_root),
+                ),
+            )
+            if result.status != "embedded" or result.embedding is None:
+                return MediaProcessingResult(source.source_ref, result.status, result.reason)
+            embedding = result.embedding
+            metadata.update(result.metadata or {})
         chunk_id = "ocr" if kind == "ocr" else "transcription"
-        chunk = ArchiveChunk(source.source_ref, chunk_id, text, metadata)
+        chunk = ArchiveChunk(source.source_ref, chunk_id, text, metadata, embedding)
         return MediaProcessingResult(source.source_ref, "indexed", chunk=chunk)
 
 
@@ -281,8 +300,8 @@ def _catalog_sources(catalog_path: Path) -> Iterator[MediaSource]:
         connection.close()
 
 
-def _index_path(config: MediaProcessingConfig, root: Path, kind: str) -> Path:
-    base = Path(config.index_dir) if config.index_dir is not None else Path(root) / "index" / "semantic"
+def semantic_index_path(index_dir: Path | str | None, root: Path, kind: str) -> Path:
+    base = Path(index_dir) if index_dir is not None else Path(root) / "index" / "semantic"
     if base.is_symlink():
         raise PermissionError("semantic index directory must not be a link")
     if not base.is_absolute():
@@ -303,6 +322,10 @@ def _index_path(config: MediaProcessingConfig, root: Path, kind: str) -> Path:
         directory.mkdir(mode=0o700, parents=True)
         directory.chmod(0o700)
     return directory / f"{kind}.sqlite"
+
+
+def _index_path(config: MediaProcessingConfig, root: Path, kind: str) -> Path:
+    return semantic_index_path(config.index_dir, root, kind)
 
 
 def rebuild_media_index(

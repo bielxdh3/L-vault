@@ -839,6 +839,8 @@ class SemanticArchive:
         query: str,
         *,
         query_embedding: Sequence[float] | None = None,
+        embedding_model_sha256: str | None = None,
+        embedding_executable_sha256: str | None = None,
         top_k: int = 10,
     ) -> list[SearchResult]:
         if not isinstance(query, str) or len(query) > 4096:
@@ -853,19 +855,31 @@ class SemanticArchive:
         results: list[SearchResult] = []
         with self._connection() as conn:
             dimension = self._dimension(conn)
-            if query_vector is not None and dimension is not None and len(query_vector) != dimension:
-                raise ValueError("query embedding dimension does not match this index")
             for row in conn.execute(
                 "SELECT source_ref, chunk_id, text, metadata, embedding FROM chunks"
             ):
+                try:
+                    metadata = json.loads(row["metadata"])
+                except (TypeError, json.JSONDecodeError) as exc:
+                    raise ValueError("stored metadata is malformed") from exc
+                metadata, _ = self._validate_metadata(metadata)
                 text_terms = self._tokens(row["text"])
                 matches = terms & text_terms
                 lexical_score = len(matches) / len(terms) if matches else None
                 vector_score = None
                 stored_vector = None
-                if row["embedding"] is not None:
+                embedding_matches = (
+                    embedding_model_sha256 is None
+                    or metadata.get("embedding_model_sha256") == embedding_model_sha256
+                ) and (
+                    embedding_executable_sha256 is None
+                    or metadata.get("embedding_executable_sha256") == embedding_executable_sha256
+                )
+                if row["embedding"] is not None and embedding_matches:
                     if dimension is None:
                         raise ValueError("stored embedding dimension is missing")
+                    if query_vector is not None and len(query_vector) != dimension:
+                        raise ValueError("query embedding dimension does not match this index")
                     stored_vector = self._stored_vector(row["embedding"], dimension)
                 if query_vector is not None and stored_vector is not None:
                     vector_score = self._cosine(query_vector, stored_vector)
@@ -876,11 +890,6 @@ class SemanticArchive:
                 evidence = "hybrid" if lexical_score is not None and vector_score is not None else (
                     "lexical" if lexical_score is not None else "vector"
                 )
-                try:
-                    metadata = json.loads(row["metadata"])
-                except (TypeError, json.JSONDecodeError) as exc:
-                    raise ValueError("stored metadata is malformed") from exc
-                metadata, _ = self._validate_metadata(metadata)
                 results.append(SearchResult(
                     source_ref=row["source_ref"],
                     chunk_id=row["chunk_id"],

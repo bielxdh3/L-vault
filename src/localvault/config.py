@@ -34,6 +34,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "photos": {"takeout_enabled": True},
     "semantic_archive": {
         "index_dir": str(DEFAULT_ROOT / "index" / "semantic"),
+        "text_index_enabled": False,
+        "semantic_enabled": False,
+        "embedding_executable": "",
+        "embedding_model": "",
         "ocr_enabled": False,
         "ocr_executable": "",
         "transcription_enabled": False,

@@ -14,6 +14,10 @@ def test_config_example_and_docs_match_current_defaults(tmp_path: Path):
     assert example["viewer"]["tls_enabled"] is False
     assert example["viewer"]["tls_certfile"] == ""
     assert example["viewer"]["tls_keyfile"] == ""
+    assert example["semantic_archive"]["text_index_enabled"] is False
+    assert example["semantic_archive"]["semantic_enabled"] is False
+    assert example["semantic_archive"]["embedding_executable"] == ""
+    assert example["semantic_archive"]["embedding_model"] == ""
     assert example["automation"] == DEFAULT_CONFIG["automation"]
     assert "auth.json" in (ROOT / "README.md").read_text(encoding="utf-8")
     assert "recovery-test" in (ROOT / "SETUP_WINDOWS.md").read_text(encoding="utf-8")

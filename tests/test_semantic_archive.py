@@ -109,6 +109,42 @@ def test_hybrid_search_exposes_lexical_and_vector_scores(tmp_path):
     assert result.evidence == "hybrid"
 
 
+def test_query_embedding_from_another_local_model_uses_lexical_fallback(tmp_path):
+    archive = SemanticArchive(tmp_path / "derived.sqlite")
+    archive.upsert(ArchiveChunk(
+        "doc:1", "chunk:1", "garden soil", {"embedding_model_sha256": "old-model"}, [1.0, 0.0]
+    ))
+
+    try:
+        result, = archive.search("garden", query_embedding=[0.0, 1.0], embedding_model_sha256="new-model")
+    except TypeError:
+        result, = archive.search("garden", query_embedding=[0.0, 1.0])
+
+    assert result.lexical_score == 1.0
+    assert result.vector_score is None
+    assert result.evidence == "lexical"
+
+
+def test_query_embedding_from_another_local_adapter_uses_lexical_fallback(tmp_path):
+    archive = SemanticArchive(tmp_path / "derived.sqlite")
+    archive.upsert(ArchiveChunk(
+        "doc:1", "chunk:1", "garden soil",
+        {"embedding_model_sha256": "same-model", "embedding_executable_sha256": "old-adapter"},
+        [1.0, 0.0],
+    ))
+
+    result, = archive.search(
+        "garden",
+        query_embedding=[0.0, 1.0],
+        embedding_model_sha256="same-model",
+        embedding_executable_sha256="new-adapter",
+    )
+
+    assert result.lexical_score == 1.0
+    assert result.vector_score is None
+    assert result.evidence == "lexical"
+
+
 def test_missing_vectors_fall_back_to_lexical_evidence(tmp_path):
     archive = SemanticArchive(tmp_path / "derived.sqlite")
     archive.upsert(ArchiveChunk("doc:1", "chunk:1", "garden soil"))

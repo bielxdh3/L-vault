@@ -87,6 +87,7 @@ from .reports import RunReport, finish_run, mark_stale_running_runs, start_run
 from .restore import RestoreValidationError, execute_restore, plan_restore
 from .scheduler import generate_schedule_files, list_windows_tasks, merge_automation_config, run_powershell_script
 from .semantic_media import MediaProcessingConfig, rebuild_media_index
+from .semantic_catalog import rebuild_catalog_index, search_semantic_indexes
 from .source_sync import sync_sources as run_source_sync
 from .utils import atomic_write_text, cleanup_stale_temp_files, free_space_bytes, utc_now
 from .verify import verify_vault
@@ -509,22 +510,60 @@ def semantic_index(root: Path = root_option()):
 
     config = MediaProcessingConfig(
         index_dir=configured_path("index_dir"),
+        semantic_enabled=options.get("semantic_enabled") is True,
+        embedding_executable=configured_path("embedding_executable"),
+        embedding_model=configured_path("embedding_model"),
         ocr_enabled=options.get("ocr_enabled") is True,
         ocr_executable=configured_path("ocr_executable"),
         transcription_enabled=options.get("transcription_enabled") is True,
         transcription_executable=configured_path("transcription_executable"),
         transcription_model=configured_path("transcription_model"),
     )
-    report = rebuild_media_index(root, config=config)
-    for result in report.results:
+    catalog_report = rebuild_catalog_index(root, options=options)
+    media_report = rebuild_media_index(root, config=config)
+    results = (*catalog_report.results, *media_report.results)
+    for result in results:
         detail = f" ({result.reason})" if result.reason else ""
         console.print(f"{result.source_ref}: {result.status}{detail}")
-    if not report.results and not report.published:
-        console.print("OCR and transcription are disabled; existing derived indexes were retained.")
+    if not results and not catalog_report.published and not media_report.published:
+        console.print("Text, OCR, and transcription indexing are disabled; existing derived indexes were retained.")
     else:
-        console.print(f"Indexed {report.indexed_count} media item(s); published: {'yes' if report.published else 'no'}.")
-    if any(result.status in {"failed", "unavailable", "stale_source"} for result in report.results):
+        console.print(
+            f"Indexed {catalog_report.indexed_count} text chunk(s) and {media_report.indexed_count} media item(s); "
+            f"published: text={'yes' if catalog_report.published else 'no'}, "
+            f"media={'yes' if media_report.published else 'no'}."
+        )
+    if any(result.status in {"failed", "unavailable", "stale_source"} for result in results):
         raise typer.Exit(code=1)
+
+
+@app.command("semantic-search")
+def semantic_search_command(
+    query: str = typer.Argument(..., help="Text to search in the local semantic archive."),
+    root: Path = root_option(),
+    top_k: int = typer.Option(10, "--top-k", min=1, max=50, help="Maximum number of results."),
+):
+    report = search_semantic_indexes(root, query, options=load_config(root).get("semantic_archive", {}), top_k=top_k)
+    payload = {
+        "status": "results" if report.results else "no_results",
+        "embedding_status": report.embedding_status,
+        "fallback_reason": report.fallback_reason,
+        "warnings": list(report.warnings),
+        "results": [
+            {
+                "source_ref": item.source_ref,
+                "chunk_id": item.chunk_id,
+                "score": item.score,
+                "evidence": item.evidence,
+                "lexical_score": item.lexical_score,
+                "vector_score": item.vector_score,
+                "text": item.text,
+                "metadata": item.metadata,
+            }
+            for item in report.results
+        ],
+    }
+    print(json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
 
 
 @app.command("dedupe")
