@@ -13,6 +13,7 @@ from email import policy
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -23,11 +24,12 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import db
 from .backup_score import evaluate_backup_score
-from .config import load_config, paths
+from .config import VaultPaths, load_config, paths
 from .auth import SESSION_MAX_AGE, load_auth, verify_password
 from .control_panel import control_panel_data, start_background_command
 from .clone_roles import PROTECTED_ROLE, SOURCE_ROLE, TARGET_ROLE
 from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider, MODE_LABEL
+from .health import health_snapshot
 from .replica import replica_status
 from .scheduler import merge_automation_config
 from .timeline_projection import project_timeline
@@ -224,6 +226,30 @@ def _safe_clone_error(exc: Exception) -> str:
     }.get(state, "L-vault could not start the clone. Review disk readiness and local operation details.")
 
 
+def recovery_dashboard_data(p: VaultPaths) -> dict[str, Any]:
+    health = health_snapshot(p)
+    with db.connect(p.db) as conn:
+        incomplete_runs = conn.execute(
+            """SELECT id,source,mode,status,started_at,finished_at,failed_count
+            FROM backup_runs WHERE status IN ('running','warning','failed','interrupted')
+            ORDER BY id DESC LIMIT 10"""
+        ).fetchall()
+        synthetic_test = conn.execute(
+            """SELECT id,source,mode,status,started_at,finished_at,failed_count
+            FROM backup_runs WHERE source='synthetic' AND mode='recovery'
+            ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+    metrics = health["metrics"]
+    return {
+        "freshness": metrics["recovery_freshness"],
+        "filesystem": metrics["filesystem"],
+        "minimum_free_gb": health["minimum_free_gb"],
+        "stale_interrupted_run_count": metrics["stale_interrupted_run_count"],
+        "incomplete_runs": [dict(row) for row in incomplete_runs],
+        "latest_synthetic_test": dict(synthetic_test) if synthetic_test else None,
+    }
+
+
 def _first_party_clone_page(request: Request, templates: Jinja2Templates, value: dict):
     status = _clone_status_for_owner(value)
     return templates.TemplateResponse(
@@ -330,9 +356,9 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     def dashboard(request: Request):
         data = dashboard_data(p)
         data["request"] = request
-        # No dashboard source records explicit failure domains or real restore-drill evidence yet.
+        data["recovery"] = recovery_dashboard_data(p)
+        # Physical failure domains and durable restore-drill evidence are not recorded here.
         data["resilience_score"] = evaluate_backup_score((), as_of=datetime.now(timezone.utc))
-        data["replica_evidence"] = replica_status(p)
         data["backup_choices"] = {
             "photos-ingest-takeout": "Importar Takeout/Fotos",
             "backup-gmail-api": "Somente Gmail",
