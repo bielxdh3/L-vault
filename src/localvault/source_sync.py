@@ -10,6 +10,8 @@ from .utils import copy_preserve, guess_mime, media_kind, sha256_file, unique_pa
 
 
 def sync_sources(p: VaultPaths, report: RunReport, dry_run: bool = False) -> RunReport:
+    if not dry_run:
+        report._import_manifest_enabled = True
     cfg = load_config(p.root).get("source_sync", {})
     if not cfg.get("enabled", True):
         report.warn("Source sync is disabled.")
@@ -39,7 +41,7 @@ def _copy_filtered(conn, source: Path, dest_dir: Path, report: RunReport, dry_ru
             dest = unique_path(dest_dir / file_path.name)
             size = copy_preserve(file_path, dest, dry_run=dry_run)
             if not dry_run:
-                db.upsert_file(conn, sha256=digest, path=dest, original_path=file_path, media_type=media_kind(dest), mime_type=guess_mime(dest), size=size, source=source_name)
+                db.upsert_file(conn, sha256=digest, path=dest, original_path=file_path, media_type=media_kind(dest), mime_type=guess_mime(dest), size=size, source=source_name, run_id=report.run_id)
             report.imported_count += 1
             report.storage_added += size
         except Exception as exc:
