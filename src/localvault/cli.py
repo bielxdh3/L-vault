@@ -86,6 +86,7 @@ from .replica import ReplicaValidationError, execute_replica, plan_replica
 from .reports import RunReport, finish_run, mark_stale_running_runs, start_run
 from .restore import RestoreValidationError, execute_restore, plan_restore
 from .scheduler import generate_schedule_files, list_windows_tasks, merge_automation_config, run_powershell_script
+from .semantic_media import MediaProcessingConfig, rebuild_media_index
 from .source_sync import sync_sources as run_source_sync
 from .utils import atomic_write_text, cleanup_stale_temp_files, free_space_bytes, utc_now
 from .verify import verify_vault
@@ -496,6 +497,34 @@ def open_inboxes(root: Path = root_option()):
 @app.command("scan-media")
 def scan_media(root: Path = root_option(), dry_run: bool = dry_option()):
     finish_cli_command(run_with_report(root, "vault", "scan_media", scan_existing_media, dry_run=dry_run))
+
+
+@app.command("semantic-index")
+def semantic_index(root: Path = root_option()):
+    options = load_config(root).get("semantic_archive", {})
+
+    def configured_path(name: str) -> Path | None:
+        value = options.get(name)
+        return Path(value) if isinstance(value, str) and value.strip() else None
+
+    config = MediaProcessingConfig(
+        index_dir=configured_path("index_dir"),
+        ocr_enabled=options.get("ocr_enabled") is True,
+        ocr_executable=configured_path("ocr_executable"),
+        transcription_enabled=options.get("transcription_enabled") is True,
+        transcription_executable=configured_path("transcription_executable"),
+        transcription_model=configured_path("transcription_model"),
+    )
+    report = rebuild_media_index(root, config=config)
+    for result in report.results:
+        detail = f" ({result.reason})" if result.reason else ""
+        console.print(f"{result.source_ref}: {result.status}{detail}")
+    if not report.results and not report.published:
+        console.print("OCR and transcription are disabled; existing derived indexes were retained.")
+    else:
+        console.print(f"Indexed {report.indexed_count} media item(s); published: {'yes' if report.published else 'no'}.")
+    if any(result.status in {"failed", "unavailable", "stale_source"} for result in report.results):
+        raise typer.Exit(code=1)
 
 
 @app.command("dedupe")
