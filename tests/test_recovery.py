@@ -112,7 +112,7 @@ def test_recovery_sample_size_rejects_invalid_values_before_fixture_work(monkeyp
     def reject_fixture_setup(*_args, **_kwargs):
         pytest.fail("invalid sample size started fixture setup")
 
-    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_fixture_setup)
+    monkeypatch.setattr(recovery, "ensure_directories", reject_fixture_setup)
 
     with pytest.raises(ValueError, match="sample_size"):
         run_recovery_test(sample_size)
@@ -125,6 +125,128 @@ def test_recovery_test_cli_exposes_sample_size():
     payload = json.loads(result.output)
     assert payload["selected_sample"]["limit"] == 1
     assert payload["stages"]["verification"]["checked"] == 1
+
+
+def test_recovery_frequency_policy_skips_a_recent_run_before_fixture_work(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-prior.json").write_text(
+        json.dumps({
+            "status": "passed",
+            "synthetic_status": "synthetic_passed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
+        encoding="utf-8",
+    )
+
+    def reject_fixture_setup(*_args, **_kwargs):
+        pytest.fail("frequency gate started fixture setup")
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_fixture_setup)
+
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "not_due"
+    assert result["frequency_policy"]["frequency"] == "daily"
+    assert result["frequency_policy"]["enforced"] is True
+
+
+def test_recovery_frequency_cli_returns_not_due_without_running_a_second_drill(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-prior.json").write_text(
+        json.dumps({
+            "status": "passed",
+            "synthetic_status": "synthetic_passed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        recovery,
+        "ensure_directories",
+        lambda *_args, **_kwargs: pytest.fail("frequency CLI started fixture setup"),
+    )
+
+    result = runner.invoke(app, ["recovery-test", "--sample-size", "1", "--frequency", "daily"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "not_due"
+    assert payload["frequency_policy"]["frequency"] == "daily"
+
+
+def test_recovery_frequency_rejects_unbounded_value_before_fixture_work(monkeypatch):
+    monkeypatch.setattr(
+        recovery,
+        "ensure_directories",
+        lambda *_args, **_kwargs: pytest.fail("invalid frequency started fixture setup"),
+    )
+
+    with pytest.raises(ValueError, match="frequency"):
+        recovery.run_recovery_test(frequency="hourly")
+
+
+def test_recovery_frequency_allows_the_first_opted_in_drill():
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "passed"
+    assert result["frequency_policy"] == {
+        "frequency": "daily",
+        "interval_seconds": 86400,
+        "enforced": True,
+        "next_eligible_at_utc": None,
+        "not_due": False,
+    }
+
+
+def test_recovery_frequency_ignores_absent_or_malformed_prior_evidence():
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+
+    assert recovery._latest_synthetic_recovery_time() is None
+
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-malformed.json").write_text("{", encoding="utf-8")
+
+    assert recovery._latest_synthetic_recovery_time() is None
+
+
+def test_recovery_frequency_does_not_gate_on_failed_synthetic_evidence():
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-failed.json").write_text(
+        json.dumps({
+            "status": "failed",
+            "synthetic_status": "synthetic_failed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
+        encoding="utf-8",
+    )
+
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "passed"
+    assert result["frequency_policy"]["not_due"] is False
+
+
+@pytest.mark.parametrize(
+    ("checked_at", "not_due"),
+    [
+        (datetime(2026, 12, 4, 11, 59, 59, tzinfo=timezone.utc), True),
+        (datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc), False),
+    ],
+)
+def test_recovery_frequency_boundary_is_deterministic(monkeypatch, checked_at, not_due):
+    previous = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(recovery, "_latest_synthetic_recovery_time", lambda: previous)
+
+    policy = recovery._recovery_frequency_policy("daily", checked_at)
+
+    assert policy["next_eligible_at_utc"] == "2026-12-04T12:00:00+00:00"
+    assert policy["not_due"] is not_due
 
 
 def test_recovery_test_cleans_up_temporary_restored_destination(monkeypatch):
