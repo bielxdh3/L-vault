@@ -131,8 +131,21 @@ def _replica(replica: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]
     if status != "completed":
         return _result("replica", "unknown", evidence_source, None, "replica_status_unrecognized", evidence)
     if replica.get("schema_version") == 2:
-        return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_missing", evidence)
-    timestamp = replica.get("finished_at") or replica.get("timestamp")
+        verification = replica.get("manifest_verification")
+        if verification is None:
+            return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_missing", evidence)
+        if not isinstance(verification, Mapping) or verification.get("status") != "verified":
+            return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_invalid", evidence)
+        digest = replica.get("manifest_sha256")
+        if not isinstance(digest, str) or not digest or verification.get("manifest_sha256") != digest:
+            return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_invalid", evidence)
+        evidence["manifest_sha256"] = digest
+        evidence["manifest_verification"] = dict(verification)
+        manifest = replica.get("manifest")
+        operation = manifest.get("operation") if isinstance(manifest, Mapping) else None
+        timestamp = operation.get("completed_at") if isinstance(operation, Mapping) else None
+    else:
+        timestamp = replica.get("finished_at") or replica.get("timestamp")
     if timestamp is None:
         return _result("replica", "unknown", evidence_source, None, "replica_timestamp_missing", evidence)
     return _freshness_result("replica", evidence_source, timestamp, now, evidence)
