@@ -2,6 +2,8 @@
 
 This crate provides a standalone command-line tool for hashing explicit file paths with SHA-256. It reads the supplied files and writes one result per argument; it does not search for paths or invoke a shell.
 
+Alongside one-shot hashing, the executable supports a persistent session for sequential requests. See the [CLI contract](../../docs/native-integrity-cli.md) for both protocol versions and validation commands.
+
 ## Usage
 
 ```text
