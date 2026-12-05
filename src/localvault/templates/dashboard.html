@@ -14,6 +14,35 @@
     {% endfor %}
   </div>
 </section>
+<section class="panel-block" aria-labelledby="resilience-heading">
+  <h2 id="resilience-heading">Resiliencia do backup</h2>
+  <p><strong>Pontuacao consultiva: {{ resilience_score.score }} / 100</strong></p>
+  <p>Indicador consultivo; nao garante recuperabilidade. Os pontos representam apenas evidencias explicitas. Falta de evidencia nao confirma ausencia de copias; nenhum dominio fisico e deduzido.</p>
+  <dl>
+    <dt>Topologia</dt>
+    <dd>{{ resilience_score.topology.score }} / {{ resilience_score.topology.max_score }} pontos; {{ resilience_score.independent_copy_count }} dominio(s) independente(s) identificado(s).</dd>
+    <dt>Evidencia de backup</dt>
+    <dd>{{ resilience_score.backup_evidence.score }} / {{ resilience_score.backup_evidence.max_score }} pontos; sem dados por dominio para frescor, alcance ou integridade.</dd>
+    <dt>Evidencia de restauracao</dt>
+    <dd>{{ resilience_score.restore_evidence.score }} / {{ resilience_score.restore_evidence.max_score }} pontos; status e data de um teste real desconhecidos.</dd>
+  </dl>
+  <h3>Fatos locais</h3>
+  <ul>
+    <li>Ultima execucao registrada: {% if stats.last_run %}{{ stats.last_run.source }} - {{ stats.last_run.mode }} - {{ stats.last_run.status }}{% else %}indisponivel{% endif %}.</li>
+    <li>Manifesto da replica: {{ replica_evidence.get("status", "unknown") }}. Esse status nao identifica dominio fisico nem comprova uma restauracao.</li>
+    <li>Restore drill: unknown. Synthetic drills are not proof of real vault recovery.</li>
+  </ul>
+  <h3>Motivos das deducoes e proximas acoes</h3>
+  <ul>
+    {% for deduction in resilience_score.deductions %}
+    <li>
+      <strong>{{ deduction.factor }} ({{ deduction.points }} pontos; {{ deduction.component }})</strong>
+      <p>Motivo: <span lang="en">{{ deduction.reason }}</span></p>
+      <p>Proxima acao: <span lang="en">{{ deduction.action }}</span></p>
+    </li>
+    {% endfor %}
+  </ul>
+</section>
 <section class="metrics">
   <div><strong>{{ stats.emails }}</strong><span>Emails no disco</span></div>
   <div><strong>{{ stats.attachments }}</strong><span>Anexos</span></div>
