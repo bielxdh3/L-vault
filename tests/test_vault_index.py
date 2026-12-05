@@ -1,6 +1,8 @@
 from pathlib import Path
 import os
 
+import pytest
+
 from localvault import db
 from localvault.config import ensure_directories
 from localvault.vault_index import cleanup_missing_index_entries, dashboard_data, delete_local_file_and_index, open_in_explorer, safe_vault_path
@@ -65,6 +67,48 @@ def test_dashboard_recent_files_only_shows_vault_paths(tmp_path: Path):
     assert [Path(item["path"]).name for item in recent] == ["photo.jpg"]
 
 
+def test_dashboard_ignores_indexed_files_outside_vault(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="outside", path=outside, media_type="file", mime_type="text/plain", size=9, source="synthetic")
+
+    stats = dashboard_data(p)["stats"]
+
+    assert stats["storage"] == 0
+    assert stats["missing_files"] == 0
+
+
+def test_cleanup_removes_index_entries_outside_vault_without_deleting_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="outside", path=outside, media_type="file", mime_type="text/plain", size=9, source="synthetic")
+
+    removed = cleanup_missing_index_entries(p)
+
+    assert removed == 1
+    assert outside.read_text(encoding="utf-8") == "synthetic"
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+
+
+def test_delete_rejects_paths_outside_vault_without_deleting_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        delete_local_file_and_index(p, outside)
+
+    assert outside.read_text(encoding="utf-8") == "synthetic"
+
+
 def test_safe_vault_path_can_require_storage_folder(tmp_path: Path):
     root = tmp_path / "vault"
     p = ensure_directories(root)
@@ -83,13 +127,27 @@ def test_safe_vault_path_can_require_storage_folder(tmp_path: Path):
 def test_open_in_explorer_quotes_selected_file(monkeypatch, tmp_path: Path):
     if os.name != "nt":
         return
-    target = tmp_path / "folder with spaces" / "file with spaces.mp4"
+    p = ensure_directories(tmp_path / "vault")
+    target = p.photos / "folder with spaces" / "file with spaces.mp4"
     target.parent.mkdir()
     target.write_bytes(b"video")
     calls = []
 
     monkeypatch.setattr("localvault.vault_index.subprocess.Popen", lambda command: calls.append(command))
 
-    open_in_explorer(target)
+    open_in_explorer(p.root, target)
 
-    assert calls == [f'explorer.exe /select,"{target}"']
+    assert calls == [["explorer.exe", f"/select,{target}"]]
+
+
+def test_open_in_explorer_rejects_path_outside_vault(tmp_path: Path):
+    if os.name != "nt":
+        return
+    p = ensure_directories(tmp_path / "vault")
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        open_in_explorer(p.root, outside)
+
+    assert outside.read_text(encoding="utf-8") == "synthetic"

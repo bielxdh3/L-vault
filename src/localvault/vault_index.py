@@ -21,24 +21,31 @@ def source_label(row: Any) -> str:
 
 
 def safe_vault_path(root: Path, value: str, *, require_vault: bool = False) -> Path:
-    requested = Path(value).resolve()
-    root_resolved = root.resolve()
-    if root_resolved != requested and root_resolved not in requested.parents:
+    root_absolute = root.absolute()
+    requested = Path(value).absolute()
+    if not requested.is_relative_to(root_absolute):
         raise ValueError("Path is outside LocalVault.")
     if require_vault:
-        vault_resolved = (root / "vault").resolve()
-        if vault_resolved != requested and vault_resolved not in requested.parents:
+        vault_absolute = root_absolute / "vault"
+        if not requested.is_relative_to(vault_absolute):
             raise ValueError("Path is outside the Vault storage folder.")
+    root_resolved = root.resolve()
+    requested = requested.resolve()
+    if not requested.is_relative_to(root_resolved):
+        raise ValueError("Path is outside LocalVault.")
+    if require_vault and not requested.is_relative_to((root / "vault").resolve()):
+        raise ValueError("Path is outside the Vault storage folder.")
     return requested
 
 
-def open_in_explorer(path: Path) -> None:
+def open_in_explorer(root: Path, path: Path) -> None:
+    path = safe_vault_path(root, str(path), require_vault=True)
     if os.name != "nt":
         return
     target = path if path.exists() else path.parent
     if path.exists() and path.is_file():
         try:
-            subprocess.Popen(f'explorer.exe /select,"{path}"')
+            subprocess.Popen(["explorer.exe", f"/select,{path}"])
         except OSError:
             if path.parent.exists():
                 os.startfile(path.parent)  # type: ignore[attr-defined]
@@ -55,19 +62,27 @@ def dashboard_data(p: VaultPaths) -> dict[str, Any]:
         file_rows = conn.execute("SELECT * FROM files ORDER BY first_seen_at DESC, id DESC LIMIT 25").fetchall()
         existing_files = conn.execute("SELECT path,size FROM files").fetchall()
         stats = {
-            "emails": _existing_count(row["eml_path"] for row in gmail_rows),
+            "emails": _existing_count((row["eml_path"] for row in gmail_rows), p.root),
             "email_indexed": len(gmail_rows),
-            "attachments": _existing_count(row["path"] for row in attachment_rows),
-            "photos": _existing_count(row["path"] for row in photo_rows if row["media_type"] == "photo"),
-            "videos": _existing_count(row["path"] for row in photo_rows if row["media_type"] == "video"),
-            "storage": sum(int(row["size"] or 0) for row in existing_files if Path(row["path"]).exists()),
-            "missing_files": sum(1 for row in existing_files if not Path(row["path"]).exists()),
+            "attachments": _existing_count((row["path"] for row in attachment_rows), p.root),
+            "photos": _existing_count((row["path"] for row in photo_rows if row["media_type"] == "photo"), p.root),
+            "videos": _existing_count((row["path"] for row in photo_rows if row["media_type"] == "video"), p.root),
+            "storage": sum(
+                int(row["size"] or 0)
+                for row in existing_files
+                if (path := _index_path(p.root, row["path"])) is not None and path.exists()
+            ),
+            "missing_files": sum(
+                1
+                for row in existing_files
+                if (path := _index_path(p.root, row["path"])) is not None and not path.exists()
+            ),
             "last_run": conn.execute("SELECT * FROM backup_runs ORDER BY id DESC LIMIT 1").fetchone(),
         }
     recent = []
     for row in file_rows:
-        path = Path(row["path"])
-        if not _is_under(path, vault_root):
+        path = _index_path(p.root, row["path"])
+        if path is None or not path.is_relative_to(vault_root.resolve()):
             continue
         recent.append({
             "path": str(path),
@@ -85,33 +100,38 @@ def cleanup_missing_index_entries(p: VaultPaths) -> int:
     removed = 0
     with db.connect(p.db) as conn:
         for row in conn.execute("SELECT id,path FROM files ORDER BY id").fetchall():
-            path = Path(row["path"])
-            if path.exists():
+            value = str(row["path"] or "")
+            path = _index_path(p.root, value)
+            if path is not None and path.exists():
                 continue
-            removed += _delete_index_for_path(conn, str(path))
+            removed += _delete_index_for_path(conn, value)
         for row in conn.execute("SELECT id,eml_path FROM gmail_messages WHERE eml_path IS NOT NULL AND eml_path != ''").fetchall():
-            path = Path(row["eml_path"])
-            if not path.exists():
+            path = _index_path(p.root, row["eml_path"])
+            if path is None or not path.exists():
                 conn.execute("DELETE FROM gmail_messages WHERE id=?", (row["id"],))
                 removed += 1
         for row in conn.execute("SELECT id,path FROM gmail_attachments WHERE path IS NOT NULL AND path != ''").fetchall():
-            if not Path(row["path"]).exists():
+            path = _index_path(p.root, row["path"])
+            if path is None or not path.exists():
                 conn.execute("DELETE FROM gmail_attachments WHERE id=?", (row["id"],))
                 removed += 1
         for row in conn.execute("SELECT id,path FROM photo_items WHERE path IS NOT NULL AND path != ''").fetchall():
-            if not Path(row["path"]).exists():
+            path = _index_path(p.root, row["path"])
+            if path is None or not path.exists():
                 conn.execute("DELETE FROM photo_items WHERE id=?", (row["id"],))
                 removed += 1
     return removed
 
 
 def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
+    value = str(path)
+    path = safe_vault_path(p.root, value, require_vault=True)
     removed = 0
     if path.exists() and path.is_file():
         path.unlink()
         removed += 1
     with db.connect(p.db) as conn:
-        removed += _delete_index_for_path(conn, str(path))
+        removed += _delete_index_for_path(conn, value)
     return removed
 
 
@@ -124,8 +144,21 @@ def _delete_index_for_path(conn, path: str) -> int:
     return removed
 
 
-def _existing_count(paths) -> int:
-    return sum(1 for value in paths if value and Path(value).exists())
+def _existing_count(paths, root: Path) -> int:
+    return sum(
+        1
+        for value in paths
+        if (path := _index_path(root, value)) is not None and path.exists()
+    )
+
+
+def _index_path(root: Path, value: str | None) -> Path | None:
+    if not value:
+        return None
+    try:
+        return safe_vault_path(root, str(value), require_vault=True)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
 
 
 def _is_under(path: Path, root: Path) -> bool:

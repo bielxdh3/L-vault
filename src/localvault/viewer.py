@@ -571,7 +571,8 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     @app.post("/actions/open-folder")
     def open_folder(path: str = Query(...)):
         try:
-            open_in_explorer(safe_vault_path(p.root, path, require_vault=True))
+            target = safe_vault_path(p.root, path, require_vault=True)
+            open_in_explorer(p.root, target)
         except ValueError:
             raise HTTPException(403)
         return RedirectResponse("/", status_code=303)
@@ -818,6 +819,8 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     def file(path: str = Query(...)):
         try:
             requested = safe_vault_path(p.root, path, require_vault=True)
+            if not requested.is_relative_to((p.root / "vault").resolve()):
+                raise ValueError("Path is outside the Vault storage folder.")
         except ValueError:
             raise HTTPException(403)
         if not requested.exists() or not requested.is_file():
