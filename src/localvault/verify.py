@@ -23,7 +23,7 @@ def verify_vault(
     if capture_manifest and (dry_run or sample_limit is not None):
         raise ValueError("manifest capture requires full verification")
     destination = configured_destination(p)
-    verification_root = (
+    verification_root = None if dry_run or sample_limit is not None else (
         destination
         if destination is not None and not capture_manifest and (destination / MANIFEST_NAME).is_file()
         else p.root if (p.root / MANIFEST_NAME).is_file() else None
@@ -31,10 +31,16 @@ def verify_vault(
     if verification_root is not None:
         cache_evidence = destination is not None and verification_root.resolve(strict=False) == destination.resolve(strict=False)
         if cache_evidence:
-            clear_replica_verification(p)
+            try:
+                clear_replica_verification(p)
+            except (OSError, ValueError):
+                report.warn("Could not clear cached replica verification evidence.")
         evidence = verify_replica_manifest(verification_root)
-        if cache_evidence:
-            persist_replica_verification(p, verification_root, evidence)
+        if cache_evidence and evidence["status"] != "invalid":
+            try:
+                persist_replica_verification(p, verification_root, evidence)
+            except (OSError, ValueError):
+                report.warn("Could not persist cached replica verification evidence.")
         report.manifest_evidence = evidence
         for mismatch in evidence["mismatches"]:
             path = mismatch.get("path", MANIFEST_NAME)

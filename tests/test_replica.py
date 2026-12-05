@@ -190,6 +190,63 @@ def test_replica_status_fails_closed_on_untrusted_verification_time(tmp_path: Pa
     assert status["manifest"] is None
 
 
+@pytest.mark.parametrize("dry_run,sample_limit", [(False, 1), (True, None)])
+def test_vault_verification_skips_replica_hashes_for_sampled_and_dry_runs(
+    monkeypatch, tmp_path: Path, dry_run: bool, sample_limit: int | None,
+):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    def unexpected_object_hash(_path):
+        raise AssertionError("sampled and dry-run vault verification must not hash replica objects")
+
+    monkeypatch.setattr("localvault.replica.sha256_file", unexpected_object_hash)
+    report = verify_vault(
+        p,
+        RunReport(source="vault", mode="verify_sample" if sample_limit is not None else "verify_dry_run"),
+        dry_run=dry_run,
+        sample_limit=sample_limit,
+    )
+
+    assert report.manifest_evidence is None
+    assert report.imported_count == 1
+
+
+@pytest.mark.parametrize(
+    "cache_operation,error_type",
+    [
+        ("clear_replica_verification", ReplicaValidationError),
+        ("persist_replica_verification", OSError),
+    ],
+)
+def test_vault_verification_continues_when_replica_cache_io_fails(
+    monkeypatch, tmp_path: Path, cache_operation: str, error_type: type[Exception],
+):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    def cache_io_failure(*_args, **_kwargs):
+        raise error_type("synthetic cache failure")
+
+    monkeypatch.setattr(f"localvault.verify.{cache_operation}", cache_io_failure)
+    report = verify_vault(p, RunReport(source="vault", mode="verify_full"))
+
+    assert report.imported_count == 1
+    assert report.manifest_evidence["status"] == "verified"
+    assert report.failed_count == 0
+    assert report.warnings
+
+
 def test_completed_replica_writes_versioned_manifest_and_detects_object_tampering(tmp_path: Path):
     p, _ = _fixture(tmp_path)
     destination = tmp_path / "replica"
