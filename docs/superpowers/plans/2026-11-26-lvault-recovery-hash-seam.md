@@ -1,5 +1,7 @@
 # L-Vault recovery hash seam implementation plan
 
+> Scope note: This plan records the original recovery hash seam. PR #31 adds a separate `verify` CLI opt-in requiring an explicit executable path and SHA-256 pin; it adds no executable discovery and leaves Python hashing as the default. See `docs/native-integrity-python-session.md` for that interface.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task by task. Steps use checkbox syntax for tracking.
 
 **Goal:** Let the existing synthetic recovery drill exercise a caller-provided hash function through source verification and copied-fixture verification, while retaining the default Python behavior.
@@ -30,7 +32,7 @@
 
 - An injected callable is used for both indexed source files and restored copies; assert observed call paths include both sides of the synthetic drill.
 - `verify_vault(..., hash_file=...)` propagates a caller-provided hasher exception to its direct caller.
-- `run_recovery_test(..., hash_file=...)` catches stage exceptions and returns a stage-specific failed report; the exception must never become a passing report.
+- `run_recovery_test(..., hash_file=...)` re-raises exceptions from a caller-supplied hasher; exceptions from the default Python hasher become stage-specific failures.
 - Public output remains byte-for-byte equivalent between default and injected hashing.
 - Optional binary parity runs only when the exact local crate build artifact exists; otherwise pytest records an intentional skip.
 - The recovery CLI and existing path-containment checks remain on their current default path.
@@ -38,8 +40,8 @@
 ## Current call-path contract
 
 - Direct `verify_vault` callers receive hasher exceptions; `tests/test_verify.py::test_verify_accepts_caller_hash_callable_and_keeps_partial_report_on_error` covers this boundary.
-- The synthetic `run_recovery_test` API converts integrity or restored-copy hashing exceptions into stage-specific failure details and `status="failed"`; `tests/test_recovery.py::test_recovery_report_keeps_injected_copy_hash_failure_actionable` covers the restored-copy path.
-- These behaviors are intentional: the low-level verifier propagates callback failures, while the recovery drill returns its public diagnostic report.
+- The synthetic `run_recovery_test` API re-raises caller-supplied hasher exceptions from integrity or restored-copy hashing; exceptions from the default Python hasher are reported as stage-specific failures. `tests/test_recovery.py::test_recovery_drill_propagates_injected_copy_hash_failure` covers the restored-copy path.
+- These behaviors are intentional: caller-supplied hasher failures propagate to the caller, while default-hasher failures remain visible in the recovery drill's public diagnostic report.
 
 ---
 

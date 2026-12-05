@@ -18,8 +18,13 @@ from .utils import sha256_file
 
 
 def verify_vault(
-    p: VaultPaths, report: RunReport, dry_run: bool = False, sample_limit: int | None = None,
-    *, capture_manifest: bool = False, hash_file: Callable[[Path], str] = sha256_file,
+    p: VaultPaths,
+    report: RunReport,
+    dry_run: bool = False,
+    sample_limit: int | None = None,
+    *,
+    hash_file: Callable[[Path], str] = sha256_file,
+    capture_manifest: bool = False,
 ) -> RunReport:
     if capture_manifest and (dry_run or sample_limit is not None):
         raise ValueError("manifest capture requires full verification")
