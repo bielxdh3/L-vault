@@ -6,6 +6,7 @@ from typing import Callable
 from . import db
 from .backup_manifest import ManifestObject, catalog_snapshot, observe_object
 from .config import VaultPaths
+from .replica import MANIFEST_NAME, verify_replica_manifest
 from .reports import RunReport
 from .utils import sha256_file
 
@@ -16,6 +17,16 @@ def verify_vault(
 ) -> RunReport:
     if capture_manifest and (dry_run or sample_limit is not None):
         raise ValueError("manifest capture requires full verification")
+    if (p.root / MANIFEST_NAME).is_file():
+        evidence = verify_replica_manifest(p.root)
+        report.manifest_evidence = evidence
+        for mismatch in evidence["mismatches"]:
+            path = mismatch.get("path", MANIFEST_NAME)
+            details = ", ".join(f"{key}={mismatch[key]}" for key in ("expected", "actual") if key in mismatch)
+            report.error(path, f"Replica manifest {mismatch['code']}" + (f": {details}" if details else ""))
+        if not capture_manifest:
+            report.imported_count = int(evidence["checked_count"])
+            return report
     objects: list[ManifestObject] = []
     checked = 0
     with db.connect(p.db) as conn:
