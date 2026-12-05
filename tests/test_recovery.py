@@ -403,6 +403,7 @@ def test_recovery_report_keeps_injected_copy_hash_failure_actionable():
     result = run_recovery_test(hash_file=fail_on_restored_copy)
 
     assert result["status"] == "failed"
+    assert result["stages"]["restore"]["status"] == "passed"
     assert result["stages"]["verification"]["status"] == "failed"
     assert any("synthetic copied-fixture hash failure" in failure["error"] for failure in result["failures"])
 

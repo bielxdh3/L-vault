@@ -147,7 +147,10 @@ def run_recovery_test(
         if restore_result is not None:
             try:
                 verification_failures = _restore_match_failures(
-                    p, destination, source_paths=selected_source_paths, hash_file=hash_file
+                    p,
+                    destination,
+                    source_paths=selected_source_paths,
+                    hash_file=hash_file,
                 )
                 for failure in verification_failures:
                     _record_failure(failures, "verification", failure["file_class"], failure["item_path"], failure["error"])

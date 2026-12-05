@@ -61,7 +61,13 @@ def pinned_integrity_binary() -> Path:
 
 
 def _normalized_recovery(report: dict[str, object]) -> str:
-    return json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    stable = dict(report)
+    stable.pop("started_at_utc", None)
+    stable.pop("finished_at_utc", None)
+    evidence = dict(stable["evidence"])
+    evidence.pop("run_id", None)
+    stable["evidence"] = evidence
+    return json.dumps(stable, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _normalized_verification(report: RunReport) -> tuple[object, ...]:

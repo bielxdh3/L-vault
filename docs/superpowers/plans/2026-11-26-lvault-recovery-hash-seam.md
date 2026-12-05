@@ -29,10 +29,17 @@
 ## Review Focus
 
 - An injected callable is used for both indexed source files and restored copies; assert observed call paths include both sides of the synthetic drill.
-- Hash exceptions still propagate from the recovery drill instead of being converted into a passing report.
+- `verify_vault(..., hash_file=...)` propagates a caller-provided hasher exception to its direct caller.
+- `run_recovery_test(..., hash_file=...)` catches stage exceptions and returns a stage-specific failed report; the exception must never become a passing report.
 - Public output remains byte-for-byte equivalent between default and injected hashing.
 - Optional binary parity runs only when the exact local crate build artifact exists; otherwise pytest records an intentional skip.
 - The recovery CLI and existing path-containment checks remain on their current default path.
+
+## Current call-path contract
+
+- Direct `verify_vault` callers receive hasher exceptions; `tests/test_verify.py::test_verify_accepts_caller_hash_callable_and_keeps_partial_report_on_error` covers this boundary.
+- The synthetic `run_recovery_test` API converts integrity or restored-copy hashing exceptions into stage-specific failure details and `status="failed"`; `tests/test_recovery.py::test_recovery_report_keeps_injected_copy_hash_failure_actionable` covers the restored-copy path.
+- These behaviors are intentional: the low-level verifier propagates callback failures, while the recovery drill returns its public diagnostic report.
 
 ---
 
