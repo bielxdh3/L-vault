@@ -8,11 +8,13 @@ import secrets
 import ssl
 import stat
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email import policy
 from email.message import EmailMessage
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -23,14 +25,14 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import db
 from .backup_score import RestoreEvidence, evaluate_backup_score
-from .config import load_config, paths
+from .config import VaultPaths, load_config, paths
 from .auth import SESSION_MAX_AGE, load_auth, verify_password
 from .control_panel import control_panel_data, start_background_command
 from .clone_roles import PROTECTED_ROLE, SOURCE_ROLE, TARGET_ROLE
 from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider, MODE_LABEL
-from .replica import replica_status
+from .health import health_snapshot
 from .recovery import latest_restore_drill
-from .recovery_freshness import recovery_freshness_snapshot
+from .replica import replica_status
 from .scheduler import merge_automation_config
 from .timeline_projection import project_timeline
 from .vault_index import cleanup_missing_index_entries, dashboard_data, delete_local_file_and_index, open_in_explorer, safe_vault_path
@@ -43,6 +45,11 @@ def _normalize_exif_timestamp(value: str) -> str:
         return datetime.strptime(value, "%Y:%m:%d %H:%M:%S").date().isoformat()
     except ValueError:
         return value
+
+
+def _timeline_people(*values: str | None) -> list[str]:
+    addresses = getaddresses([value for value in values if value])
+    return sorted({part.strip().casefold() for name, address in addresses for part in (name, address) if part.strip()})
 
 
 class TLSConfigurationError(ValueError):
@@ -226,6 +233,103 @@ def _safe_clone_error(exc: Exception) -> str:
     }.get(state, "L-vault could not start the clone. Review disk readiness and local operation details.")
 
 
+def recovery_dashboard_data(p: VaultPaths) -> dict[str, Any]:
+    health = health_snapshot(p)
+    with db.connect(p.db) as conn:
+        incomplete_runs = conn.execute(
+            """SELECT id,source,mode,status,started_at,finished_at,failed_count
+            FROM backup_runs WHERE status IN ('running','warning','failed','interrupted')
+            ORDER BY id DESC LIMIT 10"""
+        ).fetchall()
+        synthetic_test = conn.execute(
+            """SELECT id,source,mode,status,started_at,finished_at,failed_count
+            FROM backup_runs WHERE source='synthetic' AND mode='recovery'
+            ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+    metrics = health["metrics"]
+    freshness = metrics["recovery_freshness"]
+    restore_summary, restore_evidence = _restore_drill_dashboard_summary(
+        latest_restore_drill(p.root), freshness["sources"]["restore_drill"]
+    )
+    return {
+        "freshness": freshness,
+        "filesystem": metrics["filesystem"],
+        "minimum_free_gb": health["minimum_free_gb"],
+        "stale_interrupted_run_count": metrics["stale_interrupted_run_count"],
+        "incomplete_runs": [dict(row) for row in incomplete_runs],
+        "latest_synthetic_test": dict(synthetic_test) if synthetic_test else None,
+        "restore_drill": restore_summary,
+        "resilience_score": evaluate_backup_score((), restore_evidence, as_of=datetime.now(timezone.utc)),
+    }
+
+
+def _restore_drill_dashboard_summary(
+    record: dict[str, object] | None,
+    freshness_source: dict[str, Any],
+) -> tuple[dict[str, Any], RestoreEvidence | None]:
+    """Expose only validated durable evidence that matches the freshness snapshot."""
+    freshness_evidence = freshness_source.get("evidence")
+    freshness_evidence = freshness_evidence if isinstance(freshness_evidence, dict) else {}
+    snapshot_record = freshness_evidence.get("source_evidence")
+    snapshot_record = snapshot_record if isinstance(snapshot_record, dict) else {}
+    record_fixture = record.get("fixture") if isinstance(record, dict) else None
+    record_evidence = record.get("evidence") if isinstance(record, dict) else None
+    record_fixture = record_fixture if isinstance(record_fixture, dict) else {}
+    record_evidence = record_evidence if isinstance(record_evidence, dict) else {}
+    run_id = record_evidence.get("run_id")
+    durable_record = (
+        isinstance(record, dict)
+        and freshness_evidence.get("evidence_type") == "durable"
+        and snapshot_record.get("run_id") == run_id
+        and isinstance(run_id, str)
+        and bool(run_id.strip())
+        and record_fixture.get("synthetic") is False
+        and record_fixture.get("real_backup") is True
+        and record_fixture.get("temporary") is True
+        and record_fixture.get("bounded") is True
+        and record_evidence.get("synthetic") is False
+        and record_evidence.get("persisted") is True
+    )
+    synthetic = freshness_evidence.get("evidence_type") == "synthetic"
+    if not durable_record:
+        summary = {"status": "unknown", "verified_count": 0, "failure_summary": None, "synthetic": synthetic}
+        return summary, None
+
+    assert isinstance(record, dict)
+    status = record.get("status")
+    freshness_status = freshness_source.get("status")
+    summary = {"status": "unknown", "verified_count": 0, "failure_summary": None, "synthetic": False}
+    restore_evidence: RestoreEvidence | None = None
+    if status == "failed":
+        summary["status"] = "failed"
+        restore_evidence = RestoreEvidence(status="failed")
+        failures = record.get("failures")
+        first_failure = next((item for item in failures if isinstance(item, dict)), None) if isinstance(failures, list) else None
+        if first_failure is not None:
+            stage = first_failure.get("stage")
+            file_class = first_failure.get("file_class")
+            if isinstance(stage, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", stage):
+                if isinstance(file_class, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", file_class):
+                    summary["failure_summary"] = f"Failed stage: {stage} ({file_class})"
+                else:
+                    summary["failure_summary"] = f"Failed stage: {stage}"
+    elif status == "passed" and freshness_status in {"current", "stale"}:
+        timestamp = freshness_source.get("timestamp")
+        parsed_timestamp = None
+        if isinstance(timestamp, str):
+            try:
+                parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                parsed_timestamp = None
+        if parsed_timestamp is not None and parsed_timestamp.tzinfo is not None and parsed_timestamp.utcoffset() is not None:
+            summary["status"] = "passed" if freshness_status == "current" else "stale"
+            sample = record.get("selected_sample")
+            if isinstance(sample, dict) and type(sample.get("count")) is int and sample["count"] >= 0:
+                summary["verified_count"] = sample["count"]
+            restore_evidence = RestoreEvidence(status="passed", last_drill_at=parsed_timestamp)
+    return summary, restore_evidence
+
+
 def _first_party_clone_page(request: Request, templates: Jinja2Templates, value: dict):
     status = _clone_status_for_owner(value)
     return templates.TemplateResponse(
@@ -332,55 +436,8 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     def dashboard(request: Request):
         data = dashboard_data(p)
         data["request"] = request
-        now = datetime.now(timezone.utc)
-        restore_drill = latest_restore_drill(p.root)
-        restore_freshness = recovery_freshness_snapshot(
-            daily_backup=None,
-            daily_backup_capture="missing",
-            full_verification=None,
-            replica=None,
-            restore_drill=restore_drill,
-            now=now,
-        )["sources"]["restore_drill"]
-        restore_evidence = None
-        restore_status = "unknown"
-        verified_count = 0
-        failure_summary = None
-        if restore_drill is not None and restore_freshness["evidence"].get("evidence_type") == "durable":
-            report_status = restore_drill.get("status")
-            timestamp = restore_freshness.get("timestamp")
-            if report_status == "failed":
-                restore_status = "failed"
-                restore_evidence = RestoreEvidence(status="failed")
-                failures = restore_drill.get("failures")
-                first_failure = next(
-                    (failure for failure in failures if isinstance(failure, dict)),
-                    None,
-                ) if isinstance(failures, list) else None
-                if first_failure is not None:
-                    stage = first_failure.get("stage")
-                    file_class = first_failure.get("file_class")
-                    if isinstance(stage, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", stage):
-                        if isinstance(file_class, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", file_class):
-                            failure_summary = f"Failed stage: {stage} ({file_class})"
-                        else:
-                            failure_summary = f"Failed stage: {stage}"
-            elif report_status == "passed" and restore_freshness["status"] in {"current", "stale"}:
-                restore_status = "passed" if restore_freshness["status"] == "current" else "stale"
-                parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if timestamp else None
-                restore_evidence = RestoreEvidence(status="passed", last_drill_at=parsed_timestamp)
-            elif report_status == "passed" and restore_freshness["status"] == "failed":
-                restore_status = "failed"
-            sample = restore_drill.get("selected_sample")
-            if report_status == "passed" and isinstance(sample, dict) and type(sample.get("count")) is int and sample["count"] >= 0:
-                verified_count = sample["count"]
-        data["restore_drill"] = {
-            "status": restore_status,
-            "verified_count": verified_count,
-            "failure_summary": failure_summary,
-        }
-        data["resilience_score"] = evaluate_backup_score((), restore_evidence, as_of=now)
-        data["replica_evidence"] = replica_status(p)
+        data["recovery"] = recovery_dashboard_data(p)
+        data["resilience_score"] = data["recovery"]["resilience_score"]
         data["backup_choices"] = {
             "photos-ingest-takeout": "Importar Takeout/Fotos",
             "backup-gmail-api": "Somente Gmail",
@@ -683,11 +740,21 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         return templates.TemplateResponse(request, "foto_detail.html", {"item": item})
 
     @app.get("/timeline", response_class=HTMLResponse)
-    def timeline_page(request: Request, page: int = Query(1, ge=1)):
+    def timeline_page(
+        request: Request,
+        page: int = Query(1, ge=1),
+        source_filter: str = Query("", alias="source"),
+        media_filter: str = Query("", alias="media_type"),
+        date_from: date | None = None,
+        date_to: date | None = None,
+        person: str = "",
+    ):
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise HTTPException(422, "date_from must not be after date_to")
         candidates = []
         with db.connect(p.db) as conn:
             messages = conn.execute(
-                "SELECT id,gmail_id,subject,sender,message_date,source FROM gmail_messages ORDER BY id"
+                "SELECT id,gmail_id,subject,sender,recipients,cc,bcc,message_date,source FROM gmail_messages ORDER BY id"
             ).fetchall()
             photos = conn.execute(
                 "SELECT id,filename,media_type,creation_date,google_metadata_date,exif_date FROM photo_items ORDER BY id"
@@ -716,6 +783,7 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 "timestamp_evidence": evidence,
                 "title": str(row["subject"] or "(Sem assunto)"),
                 "summary": str(row["sender"] or ""),
+                "entities": _timeline_people(row["sender"], row["recipients"], row["cc"], row["bcc"]),
                 "kind_label": "E-mail",
                 "detail_url": f"/gmail/{row['id']}",
             })
@@ -753,10 +821,34 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             })
 
         page_size = 20
-        timeline = project_timeline(candidates, page=page, page_size=page_size)
+        sources = sorted({str(item["source"]) for item in candidates})
+        media_types = sorted({str(item["media_type"]) for item in candidates})
+        filters = {
+            key: value
+            for key, value in (
+                ("source", source_filter.strip()),
+                ("media_type", media_filter.strip()),
+                ("date_from", date_from.isoformat() if date_from else ""),
+                ("date_to", date_to.isoformat() if date_to else ""),
+                ("person", person.strip()),
+            )
+            if value
+        }
+        timeline = project_timeline(
+            candidates,
+            source=source_filter.strip() or None,
+            media_type=media_filter.strip() or None,
+            date_from=date_from,
+            date_to=date_to,
+            entity=person.strip().casefold() or None,
+            page=page,
+            page_size=page_size,
+        )
         last_page = max(1, (timeline.total + page_size - 1) // page_size)
         if page > last_page:
-            return RedirectResponse(f"/timeline?page={last_page}", status_code=303)
+            return RedirectResponse(f"/timeline?{urlencode({'page': last_page, **filters})}", status_code=303)
+        previous_url = f"/timeline?{urlencode({'page': page - 1, **filters})}" if page > 1 else None
+        next_url = f"/timeline?{urlencode({'page': page + 1, **filters})}" if page * page_size < timeline.total else None
         return templates.TemplateResponse(
             request,
             "timeline.html",
@@ -768,6 +860,15 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 "range_end": min(page * page_size, timeline.total),
                 "has_previous": page > 1,
                 "has_next": page * page_size < timeline.total,
+                "previous_url": previous_url,
+                "next_url": next_url,
+                "source": source_filter.strip(),
+                "media_type": media_filter.strip(),
+                "date_from": date_from.isoformat() if date_from else "",
+                "date_to": date_to.isoformat() if date_to else "",
+                "person": person.strip(),
+                "sources": sources,
+                "media_types": media_types,
             },
         )
 

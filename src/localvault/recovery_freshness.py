@@ -179,17 +179,17 @@ def _restore_drill(drill: Mapping[str, Any] | None, now: datetime) -> dict[str, 
         evidence["synthetic"] = True
         evidence["persisted"] = False
         evidence["real_restore_points_available"] = False
-    if status in {"failed", "restore_drill_failed"}:
-        return _result(
-            "restore_drill", "failed", evidence_source, timestamp,
-            "restore_drill_failed", evidence,
-        )
     if synthetic:
         parsed = _parse_aware_datetime(timestamp)
         return _result(
             "restore_drill", "unknown", evidence_source,
             parsed.isoformat() if parsed is not None else None,
             "synthetic_restore_evidence_not_real", evidence,
+        )
+    if status in {"failed", "restore_drill_failed"}:
+        return _result(
+            "restore_drill", "failed", evidence_source, timestamp,
+            "restore_drill_failed", evidence,
         )
     if status not in {"passed", "ok", "restore_drill_passed"}:
         return _result(
