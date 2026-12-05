@@ -10,7 +10,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from localvault import db
+from localvault import db, recovery
 from localvault.cli import app
 from localvault.config import ensure_directories
 from localvault.auto_takeout import auto_takeout
@@ -29,7 +29,50 @@ runner = CliRunner()
 
 
 def _public_recovery_json(report: dict[str, object]) -> str:
-    return json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+    normalized = dict(report)
+    normalized.pop("started_at_utc", None)
+    normalized.pop("finished_at_utc", None)
+    evidence = dict(normalized.get("evidence", {}))
+    evidence.pop("run_id", None)
+    normalized["evidence"] = evidence
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+
+
+@pytest.fixture(autouse=True)
+def isolate_recovery_json(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(recovery, "RECOVERY_EVIDENCE_DIR", tmp_path / "recovery-evidence", raising=False)
+
+
+def test_recovery_test_persists_each_result_as_atomic_synthetic_json(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    replaced = []
+    original_replace = os.replace
+
+    def record_replace(source, destination):
+        if Path(destination).parent == evidence_dir:
+            replaced.append(Path(destination))
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", record_replace)
+
+    first = run_recovery_test(sample_size=1)
+    second = run_recovery_test(sample_size=1)
+
+    assert first.get("synthetic_status") == second.get("synthetic_status") == "synthetic_passed"
+    first_id = first["evidence"]["run_id"]
+    second_id = second["evidence"]["run_id"]
+    assert first_id != second_id
+    first_path = evidence_dir / f"recovery-{first_id}.json"
+    second_path = evidence_dir / f"recovery-{second_id}.json"
+    assert json.loads(first_path.read_text(encoding="utf-8")) == first
+    assert json.loads(second_path.read_text(encoding="utf-8")) == second
+    assert first["evidence"] == {
+        "format": "json",
+        "synthetic": True,
+        "persisted": True,
+        "run_id": first_id,
+    }
+    assert replaced == [first_path, second_path]
 
 
 def test_recovery_command_distinguishes_integrity_and_restore_status():
@@ -39,7 +82,7 @@ def test_recovery_command_distinguishes_integrity_and_restore_status():
     payload = json.loads(result.output)
     assert payload["integrity"]["status"] == "integrity_verified"
     assert payload["restore"]["status"] == "restore_drill_passed"
-    assert payload["fixture"] == {"synthetic": True, "temporary": True, "bounded": True}
+    assert payload["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
 
 
 def test_recovery_drill_is_repeatable_and_sources_are_synthetic():
@@ -48,6 +91,292 @@ def test_recovery_drill_is_repeatable_and_sources_are_synthetic():
 
     assert first["status"] == second["status"] == "passed"
     assert first["restore"]["copied"] == second["restore"]["copied"]
+    assert first["selected_sample"] == second["selected_sample"]
+    assert first["selected_sample"]["count"] == first["restore"]["selected"]
+    assert first["selected_sample"]["items"]
+    assert all(not Path(item["path"]).is_absolute() for item in first["selected_sample"]["items"])
+    assert set(first["stages"]) == {"ingestion", "integrity", "restore", "verification"}
+    assert all(stage["status"] == "passed" for stage in first["stages"].values())
+    assert first["started_at_utc"].endswith("+00:00")
+    assert first["finished_at_utc"].endswith("+00:00")
+
+
+def test_recovery_sample_policy_is_reproducible_and_verifies_only_requested_size():
+    first = run_recovery_test(sample_size=2)
+    second = run_recovery_test(sample_size=2)
+
+    assert first["status"] == second["status"] == "passed"
+    assert first["selected_sample"]["limit"] == 2
+    assert first["selected_sample"]["order"] == "vault index id ascending"
+    assert first["selected_sample"]["count"] == 2
+    assert first["selected_sample"]["items"] == second["selected_sample"]["items"]
+    assert first["stages"]["restore"]["selected"] == 2
+    assert first["stages"]["verification"]["checked"] == 2
+    assert first["synthetic_status"] == "synthetic_passed"
+    assert first["evidence"]["format"] == "json"
+    assert first["evidence"]["synthetic"] is True
+    assert first["evidence"]["persisted"] is True
+
+
+@pytest.mark.parametrize("sample_size", [0, -1, 1001, True, 1.5, "2"])
+def test_recovery_sample_size_rejects_invalid_values_before_fixture_work(monkeypatch, sample_size):
+    def reject_fixture_setup(*_args, **_kwargs):
+        pytest.fail("invalid sample size started fixture setup")
+
+    monkeypatch.setattr(recovery, "ensure_directories", reject_fixture_setup)
+
+    with pytest.raises(ValueError, match="sample_size"):
+        run_recovery_test(sample_size)
+
+
+def test_recovery_test_cli_exposes_sample_size():
+    result = runner.invoke(app, ["recovery-test", "--sample-size", "1"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["selected_sample"]["limit"] == 1
+    assert payload["stages"]["verification"]["checked"] == 1
+
+
+def test_recovery_frequency_policy_skips_a_recent_run_before_fixture_work(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-prior.json").write_text(
+        json.dumps({
+            "status": "passed",
+            "synthetic_status": "synthetic_passed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
+        encoding="utf-8",
+    )
+
+    def reject_fixture_setup(*_args, **_kwargs):
+        pytest.fail("frequency gate started fixture setup")
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", reject_fixture_setup)
+
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "not_due"
+    assert result["frequency_policy"]["frequency"] == "daily"
+    assert result["frequency_policy"]["enforced"] is True
+
+
+def test_recovery_frequency_cli_returns_not_due_without_running_a_second_drill(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-prior.json").write_text(
+        json.dumps({
+            "status": "passed",
+            "synthetic_status": "synthetic_passed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        recovery,
+        "ensure_directories",
+        lambda *_args, **_kwargs: pytest.fail("frequency CLI started fixture setup"),
+    )
+
+    result = runner.invoke(app, ["recovery-test", "--sample-size", "1", "--frequency", "daily"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "not_due"
+    assert payload["frequency_policy"]["frequency"] == "daily"
+
+
+def test_recovery_frequency_rejects_unbounded_value_before_fixture_work(monkeypatch):
+    monkeypatch.setattr(
+        recovery,
+        "ensure_directories",
+        lambda *_args, **_kwargs: pytest.fail("invalid frequency started fixture setup"),
+    )
+
+    with pytest.raises(ValueError, match="frequency"):
+        recovery.run_recovery_test(frequency="hourly")
+
+
+def test_recovery_frequency_allows_the_first_opted_in_drill():
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "passed"
+    assert result["frequency_policy"] == {
+        "frequency": "daily",
+        "interval_seconds": 86400,
+        "enforced": True,
+        "next_eligible_at_utc": None,
+        "not_due": False,
+    }
+
+
+def test_recovery_frequency_ignores_absent_or_malformed_prior_evidence():
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+
+    assert recovery._latest_synthetic_recovery_time() is None
+
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-malformed.json").write_text("{", encoding="utf-8")
+
+    assert recovery._latest_synthetic_recovery_time() is None
+
+
+def test_recovery_frequency_does_not_gate_on_failed_synthetic_evidence():
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    evidence_dir.mkdir(parents=True)
+    (evidence_dir / "recovery-failed.json").write_text(
+        json.dumps({
+            "status": "failed",
+            "synthetic_status": "synthetic_failed",
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+            "fixture": {"synthetic": True},
+        }),
+        encoding="utf-8",
+    )
+
+    result = recovery.run_recovery_test(sample_size=1, frequency="daily")
+
+    assert result["status"] == "passed"
+    assert result["frequency_policy"]["not_due"] is False
+
+
+@pytest.mark.parametrize(
+    ("checked_at", "not_due"),
+    [
+        (datetime(2026, 12, 4, 11, 59, 59, tzinfo=timezone.utc), True),
+        (datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc), False),
+    ],
+)
+def test_recovery_frequency_boundary_is_deterministic(monkeypatch, checked_at, not_due):
+    previous = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(recovery, "_latest_synthetic_recovery_time", lambda: previous)
+
+    policy = recovery._recovery_frequency_policy("daily", checked_at)
+
+    assert policy["next_eligible_at_utc"] == "2026-12-04T12:00:00+00:00"
+    assert policy["not_due"] is not_due
+
+
+def test_recovery_test_cleans_up_temporary_restored_destination(monkeypatch):
+    destinations = []
+    original_plan_restore = recovery.plan_restore
+
+    def record_destination(p, destination, **options):
+        destinations.append(destination)
+        return original_plan_restore(p, destination, **options)
+
+    monkeypatch.setattr(recovery, "plan_restore", record_destination)
+
+    result = run_recovery_test(sample_size=1)
+
+    assert result["status"] == "passed"
+    assert len(destinations) == 1
+    assert not destinations[0].exists()
+
+
+def test_recovery_evidence_is_persisted_before_temporary_fixture_cleanup(monkeypatch):
+    evidence_dir = recovery.RECOVERY_EVIDENCE_DIR
+    original_temporary_directory = recovery.tempfile.TemporaryDirectory
+    cleanup_observations = []
+
+    class ObserveTemporaryDirectory:
+        def __init__(self, *args, **kwargs):
+            self.directory = original_temporary_directory(*args, **kwargs)
+            self.path = None
+
+        def __enter__(self):
+            self.path = self.directory.__enter__()
+            return self.path
+
+        def __exit__(self, *args):
+            reports = list(evidence_dir.glob("recovery-*.json"))
+            cleanup_observations.append((Path(self.path).exists(), bool(reports)))
+            return self.directory.__exit__(*args)
+
+    monkeypatch.setattr(recovery.tempfile, "TemporaryDirectory", ObserveTemporaryDirectory)
+
+    result = run_recovery_test(sample_size=1)
+
+    assert result["status"] == "passed"
+    assert cleanup_observations == [(True, True)]
+
+
+def test_recovery_report_keeps_injected_ingestion_failure_actionable(monkeypatch):
+    def fail_ingestion(*_args, **_kwargs):
+        raise OSError("synthetic ingestion interruption")
+
+    monkeypatch.setattr("localvault.recovery.ingest_photos_takeout", fail_ingestion)
+
+    result = run_recovery_test()
+
+    assert result["status"] == "failed"
+    assert result["stages"]["ingestion"]["status"] == "failed"
+    assert any(
+        failure["stage"] == "ingestion"
+        and failure["file_class"] == "photo-ingestion"
+        and "synthetic ingestion interruption" in failure["error"]
+        for failure in result["failures"]
+    )
+
+
+def test_recovery_report_keeps_injected_restore_item_failure_actionable(monkeypatch):
+    from localvault import recovery
+
+    original_execute_restore = recovery.execute_restore
+
+    def fail_item(p, plan):
+        result = original_execute_restore(p, plan)
+        result.plan.items[0].status = "error"
+        result.plan.items[0].error = "synthetic restore item interruption"
+        result.status = "partial"
+        return result
+
+    monkeypatch.setattr(recovery, "execute_restore", fail_item)
+
+    result = run_recovery_test()
+
+    assert result["status"] == "failed"
+    assert result["stages"]["restore"]["status"] == "failed"
+    assert any(
+        failure["stage"] == "restore"
+        and failure["file_class"]
+        and "synthetic restore item interruption" in failure["error"]
+        for failure in result["failures"]
+    )
+
+
+def test_recovery_report_fails_overall_when_verification_fails_after_restore(monkeypatch):
+    def fail_verification(_p, destination, **_kwargs):
+        assert destination.is_dir()
+        assert any(path.is_file() for path in destination.rglob("*"))
+        return [{
+            "file_class": "photo",
+            "item_path": "synthetic-photo.jpg",
+            "error": "synthetic post-restore verification mismatch",
+        }]
+
+    monkeypatch.setattr("localvault.recovery._restore_match_failures", fail_verification)
+
+    result = run_recovery_test()
+
+    assert result["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
+    assert result["stages"]["restore"]["status"] == "passed"
+    assert result["stages"]["restore"]["copied"] == result["stages"]["restore"]["selected"] > 0
+    assert result["stages"]["restore"]["errors"] == 0
+    assert result["stages"]["verification"]["status"] == "failed"
+    assert result["stages"]["verification"]["errors"] == 1
+    assert result["failures"] == [{
+        "stage": "verification",
+        "file_class": "photo",
+        "item_path": "synthetic-photo.jpg",
+        "error": "synthetic post-restore verification mismatch",
+    }]
+    assert result["status"] == "failed"
+    assert result["restore_drill_passed"] is False
+    assert result["restore"]["status"] == "restore_drill_failed"
 
 
 def test_recovery_drill_matches_public_report_with_injected_hasher():
@@ -65,14 +394,17 @@ def test_recovery_drill_matches_public_report_with_injected_hasher():
     assert any("restore" in path.parts for path in hashed_paths)
 
 
-def test_recovery_drill_propagates_injected_copy_hash_failure():
+def test_recovery_report_keeps_injected_copy_hash_failure_actionable():
     def fail_on_restored_copy(path: Path) -> str:
         if "restore" in path.parts:
             raise RuntimeError("synthetic copied-fixture hash failure")
         return sha256_file(path)
 
-    with pytest.raises(RuntimeError, match="synthetic copied-fixture hash failure"):
-        run_recovery_test(hash_file=fail_on_restored_copy)
+    result = run_recovery_test(hash_file=fail_on_restored_copy)
+
+    assert result["status"] == "failed"
+    assert result["stages"]["verification"]["status"] == "failed"
+    assert any("synthetic copied-fixture hash failure" in failure["error"] for failure in result["failures"])
 
 
 def test_recovery_drill_matches_explicit_hash_v1_binary_when_pinned():
