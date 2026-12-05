@@ -394,18 +394,14 @@ def test_recovery_drill_matches_public_report_with_injected_hasher():
     assert any("restore" in path.parts for path in hashed_paths)
 
 
-def test_recovery_drill_reports_injected_copy_hash_failure():
+def test_recovery_drill_propagates_injected_copy_hash_failure():
     def fail_on_restored_copy(path: Path) -> str:
         if "restore" in path.parts:
             raise RuntimeError("synthetic copied-fixture hash failure")
         return sha256_file(path)
 
-    result = run_recovery_test(hash_file=fail_on_restored_copy)
-
-    assert result["status"] == "failed"
-    assert result["stages"]["restore"]["status"] == "passed"
-    assert result["stages"]["verification"]["status"] == "failed"
-    assert any("synthetic copied-fixture hash failure" in failure["error"] for failure in result["failures"])
+    with pytest.raises(RuntimeError, match="synthetic copied-fixture hash failure"):
+        run_recovery_test(hash_file=fail_on_restored_copy)
 
 
 def test_recovery_drill_matches_explicit_hash_v1_binary_when_pinned():

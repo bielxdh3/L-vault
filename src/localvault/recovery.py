@@ -87,6 +87,8 @@ def run_recovery_test(
         try:
             verify_vault(p, verify_report, hash_file=hash_file)
         except Exception as exc:
+            if hash_file is not sha256_file:
+                raise
             _record_failure(failures, "integrity", "vault-index", "vault-index", exc)
         integrity_verified = verify_report.failed_count == 0 and verify_report.imported_count > 0
         for error in verify_report.errors:
@@ -160,6 +162,8 @@ def run_recovery_test(
                     "errors": len(verification_failures),
                 }
             except Exception as exc:
+                if hash_file is not sha256_file:
+                    raise
                 _record_failure(failures, "verification", "restored-file", "restore-output", exc)
                 stages["verification"] = {"status": "failed", "checked": 0, "errors": 1}
         else:
