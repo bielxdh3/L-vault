@@ -101,7 +101,9 @@ def test_ocr_uses_only_local_copy_and_preserves_source(tmp_path):
         kwargs["stdout"].write(b"A synthetic sign points north.")
         return subprocess.CompletedProcess(arguments, 0)
 
-    result = semantic_media.process_media(source, vault_root=root, config=config, runner=local_runner)
+    result = semantic_media.process_media(
+        source, vault_root=root, config=config, temporary_root=config.index_dir, runner=local_runner
+    )
 
     assert result.status == "indexed"
     assert result.reason == ""
@@ -151,7 +153,9 @@ def test_transcription_requires_and_uses_an_explicit_local_model(tmp_path):
         observed.append((copied_input, output_dir))
         return subprocess.CompletedProcess(arguments, 0)
 
-    result = semantic_media.process_media(source, vault_root=root, config=config, runner=local_runner)
+    result = semantic_media.process_media(
+        source, vault_root=root, config=config, temporary_root=config.index_dir, runner=local_runner
+    )
 
     assert result.status == "indexed"
     assert result.chunk.chunk_id == "transcription"
@@ -239,6 +243,7 @@ def test_stale_source_hash_is_not_indexed(tmp_path):
         source,
         vault_root=root,
         config=config,
+        temporary_root=config.index_dir,
         runner=lambda *args, **kwargs: pytest.fail("stale source was passed to the engine"),
     )
 
