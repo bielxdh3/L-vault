@@ -18,6 +18,7 @@
       <a href="/disk-clone" class="{{ 'active' if request.url.path.startswith('/disk-clone') else '' }}">Clone de dados</a>
       <a href="/backups" class="{{ 'active' if request.url.path == '/backups' else '' }}">Backups</a>
       <a href="/gmail" class="{{ 'active' if request.url.path.startswith('/gmail') else '' }}">Gmail</a>
+      <a href="/timeline" class="{{ 'active' if request.url.path == '/timeline' else '' }}">Linha do tempo</a>
       <a href="/fotos" class="{{ 'active' if request.url.path.startswith('/fotos') else '' }}">Fotos e vídeos</a>
       <a href="/reports" aria-label="Relatórios" class="{{ 'active' if request.url.path == '/reports' else '' }}">Relatórios<span class="sr-only">Relatorios</span></a>
       <a href="/setup" class="{{ 'active' if request.url.path == '/setup' else '' }}">Configuração</a>

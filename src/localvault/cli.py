@@ -69,7 +69,7 @@ from .health import health_snapshot
 from .locks import BackupLock
 from .migrations import migrate_to_takeout_photos
 from .photos import ingest_photos_takeout, scan_existing_media
-from .recovery import run_recovery_test
+from .recovery import RECOVERY_FREQUENCIES, RECOVERY_SAMPLE_LIMIT, run_recovery_test
 from .replica import ReplicaValidationError, execute_replica, plan_replica
 from .reports import RunReport, finish_run, mark_stale_running_runs, start_run
 from .restore import RestoreValidationError, execute_restore, plan_restore
@@ -539,12 +539,33 @@ def restore_command(
         raise typer.Exit(1)
 
 
+def _parse_recovery_frequency(value: str) -> str:
+    if value not in RECOVERY_FREQUENCIES:
+        choices = ", ".join(sorted(RECOVERY_FREQUENCIES))
+        raise typer.BadParameter(f"Invalid frequency {value!r}; choose one of {choices}.")
+    return value
+
+
 @app.command("recovery-test")
-def recovery_test_command():
+def recovery_test_command(
+    sample_size: int = typer.Option(
+        RECOVERY_SAMPLE_LIMIT,
+        "--sample-size",
+        min=1,
+        max=RECOVERY_SAMPLE_LIMIT,
+        help=f"Maximum synthetic files to restore and verify (1-{RECOVERY_SAMPLE_LIMIT}).",
+    ),
+    frequency: Optional[str] = typer.Option(
+        None,
+        "--frequency",
+        parser=_parse_recovery_frequency,
+        help="Opt in to a minimum interval since the previous synthetic drill.",
+    ),
+):
     """Run a bounded synthetic integrity and restore drill in temporary storage."""
-    result = run_recovery_test()
+    result = run_recovery_test(sample_size=sample_size, frequency=frequency)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-    if result["status"] != "passed":
+    if result["status"] not in {"passed", "not_due"}:
         raise typer.Exit(1)
 
 
