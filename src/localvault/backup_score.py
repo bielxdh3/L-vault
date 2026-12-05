@@ -137,10 +137,23 @@ def evaluate_backup_score(
     if reachability_points < 6:
         unreachable_domains = sum(_domain_state(group, "reachable") == "no" for group in domains.values())
         unknown_domains = independent_copy_count - reachable_domains - unreachable_domains
+        reachability_actions = []
+        if unreachable_domains:
+            reachability_actions.append(
+                f"Reconnect and verify a copy in each of {unreachable_domains} unreachable independent failure domain(s)."
+            )
+        if unknown_domains:
+            reachability_actions.append(
+                f"Record a successful reachability check in each of {unknown_domains} unknown independent failure domain(s)."
+            )
+        if independent_copy_count < 3:
+            reachability_actions.append(
+                f"Add or identify {3 - independent_copy_count} more independent failure domain(s) with reachable copies."
+            )
         deductions.append(ScoreDeduction(
             "reachability", "backup_evidence", 6 - reachability_points,
             f"Only {reachable_domains} of 3 target independent domains are reachable; {unreachable_domains} are unreachable and {unknown_domains} are unknown.",
-            "Reconnect each unavailable copy and record a successful reachability check for three independent domains.",
+            " ".join(reachability_actions),
         ))
 
     verified_domains = sum(_domain_state(group, "integrity_verified") == "yes" for group in domains.values())
