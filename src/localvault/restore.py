@@ -194,7 +194,16 @@ def plan_restore(
                 source_object_id=int(row["id"]) if object_ids is not None else None,
             ))
         except RestoreValidationError as exc:
-            items.append(RestoreItem(source, str(row["sha256"] or ""), destination_root, int(row["size"] or 0), action="reject", status="error", error=str(exc)))
+            items.append(RestoreItem(
+                source,
+                str(row["sha256"] or ""),
+                destination_root,
+                int(row["size"] or 0),
+                action="reject",
+                status="error",
+                error=str(exc),
+                source_object_id=int(row["id"]) if object_ids is not None else None,
+            ))
     return RestorePlan(destination_root, media_type, conflict, items, source_manifest, backup_manifest)
 
 

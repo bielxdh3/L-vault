@@ -100,6 +100,27 @@ def test_restore_refuses_a_daily_backup_manifest_changed_after_planning(tmp_path
     assert not destination.exists()
 
 
+def test_pinned_restore_keeps_valid_items_when_one_target_is_rejected(tmp_path: Path):
+    p, files = _prepared(tmp_path)
+    run_id = _seal_daily_backup(p)
+    destination = tmp_path / "restore-with-rejected-item"
+    rejected_target = destination / files[0][0].relative_to(p.root / "vault")
+    rejected_target.mkdir(parents=True)
+    plan = plan_restore(p, destination, backup_run_id=run_id)
+
+    assert plan.items[0].status == "error"
+    assert plan.items[1].status == "planned"
+    result = execute_restore(p, plan)
+
+    assert result.status == "partial"
+    assert plan.items[0].source_object_id == 1
+    assert plan.items[1].source_object_id == 2
+    assert plan.items[1].destination.read_bytes() == files[1][2]
+    written = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert written["items"][0]["source_object_id"] == 1
+    assert written["items"][1]["source_object_id"] == 2
+
+
 def test_restore_plan_cli_accepts_a_daily_backup_run_id(tmp_path: Path):
     p, _ = _prepared(tmp_path)
     run_id = _seal_daily_backup(p)
