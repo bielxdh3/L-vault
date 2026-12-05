@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from . import db
 from .backup_manifest import ManifestObject, catalog_snapshot, observe_object
@@ -18,7 +19,7 @@ from .utils import sha256_file
 
 def verify_vault(
     p: VaultPaths, report: RunReport, dry_run: bool = False, sample_limit: int | None = None,
-    *, capture_manifest: bool = False,
+    *, capture_manifest: bool = False, hash_file: Callable[[Path], str] = sha256_file,
 ) -> RunReport:
     if capture_manifest and (dry_run or sample_limit is not None):
         raise ValueError("manifest capture requires full verification")
@@ -76,7 +77,7 @@ def verify_vault(
             if not path.exists():
                 report.error(path, "Indexed file is missing")
                 continue
-            if sha256_file(path) != expected_hash:
+            if hash_file(path) != expected_hash:
                 report.error(path, "SHA-256 mismatch")
                 continue
             checked += 1
