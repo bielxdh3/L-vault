@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Callable
 from zipfile import ZipFile
 
 from . import db
@@ -30,6 +31,8 @@ RECOVERY_FREQUENCIES = {"daily": timedelta(days=1), "weekly": timedelta(days=7)}
 def run_recovery_test(
     sample_size: int = RECOVERY_SAMPLE_LIMIT,
     frequency: str | None = None,
+    *,
+    hash_file: Callable[[Path], str] = sha256_file,
 ) -> dict[str, object]:
     """Run a bounded recovery drill entirely inside an ephemeral synthetic root."""
     if type(sample_size) is not int or not 1 <= sample_size <= RECOVERY_SAMPLE_LIMIT:
@@ -82,7 +85,7 @@ def run_recovery_test(
 
         verify_report = RunReport(source="vault", mode="verify_full")
         try:
-            verify_vault(p, verify_report)
+            verify_vault(p, verify_report, hash_file=hash_file)
         except Exception as exc:
             _record_failure(failures, "integrity", "vault-index", "vault-index", exc)
         integrity_verified = verify_report.failed_count == 0 and verify_report.imported_count > 0
@@ -143,7 +146,12 @@ def run_recovery_test(
 
         if restore_result is not None:
             try:
-                verification_failures = _restore_match_failures(p, destination, source_paths=selected_source_paths)
+                verification_failures = _restore_match_failures(
+                    p,
+                    destination,
+                    source_paths=selected_source_paths,
+                    hash_file=hash_file,
+                )
                 for failure in verification_failures:
                     _record_failure(failures, "verification", failure["file_class"], failure["item_path"], failure["error"])
                 stages["verification"] = {
@@ -314,8 +322,13 @@ def _write_fixture_zip(path: Path, marker: str = "synthetic") -> Path:
     return path
 
 
-def _restore_matches_index(p, destination: Path) -> bool:
-    return not _restore_match_failures(p, destination)
+def _restore_matches_index(
+    p,
+    destination: Path,
+    *,
+    hash_file: Callable[[Path], str] = sha256_file,
+) -> bool:
+    return not _restore_match_failures(p, destination, hash_file=hash_file)
 
 
 def _restore_match_failures(
@@ -323,6 +336,7 @@ def _restore_match_failures(
     destination: Path,
     *,
     source_paths: set[Path] | None = None,
+    hash_file: Callable[[Path], str] = sha256_file,
 ) -> list[dict[str, str]]:
     with db.connect(p.db) as conn:
         rows = conn.execute("SELECT path,sha256,size FROM files ORDER BY id").fetchall()
@@ -350,7 +364,7 @@ def _restore_match_failures(
             failures.append({"file_class": _file_class(source), "item_path": str(relative), "error": "Restored file is missing."})
         elif target.stat().st_size != int(row["size"] or 0):
             failures.append({"file_class": _file_class(source), "item_path": str(relative), "error": "Restored file size does not match the index."})
-        elif sha256_file(target) != row["sha256"]:
+        elif hash_file(target) != row["sha256"]:
             failures.append({"file_class": _file_class(source), "item_path": str(relative), "error": "Restored file SHA-256 does not match the index."})
     if not rows:
         failures.append({"file_class": "vault-index", "item_path": "vault-index", "error": "No indexed files were restored."})
