@@ -20,22 +20,50 @@ def source_label(row: Any) -> str:
     return "Arquivo"
 
 
-def safe_vault_path(root: Path, value: str, *, require_vault: bool = False) -> Path:
-    root_absolute = root.absolute()
-    requested = Path(value).absolute()
-    if not requested.is_relative_to(root_absolute):
+def safe_vault_path(
+    root: Path,
+    value: str,
+    *,
+    require_vault: bool = False,
+    allow_managed_inbox: bool = False,
+) -> Path:
+    root_display_path = os.path.abspath(os.fspath(root))
+    requested_display_path = os.path.abspath(os.fspath(value))
+    root_absolute = os.path.normcase(root_display_path)
+    requested_absolute = os.path.normcase(requested_display_path)
+    root_prefix = os.path.join(root_absolute, "")
+    if not requested_absolute.startswith(root_prefix):
         raise ValueError("Path is outside LocalVault.")
     if require_vault:
-        vault_absolute = root_absolute / "vault"
-        if not requested.is_relative_to(vault_absolute):
+        vault_absolute = os.path.normcase(os.path.join(root_absolute, "vault"))
+        if not requested_absolute.startswith(os.path.join(vault_absolute, "")):
             raise ValueError("Path is outside the Vault storage folder.")
-    root_resolved = root.resolve()
-    requested = requested.resolve()
-    if not requested.is_relative_to(root_resolved):
+    elif allow_managed_inbox:
+        vault_absolute = os.path.normcase(os.path.join(root_absolute, "vault"))
+        inbox_absolute = os.path.normcase(os.path.join(root_absolute, "inbox", "google_takeout"))
+        if (
+            not requested_absolute.startswith(os.path.join(vault_absolute, ""))
+            and not requested_absolute.startswith(os.path.join(inbox_absolute, ""))
+        ):
+            raise ValueError("Path is outside managed LocalVault storage.")
+
+    root_resolved = os.path.normcase(os.path.realpath(root_absolute))
+    requested_resolved = os.path.normcase(os.path.realpath(requested_absolute))
+    if not requested_resolved.startswith(os.path.join(root_resolved, "")):
         raise ValueError("Path is outside LocalVault.")
-    if require_vault and not requested.is_relative_to((root / "vault").resolve()):
-        raise ValueError("Path is outside the Vault storage folder.")
-    return requested
+    if require_vault:
+        vault_resolved = os.path.normcase(os.path.realpath(os.path.join(root_absolute, "vault")))
+        if not requested_resolved.startswith(os.path.join(vault_resolved, "")):
+            raise ValueError("Path is outside the Vault storage folder.")
+    elif allow_managed_inbox:
+        vault_resolved = os.path.normcase(os.path.realpath(os.path.join(root_absolute, "vault")))
+        inbox_resolved = os.path.normcase(os.path.realpath(os.path.join(root_absolute, "inbox", "google_takeout")))
+        if (
+            not requested_resolved.startswith(os.path.join(vault_resolved, ""))
+            and not requested_resolved.startswith(os.path.join(inbox_resolved, ""))
+        ):
+            raise ValueError("Path is outside managed LocalVault storage.")
+    return Path(requested_display_path)
 
 
 def open_in_explorer(root: Path, path: Path) -> None:
@@ -102,22 +130,22 @@ def cleanup_missing_index_entries(p: VaultPaths) -> int:
         for row in conn.execute("SELECT id,path FROM files ORDER BY id").fetchall():
             value = str(row["path"] or "")
             path = _index_path(p.root, value)
-            if path is not None and path.exists():
+            if path is None or path.exists():
                 continue
             removed += _delete_index_for_path(conn, value)
         for row in conn.execute("SELECT id,eml_path FROM gmail_messages WHERE eml_path IS NOT NULL AND eml_path != ''").fetchall():
             path = _index_path(p.root, row["eml_path"])
-            if path is None or not path.exists():
+            if path is not None and not path.exists():
                 conn.execute("DELETE FROM gmail_messages WHERE id=?", (row["id"],))
                 removed += 1
         for row in conn.execute("SELECT id,path FROM gmail_attachments WHERE path IS NOT NULL AND path != ''").fetchall():
             path = _index_path(p.root, row["path"])
-            if path is None or not path.exists():
+            if path is not None and not path.exists():
                 conn.execute("DELETE FROM gmail_attachments WHERE id=?", (row["id"],))
                 removed += 1
         for row in conn.execute("SELECT id,path FROM photo_items WHERE path IS NOT NULL AND path != ''").fetchall():
             path = _index_path(p.root, row["path"])
-            if path is None or not path.exists():
+            if path is not None and not path.exists():
                 conn.execute("DELETE FROM photo_items WHERE id=?", (row["id"],))
                 removed += 1
     return removed
@@ -156,7 +184,7 @@ def _index_path(root: Path, value: str | None) -> Path | None:
     if not value:
         return None
     try:
-        return safe_vault_path(root, str(value), require_vault=True)
+        return safe_vault_path(root, str(value), allow_managed_inbox=True)
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
 

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
 from pathlib import Path
 
 import pytest
@@ -236,8 +239,32 @@ def test_launch_creates_identity_bound_assisted_session_and_requires_owner_selec
     assert session["source"]["disk_number"] == 0
     assert session["target"]["disk_number"] == 1
     assert session["protected"]["disk_number"] == 2
+    stored_session = json.loads(provider.sessions.path.read_text(encoding="utf-8"))
+    assert "integrity_sha256" in stored_session
+    assert "hmac" not in stored_session
+    assert not provider.enrollment.secret_path.exists()
     with pytest.raises(DiskCloneBlocked):
         provider.revalidate_before_overwrite(session["session_id"], selected_devices_verified=False)
+
+
+def test_legacy_assisted_session_migrates_without_persisting_its_key(tmp_path: Path):
+    provider = _provider(tmp_path)
+    provider.launch()
+    legacy_secret = b"synthetic legacy DiskGenius key"
+    provider.enrollment.secret_path.write_bytes(legacy_secret)
+    payload = json.loads(provider.sessions.path.read_text(encoding="utf-8"))["payload"]
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    provider.sessions.path.write_text(
+        json.dumps({"payload": payload, "hmac": hmac.new(legacy_secret, body, hashlib.sha256).hexdigest()}),
+        encoding="utf-8",
+    )
+
+    assert provider.sessions.load() == payload
+
+    migrated = json.loads(provider.sessions.path.read_text(encoding="utf-8"))
+    assert "integrity_sha256" in migrated
+    assert "hmac" not in migrated
+    assert not provider.enrollment.secret_path.exists()
 
 
 def test_revalidation_rejects_stale_disk_number_or_volume_mapping(tmp_path: Path):

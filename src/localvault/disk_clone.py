@@ -876,18 +876,26 @@ class EnrollmentStore:
         self.manifest_path = self.p.config / ENROLLMENT_FILE
         self.secret_path = self.p.config / ENROLLMENT_SECRET_FILE
 
-    def _secret(self, create: bool = False) -> bytes | None:
-        if self.secret_path.exists():
-            return self.secret_path.read_bytes()
-        if not create:
-            return None
-        secret = os.urandom(32)
-        atomic_write_bytes(self.secret_path, secret)
+    def _legacy_secret(self) -> bytes | None:
         try:
-            self.secret_path.chmod(0o600)
+            return self.secret_path.read_bytes()
         except OSError:
-            pass
-        return secret
+            return None
+
+    def _has_legacy_signed_data(self) -> bool:
+        try:
+            signed = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(signed, dict) and "hmac" in signed
+
+    def _remove_legacy_secret(self) -> None:
+        if self._has_legacy_signed_data():
+            return
+        try:
+            self.secret_path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise DiskCloneBlocked("Chave local antiga nao pode ser removida; operacao bloqueada.", "blocked_identity") from exc
 
     def save(self, source: DiskIdentity, target: DiskIdentity, provider: str, mode: str) -> Enrollment:
         if not _clean(provider) or not _clean(mode):
@@ -897,29 +905,42 @@ class EnrollmentStore:
         if source.matches(target, require_strong=False):
             raise DiskCloneBlocked("Origem e destino nao podem ser o mesmo disco.", "blocked_identity")
         enrollment = Enrollment(source, target, provider, mode, utc_now(), ENROLLMENT_SCHEMA)
-        secret = self._secret(create=True)
-        assert secret is not None
         payload = enrollment.payload()
-        signed = {"payload": payload, "hmac": hmac.new(secret, canonical_json(payload), hashlib.sha256).hexdigest()}
+        signed = {"payload": payload, "integrity_sha256": hashlib.sha256(canonical_json(payload)).hexdigest()}
         atomic_write_text(self.manifest_path, json.dumps(signed, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
             self.manifest_path.chmod(0o600)
         except OSError:
             pass
+        self._remove_legacy_secret()
         return enrollment
 
     def load(self) -> Enrollment | None:
         if not self.manifest_path.exists():
             return None
-        secret = self._secret()
-        if not secret:
-            raise DiskCloneBlocked("Segredo local de inscricao ausente.", "blocked_identity")
         try:
             signed = json.loads(self.manifest_path.read_text(encoding="utf-8"))
             payload = signed["payload"]
-            expected = hmac.new(secret, canonical_json(payload), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(str(signed.get("hmac", "")), expected):
+            if not isinstance(payload, dict):
+                raise TypeError("invalid enrollment payload")
+            payload_bytes = canonical_json(payload)
+            expected = hashlib.sha256(payload_bytes).hexdigest()
+            if "integrity_sha256" in signed:
+                valid = hmac.compare_digest(str(signed.get("integrity_sha256", "")), expected)
+            elif "hmac" in signed:
+                secret = self._legacy_secret()
+                if secret is None:
+                    raise DiskCloneBlocked("Segredo local antigo de inscricao ausente.", "blocked_identity")
+                legacy_expected = hmac.new(secret, payload_bytes, hashlib.sha256).hexdigest()
+                valid = hmac.compare_digest(str(signed.get("hmac", "")), legacy_expected)
+            else:
+                valid = False
+            if not valid:
                 raise DiskCloneBlocked("Manifesto de inscricao adulterado.", "blocked_identity")
+            if "hmac" in signed:
+                migrated = {"payload": payload, "integrity_sha256": expected}
+                atomic_write_text(self.manifest_path, json.dumps(migrated, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._remove_legacy_secret()
             schema = _safe_int(payload.get("schema"), 1)
             if schema != ENROLLMENT_SCHEMA:
                 raise DiskCloneBlocked("Manifesto de inscricao antigo ou desconhecido; reinscricao obrigatoria.", "re_enrollment_required")

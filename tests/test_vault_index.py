@@ -91,10 +91,41 @@ def test_cleanup_removes_index_entries_outside_vault_without_deleting_files(tmp_
 
     removed = cleanup_missing_index_entries(p)
 
-    assert removed == 1
+    assert removed == 0
     assert outside.read_text(encoding="utf-8") == "synthetic"
     with db.connect(p.db) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+
+
+def test_cleanup_ignores_catalog_entry_outside_localvault_root(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    external = tmp_path / "synthetic-external.txt"
+    external.write_text("synthetic", encoding="utf-8")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="external", path=external, media_type="file", mime_type="text/plain", size=9, source="synthetic")
+
+    assert cleanup_missing_index_entries(p) == 0
+    assert external.read_text(encoding="utf-8") == "synthetic"
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+
+
+def test_dashboard_stats_include_managed_takeout_inbox_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    archive = p.google_takeout_inbox / "synthetic-takeout.zip"
+    archive.write_bytes(b"synthetic")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="synthetic", path=archive, media_type="file", mime_type="application/zip", size=9, source="source_sync_google_takeout")
+
+    stats = dashboard_data(p)["stats"]
+    assert stats["storage"] == 9
+    assert stats["missing_files"] == 0
+
+    archive.unlink()
+    assert dashboard_data(p)["stats"]["missing_files"] == 1
+    assert cleanup_missing_index_entries(p) == 1
 
 
 def test_delete_rejects_paths_outside_vault_without_deleting_files(tmp_path: Path):
@@ -122,6 +153,20 @@ def test_safe_vault_path_can_require_storage_folder(tmp_path: Path):
         pass
     else:
         raise AssertionError("expected inbox path to be blocked")
+
+
+def test_safe_vault_path_rejects_symlink_escape(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = p.photos / "outside-link"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    with pytest.raises(ValueError):
+        safe_vault_path(p.root, str(link / "synthetic.txt"), require_vault=True)
 
 
 def test_open_in_explorer_quotes_selected_file(monkeypatch, tmp_path: Path):

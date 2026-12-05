@@ -144,7 +144,7 @@ def test_weak_usb_bridge_identity_is_blocked():
     assert usb.identity_strength() == "weak"
 
 
-def test_enrollment_hmac_tamper_is_rejected(tmp_path: Path):
+def test_enrollment_integrity_tamper_is_rejected(tmp_path: Path):
     root = tmp_path / "vault"
     ensure_directories(root)
     store = EnrollmentStore(root)
@@ -153,6 +153,39 @@ def test_enrollment_hmac_tamper_is_rejected(tmp_path: Path):
     store.manifest_path.write_text(manifest, encoding="utf-8")
     with pytest.raises(DiskCloneBlocked, match="adulterado"):
         store.load()
+
+
+def test_enrollment_persists_only_a_nonsecret_integrity_digest(tmp_path: Path):
+    root = tmp_path / "vault"
+    ensure_directories(root)
+    store = EnrollmentStore(root)
+
+    store.save(_disk(0, "SRC-1", system=True), _disk(1, "DST-1"), "fake", "disk_intelligent")
+
+    manifest = json.loads(store.manifest_path.read_text(encoding="utf-8"))
+    assert "integrity_sha256" in manifest
+    assert "hmac" not in manifest
+    assert not store.secret_path.exists()
+
+
+def test_legacy_enrollment_secret_is_removed_after_verified_migration(tmp_path: Path):
+    root = tmp_path / "vault"
+    ensure_directories(root)
+    store = EnrollmentStore(root)
+    store.save(_disk(0, "SRC-1", system=True), _disk(1, "DST-1"), "fake", "disk_intelligent")
+    legacy_secret = b"synthetic legacy enrollment secret"
+    store.secret_path.write_bytes(legacy_secret)
+    signed = json.loads(store.manifest_path.read_text(encoding="utf-8"))
+    signed.pop("integrity_sha256", None)
+    signed["hmac"] = hmac.new(legacy_secret, canonical_json(signed["payload"]), hashlib.sha256).hexdigest()
+    store.manifest_path.write_text(json.dumps(signed), encoding="utf-8")
+
+    assert store.load() is not None
+
+    migrated = json.loads(store.manifest_path.read_text(encoding="utf-8"))
+    assert "integrity_sha256" in migrated
+    assert "hmac" not in migrated
+    assert not store.secret_path.exists()
 
 
 def test_enrollment_manifest_signs_persistent_identity_only(tmp_path: Path):
@@ -173,7 +206,7 @@ def test_old_enrollment_schema_requires_reenrollment(tmp_path: Path):
     store.save(_disk(0, "SRC-1", system=True), _disk(1, "DST-1"), "fake", "disk_intelligent")
     signed = json.loads(store.manifest_path.read_text(encoding="utf-8"))
     signed["payload"]["schema"] = 1
-    signed["hmac"] = hmac.new(store.secret_path.read_bytes(), canonical_json(signed["payload"]), hashlib.sha256).hexdigest()
+    signed["integrity_sha256"] = hashlib.sha256(canonical_json(signed["payload"])).hexdigest()
     store.manifest_path.write_text(json.dumps(signed), encoding="utf-8")
     with pytest.raises(DiskCloneBlocked) as exc:
         store.load()
@@ -185,7 +218,7 @@ def test_reenrollment_required_run_is_terminal_and_fail_closed(tmp_path: Path):
     service, _, _ = _service(tmp_path, clock=lambda: current[0])
     signed = json.loads(service.enrollment.manifest_path.read_text(encoding="utf-8"))
     signed["payload"]["schema"] = 1
-    signed["hmac"] = hmac.new(service.enrollment.secret_path.read_bytes(), canonical_json(signed["payload"]), hashlib.sha256).hexdigest()
+    signed["integrity_sha256"] = hashlib.sha256(canonical_json(signed["payload"])).hexdigest()
     service.enrollment.manifest_path.write_text(json.dumps(signed), encoding="utf-8")
 
     result = service.execute(trigger="simulation", countdown=lambda _: "confirm", simulation=True)
