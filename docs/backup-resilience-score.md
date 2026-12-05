@@ -31,6 +31,18 @@ The component maxima are 30 topology points, 20 backup-evidence points, and 50 r
 - Deduction reasons count domains, not copies. To earn additional freshness, reachability, or integrity points, provide qualifying evidence in additional independent domains; another copy in a domain already counted does not add domain points. Reachability actions direct checks to unknown domains, and reconnection only to domains where every copy is unreachable; reconnecting a duplicate in an already reachable domain earns no points.
 - The result retains the original copy facts, restore evidence, and `as_of` value; normalization is used only for scoring.
 
+## Dashboard topology input
+
+Declare copies in the vault config.yaml under backup_topology.copies. The dashboard reads this section and validates it before scoring. A copy requires a unique copy_id; failure_domain, media_type, off_device, and off_site are optional, so omitted facts remain unknown. failure_domain is an owner-supplied physical failure-domain label. The dashboard never derives it from a path or treats path aliases as separate copies. At most 20 declarations are accepted.
+
+An optional evidence_source may be local_vault or replica, each at most once:
+
+- local_vault uses the existing daily-backup timestamp and full-verification status. Reachability reflects whether the configured vault root is a directory.
+- replica uses the existing replica freshness record and the verifier result tied to the current v2 manifest digest. It does not infer verification from the destination path or timestamp alone.
+- A declared copy without a supported evidence source contributes only its explicit topology fields. Its freshness, reachability, and integrity remain unknown.
+
+Invalid rows are excluded from scoring and listed with a correction action; valid rows continue to display. Duplicate evidence sources are left unknown to avoid applying one evidence record to multiple declared copies. The section is optional, preserving the existing zero-copy score for legacy configurations.
+
 ## Approach
 
 A pass/fail checklist would be simpler but could not explain a 0–100 result. This slice uses the weighted additive model above; restore status and freshness each carry 25 points so either gap limits a fully healthy topology to at most 75 points, and both gaps limit it to at most 50.

@@ -32,7 +32,8 @@
   } %}
   {% set status_labels = {
     'current': 'Atual', 'stale': 'Desatualizado', 'failed': 'Falhou',
-    'missing': 'Ausente', 'unknown': 'Desconhecido'
+    'missing': 'Ausente', 'unknown': 'Desconhecido',
+    'verified': 'Verificado', 'mismatch': 'Divergente', 'invalid': 'Inválido'
   } %}
   <div class="recovery-grid">
     {% for key, label in source_labels.items() %}
@@ -68,6 +69,31 @@
   <details class="recovery-details">
     <summary>Evidencias, lacunas e execucoes recentes</summary>
     <p><strong>Pontuacao consultiva: {{ resilience_score.score }} / 100.</strong> Nao garante recuperabilidade. Os pontos representam apenas evidencias explicitas; nao e inferida a existencia nem o dominio fisico de copias.</p>
+    <h3>Topologia de copias declarada</h3>
+    <p>Edite backup_topology.copies no config.yaml do cofre. Dominios fisicos sao declaracoes explicitas; caminhos nao sao usados para inferir copias independentes.</p>
+    {% if recovery.topology_config_errors %}
+    <ul class="missing" aria-label="Erros na configuracao da topologia">
+      {% for error in recovery.topology_config_errors %}
+      <li>{{ error.message }} {{ error.action }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if recovery.topology_copies %}
+    <ul>
+      {% for copy in recovery.topology_copies %}
+      <li>
+        <strong>{{ copy.copy_id }}</strong> — dominio de falha: {{ copy.failure_domain or 'Desconhecido' }}; midia: {{ copy.media_type or 'Desconhecida' }}; fora do dispositivo: {% if copy.off_device is none %}Desconhecido{% elif copy.off_device %}Sim{% else %}Nao{% endif %}; fora do local: {% if copy.off_site is none %}Desconhecido{% elif copy.off_site %}Sim{% else %}Nao{% endif %}; fonte: {{ {'local_vault': 'Cofre local', 'replica': 'Replica configurada', 'unknown': 'Sem evidencia conectada'}.get(copy.evidence_source, 'Desconhecida') }}.
+        <ul>
+          <li>Backup: {{ status_labels.get(copy.freshness_status, 'Desconhecido') }}{% if copy.freshness_timestamp %}; concluido em {{ copy.freshness_timestamp }}{% endif %}.</li>
+          <li>Alcance: {% if copy.reachability_status == 'yes' %}Alcancavel{% elif copy.reachability_status == 'no' %}Indisponivel{% else %}Desconhecido{% endif %}.</li>
+          <li>Integridade: {{ status_labels.get(copy.verification_status, 'Desconhecido') }}{% if copy.verification_timestamp %}; verificacao em {{ copy.verification_timestamp }}{% endif %}.</li>
+        </ul>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="empty-state">Nenhuma copia declarada. Sem dominios explicitos, a pontuacao nao presume que existam copias de backup.</p>
+    {% endif %}
     <h3>Fontes de evidencia e frescor</h3>
     <ul>
       {% for key, label in source_labels.items() %}

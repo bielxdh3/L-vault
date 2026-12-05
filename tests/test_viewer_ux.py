@@ -91,6 +91,97 @@ def test_dashboard_displays_advisory_score_unknowns_deductions_and_replica_fresh
         assert marker in response.text
 
 
+def test_dashboard_scores_explicit_copy_domains_and_shows_their_evidence(tmp_path: Path):
+    client, p = _client(tmp_path)
+    finished_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    (p.config / "config.yaml").write_text(
+        yaml.safe_dump({
+            "backup_topology": {
+                "copies": [
+                    {
+                        "copy_id": "vault",
+                        "failure_domain": "workstation-disk",
+                        "media_type": "internal-disk",
+                        "off_device": False,
+                        "off_site": False,
+                        "evidence_source": "local_vault",
+                    },
+                    {
+                        "copy_id": "archive",
+                        "failure_domain": "cloud-account",
+                        "media_type": "object-storage",
+                        "off_device": True,
+                        "off_site": True,
+                    },
+                ]
+            }
+        }),
+        encoding="utf-8",
+    )
+    with db.connect(p.db) as conn:
+        daily_id = _insert_run(conn, "localvault", "daily_backup", "ok", finished_at, finished_at)
+        conn.execute(
+            "INSERT INTO backup_manifests (run_id,payload,sha256) VALUES (?,?,?)",
+            (daily_id, "{}", "fixture-digest"),
+        )
+        _insert_run(conn, "vault", "verify_full", "ok", finished_at, finished_at)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "Topologia de copias declarada" in response.text
+    assert "workstation-disk" in response.text
+    assert "cloud-account" in response.text
+    assert "Cofre local" in response.text
+    assert "Backup: Atual; concluido em" in response.text
+    assert "Integridade: Atual; verificacao em" in response.text
+    assert "Alcance: Alcancavel" in response.text
+    assert "26 / 30 pontos" in response.text
+    assert "7 / 20 pontos" in response.text
+
+
+def test_dashboard_reports_invalid_topology_configuration(tmp_path: Path):
+    client, p = _client(tmp_path)
+    (p.config / "config.yaml").write_text(
+        yaml.safe_dump({
+            "backup_topology": {
+                "copies": [{"copy_id": "vault", "off_device": "false"}]
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "off_device must be true, false, or omitted" in response.text
+    assert "Correct backup_topology in the vault config.yaml" in response.text
+    assert "0 / 30 pontos" in response.text
+
+
+def test_dashboard_escapes_declared_topology_labels(tmp_path: Path):
+    client, p = _client(tmp_path)
+    (p.config / "config.yaml").write_text(
+        yaml.safe_dump({
+            "backup_topology": {
+                "copies": [
+                    {
+                        "copy_id": "<img src=x onerror=alert(1)>",
+                        "failure_domain": "disk-a",
+                    }
+                ]
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "&lt;img src=x onerror=alert(1)&gt;" in response.text
+    assert "<img src=x onerror=alert(1)>" not in response.text
+
+
 def test_dashboard_stays_available_with_invalid_utf8_replica_manifest(tmp_path: Path):
     client, p = _client(tmp_path)
     replica = p.root / "replica"
