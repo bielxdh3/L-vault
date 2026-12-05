@@ -15,6 +15,17 @@ gmail:
   batch_size: 100
 photos:
   takeout_enabled: true
+semantic_archive:
+  index_dir: '<VAULT_ROOT>\index\semantic'
+  text_index_enabled: false
+  semantic_enabled: false
+  embedding_executable: ''
+  embedding_model: ''
+  ocr_enabled: false
+  ocr_executable: ''
+  transcription_enabled: false
+  transcription_executable: ''
+  transcription_model: ''
 source_sync:
   enabled: true
   google_takeout_sources:

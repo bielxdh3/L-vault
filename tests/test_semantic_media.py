@@ -74,6 +74,10 @@ def _executable(tmp_path: Path, name: str) -> Path:
 def test_semantic_media_engines_are_disabled_by_default(tmp_path):
     options = default_config(tmp_path)["semantic_archive"]
 
+    assert options["text_index_enabled"] is False
+    assert options["semantic_enabled"] is False
+    assert options["embedding_executable"] == ""
+    assert options["embedding_model"] == ""
     assert options["ocr_enabled"] is False
     assert options["transcription_enabled"] is False
 
@@ -166,6 +170,57 @@ def test_transcription_requires_and_uses_an_explicit_local_model(tmp_path):
     assert not observed[0][0].exists()
     assert not observed[0][1].exists()
     assert source_path.read_bytes() == payload
+
+
+def test_semantic_media_uses_configured_local_embedding_model(tmp_path, monkeypatch):
+    semantic_media = _module()
+    payload = b"synthetic image bytes"
+    root, source_path = _source(tmp_path, "photos/photo.png", payload)
+    executable = _executable(tmp_path, "tesseract.exe")
+    embedder = _executable(tmp_path, "embedding-adapter.exe")
+    model = _executable(tmp_path, "embedding-model.bin")
+    config = semantic_media.MediaProcessingConfig(
+        index_dir=_private_index_dir(root),
+        semantic_enabled=True,
+        embedding_executable=embedder,
+        embedding_model=model,
+        ocr_enabled=True,
+        ocr_executable=executable,
+    )
+    source = semantic_media.MediaSource("photos://17", source_path, "photo", "image/png")
+    seen = []
+
+    class FakeEmbedder:
+        def __init__(self, stdout):
+            self.returncode = 0
+            self.stdout = stdout
+
+        def communicate(self, input, timeout):
+            assert input == b'{"schema":1,"text":"A synthetic sign."}'
+            seen.append(timeout)
+            self.stdout.write(b'{"schema":1,"embedding":[0.8,0.2]}')
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(subprocess, "Popen", lambda arguments, **kwargs: FakeEmbedder(kwargs["stdout"]))
+
+    def local_runner(arguments, **kwargs):
+        kwargs["stdout"].write(b"A synthetic sign.")
+        return subprocess.CompletedProcess(arguments, 0)
+
+    result = semantic_media.process_media(
+        source, vault_root=root, config=config, temporary_root=config.index_dir, runner=local_runner
+    )
+
+    assert result.status == "indexed"
+    assert result.chunk.embedding == (0.8, 0.2)
+    assert result.chunk.metadata["embedding_model_sha256"] == hashlib.sha256(model.read_bytes()).hexdigest()
+    assert result.chunk.metadata["embedding_executable_sha256"] == hashlib.sha256(embedder.read_bytes()).hexdigest()
+    assert seen and seen[0] <= 120
 
 
 def test_disabled_processing_never_launches_an_engine(tmp_path):
