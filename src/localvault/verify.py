@@ -6,7 +6,13 @@ from typing import Callable
 from . import db
 from .backup_manifest import ManifestObject, catalog_snapshot, observe_object
 from .config import VaultPaths
-from .replica import MANIFEST_NAME, verify_replica_manifest
+from .replica import (
+    MANIFEST_NAME,
+    clear_replica_verification,
+    configured_destination,
+    persist_replica_verification,
+    verify_replica_manifest,
+)
 from .reports import RunReport
 from .utils import sha256_file
 
@@ -17,14 +23,31 @@ def verify_vault(
 ) -> RunReport:
     if capture_manifest and (dry_run or sample_limit is not None):
         raise ValueError("manifest capture requires full verification")
-    if (p.root / MANIFEST_NAME).is_file():
-        evidence = verify_replica_manifest(p.root)
+    destination = configured_destination(p)
+    verification_root = None if dry_run or sample_limit is not None else (
+        destination
+        if destination is not None and not capture_manifest and (destination / MANIFEST_NAME).is_file()
+        else p.root if (p.root / MANIFEST_NAME).is_file() else None
+    )
+    if verification_root is not None:
+        cache_evidence = destination is not None and verification_root.resolve(strict=False) == destination.resolve(strict=False)
+        if cache_evidence:
+            try:
+                clear_replica_verification(p)
+            except (OSError, ValueError):
+                report.warn("Could not clear cached replica verification evidence.")
+        evidence = verify_replica_manifest(verification_root)
+        if cache_evidence and evidence["status"] != "invalid":
+            try:
+                persist_replica_verification(p, verification_root, evidence)
+            except (OSError, ValueError):
+                report.warn("Could not persist cached replica verification evidence.")
         report.manifest_evidence = evidence
         for mismatch in evidence["mismatches"]:
             path = mismatch.get("path", MANIFEST_NAME)
             details = ", ".join(f"{key}={mismatch[key]}" for key in ("expected", "actual") if key in mismatch)
             report.error(path, f"Replica manifest {mismatch['code']}" + (f": {details}" if details else ""))
-        if not capture_manifest:
+        if not capture_manifest and verification_root.resolve(strict=False) == p.root.resolve(strict=False):
             report.imported_count = int(evidence["checked_count"])
             return report
     objects: list[ManifestObject] = []
