@@ -86,3 +86,79 @@ def test_timeline_is_authenticated_and_renders_paged_items_with_timestamp_proven
     beyond_last_page = client.get("/timeline?page=999", follow_redirects=False)
     assert beyond_last_page.status_code == 303
     assert beyond_last_page.headers["location"] == "/timeline?page=2"
+
+
+def test_timeline_filters_sources_media_dates_and_preserves_filters_across_pages(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    with db.connect(p.db) as conn:
+        for number in range(22):
+            day = number + 1
+            conn.execute(
+                """INSERT INTO photo_items
+                   (filename, path, media_type, google_metadata_date)
+                   VALUES (?, ?, ?, ?)""",
+                (f"filtered-{number:02}.jpg", str(tmp_path / f"filtered-{number:02}.jpg"), "photo",
+                 f"2023-02-{day:02}T12:00:00+00:00"),
+            )
+
+    first = client.get(
+        "/timeline?source=photos&media_type=photo&date_from=2023-02-01&date_to=2023-02-22"
+    )
+
+    assert first.status_code == 200
+    assert "Itens 1-20 de 22" in first.text
+    assert "filtered-00.jpg" in first.text
+    assert "filtered-20.jpg" not in first.text
+    assert 'href="/timeline?page=2&amp;source=photos&amp;media_type=photo&amp;date_from=2023-02-01&amp;date_to=2023-02-22"' in first.text
+    assert '<label for="timeline-source">Fonte</label>' in first.text
+    assert "2023-02-01" in first.text
+
+    last = client.get(
+        "/timeline?page=2&source=photos&media_type=photo&date_from=2023-02-01&date_to=2023-02-22"
+    )
+    assert "Itens 21-22 de 22" in last.text
+    assert "filtered-20.jpg" in last.text
+    assert "filtered-21.jpg" in last.text
+    assert "filtered-00.jpg" not in last.text
+
+
+def test_timeline_person_filter_matches_email_address_without_exposing_archive_paths(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    with db.connect(p.db) as conn:
+        conn.execute(
+            """INSERT INTO gmail_messages
+               (gmail_id, subject, sender, recipients, message_date, eml_path, raw_sha256, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("alice-message", "Alice note", "Alice Example <alice@example.invalid>", "Bob <bob@example.invalid>",
+             "Wed, 01 Feb 2023 00:00:00 +0000", str(tmp_path / "private" / "alice.eml"),
+             "alice-message-hash", "gmail_takeout"),
+        )
+        conn.execute(
+            """INSERT INTO gmail_messages
+               (gmail_id, subject, sender, message_date, eml_path, raw_sha256, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            ("bob-message", "Bob note", "Bob <bob@example.invalid>", "Thu, 02 Feb 2023 00:00:00 +0000",
+             str(tmp_path / "private" / "bob.eml"), "bob-message-hash", "gmail_takeout"),
+        )
+
+    response = client.get("/timeline?source=gmail&person=ALICE%40EXAMPLE.INVALID")
+
+    assert response.status_code == 200
+    assert "Alice note" in response.text
+    assert "Bob note" not in response.text
+    assert "alice@example.invalid" in response.text
+    assert str(tmp_path / "private") not in response.text
+    assert "Nenhum evento disponível" not in response.text
+
+
+def test_timeline_rejects_reversed_date_range(tmp_path: Path):
+    client, _ = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    response = client.get("/timeline?date_from=2023-02-03&date_to=2023-02-02")
+
+    assert response.status_code == 422
