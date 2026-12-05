@@ -32,24 +32,33 @@ def safe_vault_path(
     root_absolute = os.path.normcase(root_display_path)
     requested_absolute = os.path.normcase(requested_display_path)
     root_prefix = os.path.join(root_absolute, "")
-    if not requested_absolute.startswith(root_prefix):
+    root_resolved_path = os.path.realpath(root_absolute)
+    root_resolved = os.path.normcase(root_resolved_path)
+    root_resolved_prefix = os.path.join(root_resolved, "")
+    if not requested_absolute.startswith(root_prefix) and not requested_absolute.startswith(root_resolved_prefix):
         raise ValueError("Path is outside LocalVault.")
     if require_vault:
         vault_absolute = os.path.normcase(os.path.join(root_absolute, "vault"))
-        if not requested_absolute.startswith(os.path.join(vault_absolute, "")):
+        vault_resolved = os.path.normcase(os.path.realpath(vault_absolute))
+        if (
+            not requested_absolute.startswith(os.path.join(vault_absolute, ""))
+            and not requested_absolute.startswith(os.path.join(vault_resolved, ""))
+        ):
             raise ValueError("Path is outside the Vault storage folder.")
     elif allow_managed_inbox:
         vault_absolute = os.path.normcase(os.path.join(root_absolute, "vault"))
         inbox_absolute = os.path.normcase(os.path.join(root_absolute, "inbox", "google_takeout"))
+        vault_resolved = os.path.normcase(os.path.realpath(vault_absolute))
+        inbox_resolved = os.path.normcase(os.path.realpath(inbox_absolute))
         if (
             not requested_absolute.startswith(os.path.join(vault_absolute, ""))
             and not requested_absolute.startswith(os.path.join(inbox_absolute, ""))
+            and not requested_absolute.startswith(os.path.join(vault_resolved, ""))
+            and not requested_absolute.startswith(os.path.join(inbox_resolved, ""))
         ):
             raise ValueError("Path is outside managed LocalVault storage.")
 
-    root_resolved_path = os.path.realpath(root_absolute)
     requested_resolved_path = os.path.realpath(requested_absolute)
-    root_resolved = os.path.normcase(root_resolved_path)
     requested_resolved = os.path.normcase(requested_resolved_path)
     if not requested_resolved.startswith(os.path.join(root_resolved, "")):
         raise ValueError("Path is outside LocalVault.")
@@ -115,7 +124,7 @@ def dashboard_data(p: VaultPaths) -> dict[str, Any]:
         if path is None or not path.is_relative_to(vault_root.resolve()):
             continue
         recent.append({
-            "path": str(path),
+            "path": str(row["path"]),
             "name": path.name,
             "size": int(row["size"] or 0),
             "source": source_label(row),

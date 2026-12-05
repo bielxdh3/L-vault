@@ -182,7 +182,7 @@
   <tr>
     <td><span class="badge">{{ item.source }}</span></td>
     <td>
-      {% if item.exists %}<a href="/file?path={{ item.path }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}
+      {% if item.exists %}<a href="/file?path={{ item.path|urlencode }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}
       <div class="muted">{{ item.media_type }}</div>
     </td>
     <td>{{ "%.2f"|format(item.size / 1024 / 1024) }} MB</td>

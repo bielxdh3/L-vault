@@ -580,10 +580,9 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     @app.post("/actions/delete-file")
     def delete_file(path: str = Query(...)):
         try:
-            target = safe_vault_path(p.root, path, require_vault=True)
+            delete_local_file_and_index(p, Path(path))
         except ValueError:
             raise HTTPException(403)
-        delete_local_file_and_index(p, target)
         return RedirectResponse("/", status_code=303)
 
     @app.get("/gmail", response_class=HTMLResponse)

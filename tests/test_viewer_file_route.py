@@ -1,4 +1,7 @@
+import os
+import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -53,3 +56,47 @@ def test_file_route_accepts_configured_root_symlink_alias(tmp_path: Path):
 
     assert response.status_code == 200
     assert response.text == "alias works"
+
+
+def test_dashboard_links_round_trip_through_configured_root_alias(tmp_path: Path, monkeypatch):
+    actual_root = tmp_path / "actual-vault"
+    ensure_directories(actual_root)
+    alias_root = tmp_path / "vault-alias"
+    try:
+        alias_root.symlink_to(actual_root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    p = ensure_directories(alias_root)
+    db.init_db(p.db)
+    photo = p.photos / "synthetic alias.jpg"
+    photo.write_bytes(b"alias round trip")
+    original_catalog_path = str(photo)
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="alias-round-trip", path=photo, media_type="photo", mime_type="image/jpeg", size=16, source="photos_takeout")
+    set_password(p.root, "test-password")
+    opened = []
+    monkeypatch.setattr("localvault.vault_index.subprocess", SimpleNamespace(Popen=lambda command: opened.append(command)))
+    client = TestClient(create_app(p.root))
+    client.post("/login", data={"password": "test-password"})
+    page = client.get("/")
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text).group(1)
+    file_link = re.search(r'href="(/file\?path=[^"]+)"', page.text).group(1)
+    open_link = re.search(r'action="(/actions/open-folder\?path=[^"]+)"', page.text).group(1)
+    delete_link = re.search(r'action="(/actions/delete-file\?path=[^"]+)"', page.text).group(1)
+
+    file_response = client.get(file_link)
+    open_response = client.post(open_link, data={"csrf_token": csrf}, follow_redirects=False)
+    delete_response = client.post(delete_link, data={"csrf_token": csrf}, follow_redirects=False)
+
+    assert file_response.status_code == 200
+    assert file_response.content == b"alias round trip"
+    assert open_response.status_code == 303
+    if os.name == "nt":
+        assert opened == [["explorer.exe", f"/select,{photo.resolve()}"]]
+    else:
+        assert opened == []
+    assert delete_response.status_code == 303
+    assert not photo.exists()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files WHERE path=?", (original_catalog_path,)).fetchone()[0] == 0
