@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from localvault import db
@@ -29,3 +30,26 @@ def test_file_route_only_serves_files_inside_vault(tmp_path: Path):
     assert allowed.text == "ok"
     assert blocked.status_code == 403
     assert missing.status_code == 404
+
+
+def test_file_route_accepts_configured_root_symlink_alias(tmp_path: Path):
+    actual_root = tmp_path / "actual-vault"
+    ensure_directories(actual_root)
+    alias_root = tmp_path / "vault-alias"
+    try:
+        alias_root.symlink_to(actual_root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    p = ensure_directories(alias_root)
+    db.init_db(p.db)
+    vault_file = p.root / "vault" / "alias-file.txt"
+    vault_file.write_text("alias works", encoding="utf-8")
+    set_password(p.root, "test-password")
+    client = TestClient(create_app(p.root))
+    client.post("/login", data={"password": "test-password"})
+
+    response = client.get("/file", params={"path": str(vault_file)})
+
+    assert response.status_code == 200
+    assert response.text == "alias works"

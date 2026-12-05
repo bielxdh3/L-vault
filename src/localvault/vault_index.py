@@ -47,8 +47,10 @@ def safe_vault_path(
         ):
             raise ValueError("Path is outside managed LocalVault storage.")
 
-    root_resolved = os.path.normcase(os.path.realpath(root_absolute))
-    requested_resolved = os.path.normcase(os.path.realpath(requested_absolute))
+    root_resolved_path = os.path.realpath(root_absolute)
+    requested_resolved_path = os.path.realpath(requested_absolute)
+    root_resolved = os.path.normcase(root_resolved_path)
+    requested_resolved = os.path.normcase(requested_resolved_path)
     if not requested_resolved.startswith(os.path.join(root_resolved, "")):
         raise ValueError("Path is outside LocalVault.")
     if require_vault:
@@ -63,7 +65,7 @@ def safe_vault_path(
             and not requested_resolved.startswith(os.path.join(inbox_resolved, ""))
         ):
             raise ValueError("Path is outside managed LocalVault storage.")
-    return Path(requested_display_path)
+    return Path(requested_resolved_path)
 
 
 def open_in_explorer(root: Path, path: Path) -> None:

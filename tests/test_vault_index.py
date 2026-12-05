@@ -67,6 +67,27 @@ def test_dashboard_recent_files_only_shows_vault_paths(tmp_path: Path):
     assert [Path(item["path"]).name for item in recent] == ["photo.jpg"]
 
 
+def test_dashboard_recent_files_accept_configured_root_symlink_alias(tmp_path: Path):
+    actual_root = tmp_path / "actual-vault"
+    ensure_directories(actual_root)
+    alias_root = tmp_path / "vault-alias"
+    try:
+        alias_root.symlink_to(actual_root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    p = ensure_directories(alias_root)
+    db.init_db(p.db)
+    photo = p.photos / "synthetic.jpg"
+    photo.write_bytes(b"synthetic")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="alias", path=photo, media_type="photo", mime_type="image/jpeg", size=9, source="photos_takeout")
+
+    recent = dashboard_data(p)["recent_files"]
+
+    assert [Path(item["path"]).name for item in recent] == ["synthetic.jpg"]
+
+
 def test_dashboard_ignores_indexed_files_outside_vault(tmp_path: Path):
     p = ensure_directories(tmp_path / "vault")
     db.init_db(p.db)
