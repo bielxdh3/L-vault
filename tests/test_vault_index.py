@@ -1,6 +1,8 @@
 from pathlib import Path
 import os
 
+import pytest
+
 from localvault import db
 from localvault.config import ensure_directories
 from localvault.vault_index import cleanup_missing_index_entries, dashboard_data, delete_local_file_and_index, open_in_explorer, safe_vault_path
@@ -65,6 +67,100 @@ def test_dashboard_recent_files_only_shows_vault_paths(tmp_path: Path):
     assert [Path(item["path"]).name for item in recent] == ["photo.jpg"]
 
 
+def test_dashboard_recent_files_accept_configured_root_symlink_alias(tmp_path: Path):
+    actual_root = tmp_path / "actual-vault"
+    ensure_directories(actual_root)
+    alias_root = tmp_path / "vault-alias"
+    try:
+        alias_root.symlink_to(actual_root, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    p = ensure_directories(alias_root)
+    db.init_db(p.db)
+    photo = p.photos / "synthetic.jpg"
+    photo.write_bytes(b"synthetic")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="alias", path=photo, media_type="photo", mime_type="image/jpeg", size=9, source="photos_takeout")
+
+    recent = dashboard_data(p)["recent_files"]
+
+    assert [Path(item["path"]).name for item in recent] == ["synthetic.jpg"]
+
+
+def test_dashboard_ignores_indexed_files_outside_vault(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="outside", path=outside, media_type="file", mime_type="text/plain", size=9, source="synthetic")
+
+    stats = dashboard_data(p)["stats"]
+
+    assert stats["storage"] == 0
+    assert stats["missing_files"] == 0
+
+
+def test_cleanup_removes_index_entries_outside_vault_without_deleting_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="outside", path=outside, media_type="file", mime_type="text/plain", size=9, source="synthetic")
+
+    removed = cleanup_missing_index_entries(p)
+
+    assert removed == 0
+    assert outside.read_text(encoding="utf-8") == "synthetic"
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+
+
+def test_cleanup_ignores_catalog_entry_outside_localvault_root(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    external = tmp_path / "synthetic-external.txt"
+    external.write_text("synthetic", encoding="utf-8")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="external", path=external, media_type="file", mime_type="text/plain", size=9, source="synthetic")
+
+    assert cleanup_missing_index_entries(p) == 0
+    assert external.read_text(encoding="utf-8") == "synthetic"
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+
+
+def test_dashboard_stats_include_managed_takeout_inbox_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    archive = p.google_takeout_inbox / "synthetic-takeout.zip"
+    archive.write_bytes(b"synthetic")
+    with db.connect(p.db) as conn:
+        db.upsert_file(conn, sha256="synthetic", path=archive, media_type="file", mime_type="application/zip", size=9, source="source_sync_google_takeout")
+
+    stats = dashboard_data(p)["stats"]
+    assert stats["storage"] == 9
+    assert stats["missing_files"] == 0
+
+    archive.unlink()
+    assert dashboard_data(p)["stats"]["missing_files"] == 1
+    assert cleanup_missing_index_entries(p) == 1
+
+
+def test_delete_rejects_paths_outside_vault_without_deleting_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        delete_local_file_and_index(p, outside)
+
+    assert outside.read_text(encoding="utf-8") == "synthetic"
+
+
 def test_safe_vault_path_can_require_storage_folder(tmp_path: Path):
     root = tmp_path / "vault"
     p = ensure_directories(root)
@@ -80,16 +176,44 @@ def test_safe_vault_path_can_require_storage_folder(tmp_path: Path):
         raise AssertionError("expected inbox path to be blocked")
 
 
+def test_safe_vault_path_rejects_symlink_escape(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = p.photos / "outside-link"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable: {exc}")
+
+    with pytest.raises(ValueError):
+        safe_vault_path(p.root, str(link / "synthetic.txt"), require_vault=True)
+
+
 def test_open_in_explorer_quotes_selected_file(monkeypatch, tmp_path: Path):
     if os.name != "nt":
         return
-    target = tmp_path / "folder with spaces" / "file with spaces.mp4"
+    p = ensure_directories(tmp_path / "vault")
+    target = p.photos / "folder with spaces" / "file with spaces.mp4"
     target.parent.mkdir()
     target.write_bytes(b"video")
     calls = []
 
     monkeypatch.setattr("localvault.vault_index.subprocess.Popen", lambda command: calls.append(command))
 
-    open_in_explorer(target)
+    open_in_explorer(p.root, target)
 
-    assert calls == [f'explorer.exe /select,"{target}"']
+    assert calls == [["explorer.exe", f"/select,{target}"]]
+
+
+def test_open_in_explorer_rejects_path_outside_vault(tmp_path: Path):
+    if os.name != "nt":
+        return
+    p = ensure_directories(tmp_path / "vault")
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        open_in_explorer(p.root, outside)
+
+    assert outside.read_text(encoding="utf-8") == "synthetic"

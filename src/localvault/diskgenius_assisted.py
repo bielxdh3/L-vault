@@ -72,12 +72,21 @@ class DiskGeniusPreflight:
 
 
 class DiskGeniusEnrollmentStore(EnrollmentStore):
-    """Separate signed identity binding from the retired Clonezilla enrollment."""
+    """Separate integrity-checked identity binding from the retired Clonezilla enrollment."""
 
     def __init__(self, root: Path):
         super().__init__(root)
         self.manifest_path = self.p.config / ENROLLMENT_FILE
         self.secret_path = self.p.config / ENROLLMENT_SECRET_FILE
+
+    def _has_legacy_signed_data(self) -> bool:
+        if super()._has_legacy_signed_data():
+            return True
+        try:
+            signed = json.loads((self.p.logs / SESSION_FILE).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(signed, dict) and "hmac" in signed
 
 
 class DiskGeniusSessionStore:
@@ -87,16 +96,30 @@ class DiskGeniusSessionStore:
 
     def load(self) -> dict[str, Any] | None:
         if not self.path.exists():
+            self.enrollment._remove_legacy_secret()
             return None
-        secret = self.enrollment._secret()
-        if not secret:
-            raise DiskCloneBlocked("Chave de auditoria DiskGenius ausente; sessão bloqueada.", "blocked_identity")
         try:
             signed = json.loads(self.path.read_text(encoding="utf-8"))
             payload = signed["payload"]
-            expected = hmac.new(secret, json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(str(signed.get("hmac", "")), expected):
+            if not isinstance(payload, dict):
+                raise TypeError("invalid session payload")
+            body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            expected = hashlib.sha256(body).hexdigest()
+            if "integrity_sha256" in signed:
+                valid = hmac.compare_digest(str(signed.get("integrity_sha256", "")), expected)
+            elif "hmac" in signed:
+                secret = self.enrollment._legacy_secret()
+                if secret is None:
+                    raise DiskCloneBlocked("Legacy DiskGenius integrity key is missing; session is blocked.", "blocked_identity")
+                legacy_expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
+                valid = hmac.compare_digest(str(signed.get("hmac", "")), legacy_expected)
+            else:
+                valid = False
+            if not valid:
                 raise DiskCloneBlocked("Auditoria DiskGenius adulterada; nenhuma operação será iniciada.", "blocked_identity")
+            if "hmac" in signed:
+                self.save(payload)
+            self.enrollment._remove_legacy_secret()
             if payload.get("schema") != 1 or not isinstance(payload.get("events"), list):
                 raise DiskCloneBlocked("Auditoria DiskGenius inválida; nenhuma operação será iniciada.", "blocked_identity")
             return payload
@@ -106,15 +129,14 @@ class DiskGeniusSessionStore:
             raise DiskCloneBlocked("Auditoria DiskGenius inválida; nenhuma operação será iniciada.", "blocked_identity") from exc
 
     def save(self, payload: dict[str, Any]) -> None:
-        secret = self.enrollment._secret(create=True)
-        assert secret is not None
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        signed = {"payload": payload, "hmac": hmac.new(secret, body, hashlib.sha256).hexdigest()}
+        signed = {"payload": payload, "integrity_sha256": hashlib.sha256(body).hexdigest()}
         atomic_write_text(self.path, json.dumps(signed, ensure_ascii=False, indent=2), encoding="utf-8")
         try:
             self.path.chmod(0o600)
         except OSError:
             pass
+        self.enrollment._remove_legacy_secret()
 
 
 class DiskGeniusNormalProvider:
