@@ -11,7 +11,15 @@ from localvault import db
 from localvault.cli import app
 from localvault.config import ensure_directories, paths
 from localvault.locks import BackupLock
-from localvault.replica import MANIFEST_NAME, ReplicaValidationError, execute_replica, plan_replica, replica_status, verify_replica_manifest
+from localvault.replica import (
+    MANIFEST_NAME,
+    VERIFICATION_CACHE_NAME,
+    ReplicaValidationError,
+    execute_replica,
+    plan_replica,
+    replica_status,
+    verify_replica_manifest,
+)
 from localvault.restore import execute_restore, plan_restore
 from localvault.reports import RunReport
 from localvault.verify import verify_vault
@@ -45,6 +53,198 @@ def test_replica_fresh_incremental_changed_and_db_snapshot(tmp_path: Path):
     third = execute_replica(p, plan_replica(p, destination))
     assert third.public()["counts"]["copied"] >= 1
     assert (destination / "vault" / "photos" / "one.bin").read_bytes() == b"changed"
+
+
+def test_replica_status_exposes_digest_bound_v2_verification_and_operation_time(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    pointer = json.loads((destination / MANIFEST_NAME).read_text(encoding="utf-8"))
+    manifest_path = destination / pointer["manifest_file"]
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    verification = verify_replica_manifest(destination)
+    status = replica_status(p)
+
+    assert status["schema_version"] == 2
+    assert status["manifest_sha256"] == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    assert {key: value for key, value in status["manifest_verification"].items() if key != "verified_at"} == verification
+    assert status["manifest_verification"]["verified_at"]
+    assert status["manifest_verification"]["manifest_sha256"] == status["manifest_sha256"]
+    assert status["manifest_pointer"] == MANIFEST_NAME
+    assert status["manifest_path"] == pointer["manifest_file"]
+    assert status["manifest"]["operation"]["completed_at"] == manifest["operation"]["completed_at"]
+    assert "manifest_verification" not in pointer
+    assert (p.config / VERIFICATION_CACHE_NAME).is_file()
+
+
+def test_replica_status_withholds_v2_manifest_time_when_object_verification_fails(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    (destination / "vault" / "photos" / "one.bin").write_bytes(b"tampered")
+
+    report = verify_vault(p, RunReport(source="vault", mode="verify_full"))
+    status = replica_status(p)
+
+    assert report.failed_count > 0
+    assert status["manifest_verification"]["status"] == "mismatch"
+    assert status["manifest"] is None
+
+
+def test_replica_status_uses_digest_bound_verification_without_hashing_objects(monkeypatch, tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    def unexpected_object_hash(_path):
+        raise AssertionError("status must not hash replica objects")
+
+    monkeypatch.setattr("localvault.replica.sha256_file", unexpected_object_hash)
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] == "verified"
+    assert status["manifest_verification"]["manifest_sha256"] == status["manifest_sha256"]
+    assert status["manifest_verification"]["mismatches"] == []
+    assert status["manifest"]["operation"]["completed_at"]
+
+
+def test_replica_status_fails_closed_when_cached_evidence_digest_differs(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+    cache_path = p.config / VERIFICATION_CACHE_NAME
+    record = json.loads(cache_path.read_text(encoding="utf-8"))
+    record["verification"] = {
+        "status": "verified",
+        "schema_version": 2,
+        "manifest_path": record["verification"]["manifest_path"],
+        "manifest_sha256": "0" * 64,
+        "checked_count": 1,
+        "mismatches": [],
+    }
+    cache_path.write_text(json.dumps(record), encoding="utf-8")
+
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] != "verified"
+    assert status["manifest"] is None
+
+
+@pytest.mark.parametrize("evidence", [None, {"status": "verified", "schema_version": 2, "manifest_path": ".localvault_manifests/fake.json", "manifest_sha256": "0" * 64, "checked_count": 1, "mismatches": ["untrusted"]}])
+def test_replica_status_fails_closed_on_missing_or_malformed_cached_evidence(tmp_path: Path, evidence):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+    cache_path = p.config / VERIFICATION_CACHE_NAME
+    if evidence is None:
+        cache_path.unlink()
+    else:
+        record = json.loads(cache_path.read_text(encoding="utf-8"))
+        record["verification"] = evidence
+        cache_path.write_text(json.dumps(record), encoding="utf-8")
+
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] in {"missing", "invalid"}
+    assert status["manifest"] is None
+
+
+def test_replica_status_fails_closed_on_untrusted_verification_time(tmp_path: Path):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+    cache_path = p.config / VERIFICATION_CACHE_NAME
+    record = json.loads(cache_path.read_text(encoding="utf-8"))
+    record["verified_at"] = "untrusted"
+    cache_path.write_text(json.dumps(record), encoding="utf-8")
+
+    status = replica_status(p)
+
+    assert status["manifest_verification"]["status"] == "invalid"
+    assert status["manifest"] is None
+
+
+@pytest.mark.parametrize("dry_run,sample_limit", [(False, 1), (True, None)])
+def test_vault_verification_skips_replica_hashes_for_sampled_and_dry_runs(
+    monkeypatch, tmp_path: Path, dry_run: bool, sample_limit: int | None,
+):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    def unexpected_object_hash(_path):
+        raise AssertionError("sampled and dry-run vault verification must not hash replica objects")
+
+    monkeypatch.setattr("localvault.replica.sha256_file", unexpected_object_hash)
+    report = verify_vault(
+        p,
+        RunReport(source="vault", mode="verify_sample" if sample_limit is not None else "verify_dry_run"),
+        dry_run=dry_run,
+        sample_limit=sample_limit,
+    )
+
+    assert report.manifest_evidence is None
+    assert report.imported_count == 1
+
+
+@pytest.mark.parametrize(
+    "cache_operation,error_type",
+    [
+        ("clear_replica_verification", ReplicaValidationError),
+        ("persist_replica_verification", OSError),
+    ],
+)
+def test_vault_verification_continues_when_replica_cache_io_fails(
+    monkeypatch, tmp_path: Path, cache_operation: str, error_type: type[Exception],
+):
+    p, _ = _fixture(tmp_path)
+    destination = tmp_path / "replica"
+    p.config.joinpath("config.yaml").write_text(
+        yaml.safe_dump({"safety": {"minimum_free_gb": 0}, "replica": {"destination": str(destination)}}),
+        encoding="utf-8",
+    )
+    execute_replica(p, plan_replica(p, destination))
+
+    def cache_io_failure(*_args, **_kwargs):
+        raise error_type("synthetic cache failure")
+
+    monkeypatch.setattr(f"localvault.verify.{cache_operation}", cache_io_failure)
+    report = verify_vault(p, RunReport(source="vault", mode="verify_full"))
+
+    assert report.imported_count == 1
+    assert report.manifest_evidence["status"] == "verified"
+    assert report.failed_count == 0
+    assert report.warnings
 
 
 def test_completed_replica_writes_versioned_manifest_and_detects_object_tampering(tmp_path: Path):
