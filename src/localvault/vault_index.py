@@ -75,22 +75,26 @@ def safe_vault_path(
 
 def open_in_explorer(root: Path, path: Path) -> None:
     path = safe_vault_path(root, str(path), require_vault=True)
-    path_value = os.path.realpath(os.fspath(path))
-    vault_root = os.path.realpath(os.fspath(root / "vault"))
-    if not path_value.startswith(os.path.join(vault_root, "")):
+    path_value = os.path.abspath(os.path.realpath(os.fspath(path)))
+    vault_root = os.path.abspath(os.path.realpath(os.fspath(root / "vault")))
+    vault_root_prefix = os.path.join(vault_root, "")
+    if not path_value.startswith(vault_root_prefix):
         raise ValueError("Path is outside the Vault storage folder.")
-    path = Path(path_value)
+    path_exists = os.path.exists(path_value)
     if os.name != "nt":
         return
-    target = path if path.exists() else path.parent
-    if path.exists() and path.is_file():
+    target_value = path_value if path_exists else os.path.dirname(path_value)
+    target_value = os.path.abspath(os.path.realpath(target_value))
+    if target_value != vault_root and not target_value.startswith(vault_root_prefix):
+        raise ValueError("Path is outside the Vault storage folder.")
+    if os.path.exists(path_value) and os.path.isfile(path_value):
         try:
-            subprocess.Popen(["explorer.exe", f"/select,{path}"])
+            subprocess.Popen(["explorer.exe", f"/select,{path_value}"])
         except OSError:
-            if path.parent.exists():
-                os.startfile(path.parent)  # type: ignore[attr-defined]
-    elif target.exists():
-        os.startfile(target)  # type: ignore[attr-defined]
+            if os.path.exists(target_value):
+                os.startfile(target_value)  # type: ignore[attr-defined]
+    elif os.path.exists(target_value):
+        os.startfile(target_value)  # type: ignore[attr-defined]
 
 
 def dashboard_data(p: VaultPaths) -> dict[str, Any]:
@@ -166,14 +170,13 @@ def cleanup_missing_index_entries(p: VaultPaths) -> int:
 def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     value = str(path)
     path = safe_vault_path(p.root, value, require_vault=True)
-    path_value = os.path.realpath(os.fspath(path))
-    vault_root = os.path.realpath(os.fspath(p.root / "vault"))
+    path_value = os.path.abspath(os.path.realpath(os.fspath(path)))
+    vault_root = os.path.abspath(os.path.realpath(os.fspath(p.root / "vault")))
     if not path_value.startswith(os.path.join(vault_root, "")):
         raise ValueError("Path is outside the Vault storage folder.")
-    path = Path(path_value)
     removed = 0
-    if path.exists() and path.is_file():
-        path.unlink()
+    if os.path.exists(path_value) and os.path.isfile(path_value):
+        os.unlink(path_value)
         removed += 1
     with db.connect(p.db) as conn:
         removed += _delete_index_for_path(conn, value)

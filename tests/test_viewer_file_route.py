@@ -4,8 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 from fastapi.responses import PlainTextResponse
+from fastapi.testclient import TestClient
 
 from localvault import db
 from localvault.config import ensure_directories
