@@ -8,12 +8,13 @@ import secrets
 import ssl
 import stat
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email import policy
 from email.message import EmailMessage
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
@@ -43,6 +44,11 @@ def _normalize_exif_timestamp(value: str) -> str:
         return datetime.strptime(value, "%Y:%m:%d %H:%M:%S").date().isoformat()
     except ValueError:
         return value
+
+
+def _timeline_people(*values: str | None) -> list[str]:
+    addresses = getaddresses([value for value in values if value])
+    return sorted({part.strip().casefold() for name, address in addresses for part in (name, address) if part.strip()})
 
 
 class TLSConfigurationError(ValueError):
@@ -661,11 +667,21 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         return templates.TemplateResponse(request, "foto_detail.html", {"item": item})
 
     @app.get("/timeline", response_class=HTMLResponse)
-    def timeline_page(request: Request, page: int = Query(1, ge=1)):
+    def timeline_page(
+        request: Request,
+        page: int = Query(1, ge=1),
+        source_filter: str = Query("", alias="source"),
+        media_filter: str = Query("", alias="media_type"),
+        date_from: date | None = None,
+        date_to: date | None = None,
+        person: str = "",
+    ):
+        if date_from is not None and date_to is not None and date_from > date_to:
+            raise HTTPException(422, "date_from must not be after date_to")
         candidates = []
         with db.connect(p.db) as conn:
             messages = conn.execute(
-                "SELECT id,gmail_id,subject,sender,message_date,source FROM gmail_messages ORDER BY id"
+                "SELECT id,gmail_id,subject,sender,recipients,cc,bcc,message_date,source FROM gmail_messages ORDER BY id"
             ).fetchall()
             photos = conn.execute(
                 "SELECT id,filename,media_type,creation_date,google_metadata_date,exif_date FROM photo_items ORDER BY id"
@@ -694,6 +710,7 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 "timestamp_evidence": evidence,
                 "title": str(row["subject"] or "(Sem assunto)"),
                 "summary": str(row["sender"] or ""),
+                "entities": _timeline_people(row["sender"], row["recipients"], row["cc"], row["bcc"]),
                 "kind_label": "E-mail",
                 "detail_url": f"/gmail/{row['id']}",
             })
@@ -731,10 +748,34 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             })
 
         page_size = 20
-        timeline = project_timeline(candidates, page=page, page_size=page_size)
+        sources = sorted({str(item["source"]) for item in candidates})
+        media_types = sorted({str(item["media_type"]) for item in candidates})
+        filters = {
+            key: value
+            for key, value in (
+                ("source", source_filter.strip()),
+                ("media_type", media_filter.strip()),
+                ("date_from", date_from.isoformat() if date_from else ""),
+                ("date_to", date_to.isoformat() if date_to else ""),
+                ("person", person.strip()),
+            )
+            if value
+        }
+        timeline = project_timeline(
+            candidates,
+            source=source_filter.strip() or None,
+            media_type=media_filter.strip() or None,
+            date_from=date_from,
+            date_to=date_to,
+            entity=person.strip().casefold() or None,
+            page=page,
+            page_size=page_size,
+        )
         last_page = max(1, (timeline.total + page_size - 1) // page_size)
         if page > last_page:
-            return RedirectResponse(f"/timeline?page={last_page}", status_code=303)
+            return RedirectResponse(f"/timeline?{urlencode({'page': last_page, **filters})}", status_code=303)
+        previous_url = f"/timeline?{urlencode({'page': page - 1, **filters})}" if page > 1 else None
+        next_url = f"/timeline?{urlencode({'page': page + 1, **filters})}" if page * page_size < timeline.total else None
         return templates.TemplateResponse(
             request,
             "timeline.html",
@@ -746,6 +787,15 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 "range_end": min(page * page_size, timeline.total),
                 "has_previous": page > 1,
                 "has_next": page * page_size < timeline.total,
+                "previous_url": previous_url,
+                "next_url": next_url,
+                "source": source_filter.strip(),
+                "media_type": media_filter.strip(),
+                "date_from": date_from.isoformat() if date_from else "",
+                "date_to": date_to.isoformat() if date_to else "",
+                "person": person.strip(),
+                "sources": sources,
+                "media_types": media_types,
             },
         )
 

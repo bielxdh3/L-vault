@@ -8,12 +8,45 @@
   <p class="muted" aria-live="polite">Itens {{ range_start }}-{{ range_end }} de {{ total }}</p>
 </section>
 
+<form class="filter-panel timeline-filters" method="get" action="/timeline">
+  <label for="timeline-source">Fonte</label>
+  <select id="timeline-source" name="source">
+    <option value="">Todas as fontes</option>
+    {% for value in sources %}
+    <option value="{{ value }}" {% if source==value %}selected{% endif %}>{{ "Gmail" if value=="gmail" else "Fotos" if value=="photos" else value }}</option>
+    {% endfor %}
+  </select>
+  <label for="timeline-media-type">Tipo de mídia</label>
+  <select id="timeline-media-type" name="media_type">
+    <option value="">Todos os tipos</option>
+    {% for value in media_types %}
+    <option value="{{ value }}" {% if media_type==value %}selected{% endif %}>{{ "E-mail" if value=="email" else "Foto" if value=="photo" else "Vídeo" if value=="video" else value }}</option>
+    {% endfor %}
+  </select>
+  <label for="timeline-date-from">Data inicial</label>
+  <input id="timeline-date-from" name="date_from" type="date" value="{{ date_from }}">
+  <label for="timeline-date-to">Data final</label>
+  <input id="timeline-date-to" name="date_to" type="date" value="{{ date_to }}">
+  <label for="timeline-person">Pessoa ou e-mail exato</label>
+  <input id="timeline-person" name="person" type="search" value="{{ person }}" autocomplete="off">
+  <button type="submit">Filtrar</button>
+  <a class="soft-button" href="/timeline">Limpar</a>
+</form>
+
 {% if items %}
-<section class="status-grid" aria-label="Eventos da linha do tempo">
-  {% for item in items %}
+{% set groups = namespace(active=false, day=none) %}
+{% for item in items %}
+{% set day = item.timestamp_value[:10] if item.timestamp_value else "" %}
+{% if not groups.active or day != groups.day %}
+  {% if groups.active %}</section>{% endif %}
+  <h2 class="timeline-day">{{ day or "Data não identificada" }}</h2>
+  <section class="status-grid" aria-label="Eventos em {{ day or 'data não identificada' }}">
+  {% set groups.active = true %}
+  {% set groups.day = day %}
+{% endif %}
   <article>
     <p class="muted">{{ item.kind_label }} · {{ item.timestamp_value or "Data não identificada" }}</p>
-    <h2><a href="{{ item.detail_url }}">{{ item.title }}</a></h2>
+    <h3><a href="{{ item.detail_url }}">{{ item.title }}</a></h3>
     {% if item.summary %}<p>{{ item.summary }}</p>{% endif %}
     <dl>
       <dt>Campo da data</dt>
@@ -28,17 +61,17 @@
       {% endif %}
     </dl>
   </article>
-  {% endfor %}
-</section>
+{% endfor %}
+{% if groups.active %}</section>{% endif %}
 {% else %}
-<p class="empty-state">Nenhum evento disponível na linha do tempo.</p>
+<p class="empty-state">Nenhum evento disponível para estes filtros.</p>
 {% endif %}
 
 {% if total %}
 <nav aria-label="Paginação da linha do tempo">
-  {% if has_previous %}<a class="soft-button" rel="prev" href="/timeline?page={{ page - 1 }}">Página anterior</a>{% endif %}
+  {% if has_previous %}<a class="soft-button" rel="prev" href="{{ previous_url }}">Página anterior</a>{% endif %}
   <span aria-current="page">Página {{ page }}</span>
-  {% if has_next %}<a class="soft-button" rel="next" href="/timeline?page={{ page + 1 }}">Próxima página</a>{% endif %}
+  {% if has_next %}<a class="soft-button" rel="next" href="{{ next_url }}">Próxima página</a>{% endif %}
 </nav>
 {% endif %}
 {% endblock %}
