@@ -40,7 +40,9 @@
     <article class="recovery-card">
       <h3>{{ label }}</h3>
       <p class="recovery-state recovery-state-{{ source.status }}">{{ status_labels.get(source.status, 'Desconhecido') }}</p>
-      {% if source.status == 'missing' and key == 'restore_drill' %}
+      {% if key == 'restore_drill' and recovery.restore_drill.synthetic %}
+      <p>Resultado sintetico; nao conta como restauracao real.</p>
+      {% elif key == 'restore_drill' and recovery.restore_drill.status == 'unknown' %}
       <p>Sem evidencia duravel de restauracao.</p>
       {% endif %}
     </article>
@@ -73,6 +75,18 @@
       <li><strong>{{ label }}: {{ status_labels.get(source.status, 'Desconhecido') }}</strong> — fonte: {{ source.evidence_source }}; concluido em: {{ source.timestamp or 'Nao registrado' }}; idade: {% if source.age_days is not none %}{{ source.age_days }} dias{% else %}Nao disponivel{% endif %}.</li>
       {% endfor %}
     </ul>
+    <h3>Ultimo teste de restauracao real</h3>
+    {% if recovery.restore_drill.status == 'passed' %}
+    <p>Restore drill: passed; {{ recovery.restore_drill.verified_count }} arquivo(s) verificado(s).</p>
+    {% elif recovery.restore_drill.status == 'stale' %}
+    <p>Restore drill: stale; {{ recovery.restore_drill.verified_count }} arquivo(s) verificado(s).</p>
+    {% elif recovery.restore_drill.status == 'failed' %}
+    <p>Restore drill: failed.{% if recovery.restore_drill.failure_summary %} {{ recovery.restore_drill.failure_summary }}.{% endif %}</p>
+    {% elif recovery.restore_drill.synthetic %}
+    <p>Restore drill: unknown; resultados sinteticos nao contam como restauracao real.</p>
+    {% else %}
+    <p>Restore drill: unknown; sem evidencia duravel validada de restauracao real.</p>
+    {% endif %}
     <dl>
       <dt>Topologia</dt>
       <dd>{{ resilience_score.topology.score }} / {{ resilience_score.topology.max_score }} pontos; {{ resilience_score.independent_copy_count }} dominio(s) independente(s) identificado(s).</dd>

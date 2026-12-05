@@ -50,3 +50,36 @@ def test_schedule_uses_daily_backup_and_start_when_available(tmp_path: Path):
     assert "-StartWhenAvailable" in install
     assert "-RunLevel Highest" in install
     assert "LocalVault Gmail API Daily" not in install
+
+
+def test_restore_drill_schedule_is_opt_in_and_uses_configured_bounds(tmp_path: Path):
+    root = tmp_path / "vault"
+    p = ensure_directories(root)
+
+    files = generate_schedule_files(p)
+    default_install = files.install.read_text(encoding="utf-8")
+    assert 'Command="recovery-drill --sample-size 20 --max-bytes 1073741824 --frequency weekly"' in default_install
+    assert 'Enabled=$false' in default_install
+
+    (p.config / "config.yaml").write_text(yaml.safe_dump({
+        "automation": {
+            "tasks": {
+                "restore_drill": {
+                    "enabled": True,
+                    "sample_size": 12,
+                    "name": "Weekly Restore Drill",
+                    "command": "recovery-drill --sample-size 12 --max-bytes 536870912 --frequency weekly",
+                    "frequency": "weekly",
+                    "time": "05:00",
+                    "days": ["Sunday"],
+                }
+            }
+        }
+    }), encoding="utf-8")
+    files = generate_schedule_files(p)
+    configured_install = files.install.read_text(encoding="utf-8")
+
+    assert 'FullName="LocalVault Weekly Restore Drill"' in configured_install
+    assert 'Command="recovery-drill --sample-size 12 --max-bytes 536870912 --frequency weekly"' in configured_install
+    assert 'Frequency="Weekly"' in configured_install
+    assert 'Enabled=$true' in configured_install

@@ -24,13 +24,14 @@ from jinja2 import pass_context
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import db
-from .backup_score import evaluate_backup_score
+from .backup_score import RestoreEvidence, evaluate_backup_score
 from .config import VaultPaths, load_config, paths
 from .auth import SESSION_MAX_AGE, load_auth, verify_password
 from .control_panel import control_panel_data, start_background_command
 from .clone_roles import PROTECTED_ROLE, SOURCE_ROLE, TARGET_ROLE
 from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider, MODE_LABEL
 from .health import health_snapshot
+from .recovery import latest_restore_drill
 from .replica import replica_status
 from .scheduler import merge_automation_config
 from .timeline_projection import project_timeline
@@ -246,14 +247,87 @@ def recovery_dashboard_data(p: VaultPaths) -> dict[str, Any]:
             ORDER BY id DESC LIMIT 1"""
         ).fetchone()
     metrics = health["metrics"]
+    freshness = metrics["recovery_freshness"]
+    restore_summary, restore_evidence = _restore_drill_dashboard_summary(
+        latest_restore_drill(p.root), freshness["sources"]["restore_drill"]
+    )
     return {
-        "freshness": metrics["recovery_freshness"],
+        "freshness": freshness,
         "filesystem": metrics["filesystem"],
         "minimum_free_gb": health["minimum_free_gb"],
         "stale_interrupted_run_count": metrics["stale_interrupted_run_count"],
         "incomplete_runs": [dict(row) for row in incomplete_runs],
         "latest_synthetic_test": dict(synthetic_test) if synthetic_test else None,
+        "restore_drill": restore_summary,
+        "resilience_score": evaluate_backup_score((), restore_evidence, as_of=datetime.now(timezone.utc)),
     }
+
+
+def _restore_drill_dashboard_summary(
+    record: dict[str, object] | None,
+    freshness_source: dict[str, Any],
+) -> tuple[dict[str, Any], RestoreEvidence | None]:
+    """Expose only validated durable evidence that matches the freshness snapshot."""
+    freshness_evidence = freshness_source.get("evidence")
+    freshness_evidence = freshness_evidence if isinstance(freshness_evidence, dict) else {}
+    snapshot_record = freshness_evidence.get("source_evidence")
+    snapshot_record = snapshot_record if isinstance(snapshot_record, dict) else {}
+    record_fixture = record.get("fixture") if isinstance(record, dict) else None
+    record_evidence = record.get("evidence") if isinstance(record, dict) else None
+    record_fixture = record_fixture if isinstance(record_fixture, dict) else {}
+    record_evidence = record_evidence if isinstance(record_evidence, dict) else {}
+    run_id = record_evidence.get("run_id")
+    durable_record = (
+        isinstance(record, dict)
+        and freshness_evidence.get("evidence_type") == "durable"
+        and snapshot_record.get("run_id") == run_id
+        and isinstance(run_id, str)
+        and bool(run_id.strip())
+        and record_fixture.get("synthetic") is False
+        and record_fixture.get("real_backup") is True
+        and record_fixture.get("temporary") is True
+        and record_fixture.get("bounded") is True
+        and record_evidence.get("synthetic") is False
+        and record_evidence.get("persisted") is True
+    )
+    synthetic = freshness_evidence.get("evidence_type") == "synthetic"
+    if not durable_record:
+        summary = {"status": "unknown", "verified_count": 0, "failure_summary": None, "synthetic": synthetic}
+        return summary, None
+
+    assert isinstance(record, dict)
+    status = record.get("status")
+    freshness_status = freshness_source.get("status")
+    summary = {"status": "unknown", "verified_count": 0, "failure_summary": None, "synthetic": False}
+    restore_evidence: RestoreEvidence | None = None
+    if status == "failed":
+        summary["status"] = "failed"
+        restore_evidence = RestoreEvidence(status="failed")
+        failures = record.get("failures")
+        first_failure = next((item for item in failures if isinstance(item, dict)), None) if isinstance(failures, list) else None
+        if first_failure is not None:
+            stage = first_failure.get("stage")
+            file_class = first_failure.get("file_class")
+            if isinstance(stage, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", stage):
+                if isinstance(file_class, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,39}", file_class):
+                    summary["failure_summary"] = f"Failed stage: {stage} ({file_class})"
+                else:
+                    summary["failure_summary"] = f"Failed stage: {stage}"
+    elif status == "passed" and freshness_status in {"current", "stale"}:
+        timestamp = freshness_source.get("timestamp")
+        parsed_timestamp = None
+        if isinstance(timestamp, str):
+            try:
+                parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                parsed_timestamp = None
+        if parsed_timestamp is not None and parsed_timestamp.tzinfo is not None and parsed_timestamp.utcoffset() is not None:
+            summary["status"] = "passed" if freshness_status == "current" else "stale"
+            sample = record.get("selected_sample")
+            if isinstance(sample, dict) and type(sample.get("count")) is int and sample["count"] >= 0:
+                summary["verified_count"] = sample["count"]
+            restore_evidence = RestoreEvidence(status="passed", last_drill_at=parsed_timestamp)
+    return summary, restore_evidence
 
 
 def _first_party_clone_page(request: Request, templates: Jinja2Templates, value: dict):
@@ -363,8 +437,7 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         data = dashboard_data(p)
         data["request"] = request
         data["recovery"] = recovery_dashboard_data(p)
-        # Physical failure domains and durable restore-drill evidence are not recorded here.
-        data["resilience_score"] = evaluate_backup_score((), as_of=datetime.now(timezone.utc))
+        data["resilience_score"] = data["recovery"]["resilience_score"]
         data["backup_choices"] = {
             "photos-ingest-takeout": "Importar Takeout/Fotos",
             "backup-gmail-api": "Somente Gmail",

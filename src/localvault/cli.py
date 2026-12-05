@@ -73,7 +73,15 @@ from .locks import BackupLock
 from .migrations import migrate_to_takeout_photos
 from .native_integrity import NativeIntegrityHashSession
 from .photos import ingest_photos_takeout, scan_existing_media
-from .recovery import RECOVERY_FREQUENCIES, RECOVERY_SAMPLE_LIMIT, run_recovery_test
+from .recovery import (
+    DEFAULT_RECOVERY_DRILL_MAX_BYTES,
+    DEFAULT_RECOVERY_DRILL_SAMPLE_SIZE,
+    RECOVERY_DRILL_MAX_BYTES,
+    RECOVERY_FREQUENCIES,
+    RECOVERY_SAMPLE_LIMIT,
+    run_recovery_test,
+    run_restore_drill,
+)
 from .replica import ReplicaValidationError, execute_replica, plan_replica
 from .reports import RunReport, finish_run, mark_stale_running_runs, start_run
 from .restore import RestoreValidationError, execute_restore, plan_restore
@@ -617,6 +625,51 @@ def recovery_test_command(
     """Run a bounded synthetic integrity and restore drill in temporary storage."""
     result = run_recovery_test(sample_size=sample_size, frequency=frequency)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    if result["status"] not in {"passed", "not_due"}:
+        raise typer.Exit(1)
+
+
+@app.command("recovery-drill")
+def recovery_drill_command(
+    root: Path = root_option(),
+    sample_size: int = typer.Option(
+        DEFAULT_RECOVERY_DRILL_SAMPLE_SIZE,
+        "--sample-size",
+        min=1,
+        max=RECOVERY_SAMPLE_LIMIT,
+        help=f"Maximum vault files to restore and verify (1-{RECOVERY_SAMPLE_LIMIT}).",
+    ),
+    max_bytes: int = typer.Option(
+        DEFAULT_RECOVERY_DRILL_MAX_BYTES,
+        "--max-bytes",
+        min=1,
+        max=RECOVERY_DRILL_MAX_BYTES,
+        help=f"Maximum bytes restored to temporary storage (1-{RECOVERY_DRILL_MAX_BYTES}).",
+    ),
+    frequency: Optional[str] = typer.Option(
+        None,
+        "--frequency",
+        parser=_parse_recovery_frequency,
+        help="Minimum interval since the previous successful real-vault drill.",
+    ),
+):
+    """Restore a deterministic sample from the vault to isolated temporary storage."""
+    result = run_restore_drill(root, sample_size=sample_size, frequency=frequency, max_bytes=max_bytes)
+    summary = {
+        "status": result["status"],
+        "started_at_utc": result.get("started_at_utc"),
+        "finished_at_utc": result.get("finished_at_utc"),
+        "selected_count": result.get("selected_sample", {}).get("count", 0),
+        "copied_count": result.get("restore", {}).get("copied", 0),
+        "verified_count": result.get("stages", {}).get("verification", {}).get("checked", 0),
+        "stages": {name: stage.get("status") for name, stage in result.get("stages", {}).items()},
+        "failures": [
+            {"stage": failure["stage"], "file_class": failure["file_class"]}
+            for failure in result.get("failures", [])
+        ],
+        "evidence_persisted": result.get("evidence", {}).get("persisted", False),
+    }
+    print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
     if result["status"] not in {"passed", "not_due"}:
         raise typer.Exit(1)
 

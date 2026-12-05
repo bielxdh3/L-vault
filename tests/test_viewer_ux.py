@@ -1,7 +1,9 @@
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+import pytest
 import yaml
 
 from localvault import db
@@ -174,6 +176,71 @@ def test_dashboard_shows_independent_recovery_sources_and_capacity(tmp_path: Pat
     assert "Sem evidencia duravel de restauracao" in response.text
     for href in ("/backups", "/control", "/replica", "/restore"):
         assert response.text.count(f'href="{href}"') >= 2
+
+
+def _write_restore_drill_fixture(p, *, status: str, synthetic: bool, failures=None):
+    evidence_dir = p.reports / "restore-drills"
+    evidence_dir.mkdir(exist_ok=True)
+    record = {
+        "schema": 1,
+        "status": status,
+        "finished_at_utc": datetime.now(timezone.utc).isoformat(),
+        "selected_sample": {"count": 2, "items": []},
+        "fixture": {"synthetic": synthetic, "temporary": True, "bounded": True, "real_backup": not synthetic},
+        "evidence": {"synthetic": synthetic, "persisted": True, "run_id": "fixture-run"},
+        "failures": failures or [],
+    }
+    (evidence_dir / "restore-drill-fixture-run.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_dashboard_consumes_durable_restore_drill_evidence_in_details(tmp_path: Path):
+    client, p = _client(tmp_path)
+    _write_restore_drill_fixture(p, status="passed", synthetic=False)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    details_start = response.text.index('<details class="recovery-details">')
+    assert "Teste de restauracao real" in response.text[:details_start]
+    assert "Atual" in response.text[:details_start]
+    assert "Restore drill: passed; 2 arquivo(s) verificado(s)." in response.text[details_start:]
+    assert "50 / 50 pontos" in response.text[details_start:]
+
+
+@pytest.mark.parametrize("status", ["passed", "failed"])
+def test_dashboard_never_presents_synthetic_restore_drill_as_real(tmp_path: Path, status: str):
+    client, p = _client(tmp_path)
+    _write_restore_drill_fixture(p, status=status, synthetic=True)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    details_start = response.text.index('<details class="recovery-details">')
+    dashboard = response.text
+    assert 'recovery-state-unknown' in dashboard[:details_start]
+    assert "0 / 50 pontos" in dashboard[details_start:]
+    assert "Restore drill: passed; 2 arquivo(s) verificado(s)." not in dashboard
+    assert "Restore drill: failed" not in dashboard
+    assert "Restore drill: unknown; resultados sinteticos nao contam como restauracao real." in dashboard[details_start:]
+
+
+def test_dashboard_sanitizes_real_restore_drill_failure_details(tmp_path: Path):
+    client, p = _client(tmp_path)
+    _write_restore_drill_fixture(
+        p,
+        status="failed",
+        synthetic=False,
+        failures=[{"stage": "restore", "file_class": "photo", "item_path": "private-photo.jpg", "error": "copy failed"}],
+    )
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    details_start = response.text.index('<details class="recovery-details">')
+    dashboard = response.text[details_start:]
+    assert "Restore drill: failed. Failed stage: restore (photo)." in dashboard
+    assert "private-photo.jpg" not in dashboard
+    assert "copy failed" not in dashboard
 
 
 def test_dashboard_separates_incomplete_runs_and_synthetic_restore_tests(tmp_path: Path):
