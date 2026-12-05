@@ -18,6 +18,10 @@ v1<TAB>index<TAB>io<TAB>raw-os-error-or--
 
 Exit status is `0` when every file is hashed, `1` when a file operation fails, and `64` for an invalid command or path count. Result indices are zero-based.
 
+## Persistent session
+
+The command also supports `hash-session-v2` for sequential requests. See the [session CLI contract](../../docs/native-integrity-cli.md) for protocol details and validation commands.
+
 Build and run the crate checks from the repository root:
 
 ```powershell
