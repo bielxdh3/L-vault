@@ -79,9 +79,9 @@ def safe_vault_path(
 
 def open_in_explorer(root: Path, path: Path) -> None:
     path = safe_vault_path(root, str(path), require_vault=True)
-    path_value = os.path.normcase(os.path.realpath(os.fspath(path)))
+    path_value = os.path.realpath(os.fspath(path))
     vault_root = os.path.normcase(os.path.realpath(os.fspath(root / "vault")))
-    if not path_value.startswith(os.path.join(vault_root, "")):
+    if not os.path.normcase(path_value).startswith(os.path.join(vault_root, "")):
         raise ValueError("Path is outside the Vault storage folder.")
     path = Path(path_value)
     if os.name != "nt":
@@ -170,9 +170,9 @@ def cleanup_missing_index_entries(p: VaultPaths) -> int:
 def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     value = str(path)
     path = safe_vault_path(p.root, value, require_vault=True)
-    path_value = os.path.normcase(os.path.realpath(os.fspath(path)))
+    path_value = os.path.realpath(os.fspath(path))
     vault_root = os.path.normcase(os.path.realpath(os.fspath(p.root / "vault")))
-    if not path_value.startswith(os.path.join(vault_root, "")):
+    if not os.path.normcase(path_value).startswith(os.path.join(vault_root, "")):
         raise ValueError("Path is outside the Vault storage folder.")
     path = Path(path_value)
     removed = 0
