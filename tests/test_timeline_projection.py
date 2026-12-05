@@ -46,6 +46,20 @@ def test_selects_best_timestamp_and_orders_gmail_photo_and_video_candidates():
     assert photo["source_ref"] == "photos://photo-1"
 
 
+def test_projects_available_sources_when_video_archive_is_absent():
+    items = [
+        candidate("photos", "photo-1", "photo", "2020-01-02T00:00:00Z"),
+        candidate("gmail", "message-1", "email", "2020-01-01T00:00:00Z"),
+    ]
+
+    result = project_timeline(items)
+
+    assert [(item["source"], item["source_identity"]) for item in result.items] == [
+        ("gmail", "message-1"), ("photos", "photo-1")
+    ]
+    assert result.total == 2
+
+
 def test_preserves_date_only_precision_and_leaves_invalid_or_missing_evidence_undated():
     items = [
         candidate("photos", "date-only", "photo", evidence=[
@@ -86,6 +100,18 @@ def test_deduplicates_only_by_source_and_source_identity():
         ("gmail", "message-1"), ("gmail", "message-2"), ("photos", "message-1")
     ]
     assert len(result.items) == 3
+
+
+def test_conflicting_duplicate_representations_have_an_order_independent_winner():
+    later = candidate("photos", "photo-1", "photo", "2020-01-02T00:00:00Z")
+    earlier = candidate("photos", "photo-1", "photo", "2020-01-01T00:00:00Z")
+
+    forward = project_timeline([later, earlier])
+    reverse = project_timeline([earlier, later])
+
+    assert forward.items == reverse.items
+    assert forward.total == reverse.total == 1
+    assert forward.items[0]["timestamp_value"] == "2020-01-01T00:00:00Z"
 
 
 def test_source_media_date_entity_and_location_filters_are_applied_before_paging():
