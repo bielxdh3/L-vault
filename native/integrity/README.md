@@ -30,3 +30,7 @@ cargo test --locked --offline --manifest-path native/integrity/Cargo.toml
 ```
 
 See the [prototype engineering notes](../../docs/native-integrity-prototype.md) for implementation measurements, local validation context, and future packaging considerations.
+
+## Persistent session
+
+The command also supports `hash-session-v2` for sequential framed requests. See the [CLI contract](../../docs/native-integrity-cli.md) and [Python session client](../../docs/native-integrity-python-session.md) for protocol details, integration behavior, and validation commands.
