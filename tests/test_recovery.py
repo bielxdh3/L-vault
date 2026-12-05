@@ -653,6 +653,24 @@ def _restore_drill_vault(tmp_path: Path):
     return p, files
 
 
+def _seal_restore_drill_manifest(p, *, object_limit=None):
+    from localvault.backup_manifest import ManifestObject, seal_manifest
+
+    with db.connect(p.db) as conn:
+        cursor = conn.execute(
+            "INSERT INTO backup_runs (source,mode,started_at,finished_at,status) VALUES (?,?,?,?,?)",
+            ("vault", "daily_backup", "2026-12-05T12:00:00+00:00", "2026-12-05T12:01:00+00:00", "ok"),
+        )
+        run_id = int(cursor.lastrowid)
+        rows = conn.execute("SELECT id,size,sha256 FROM files ORDER BY id").fetchall()
+        if object_limit is not None:
+            rows = rows[:object_limit]
+        objects = [ManifestObject(int(row["id"]), int(row["size"]), str(row["sha256"])) for row in rows]
+        seal_manifest(conn, run_id, "2026-12-05T12:00:00+00:00", "2026-12-05T12:01:00+00:00", objects)
+        seal = conn.execute("SELECT sha256 FROM backup_manifests WHERE run_id=?", (run_id,)).fetchone()
+    return run_id, str(seal["sha256"])
+
+
 def test_real_restore_drill_is_bounded_repeatable_and_cleans_up_synthetic_fixture(tmp_path: Path, monkeypatch):
     assert callable(getattr(recovery, "run_restore_drill", None)), "real restore drill API is missing"
     assert callable(getattr(recovery, "latest_restore_drill", None)), "real restore drill evidence loader is missing"
@@ -675,7 +693,52 @@ def test_real_restore_drill_is_bounded_repeatable_and_cleans_up_synthetic_fixtur
     assert {path: path.read_bytes() for path, _ in source_files} == source_before
     assert list(tmp_path.glob("localvault-restore-drill-*")) == []
     assert first["evidence"]["persisted"] is True
+    assert first["evidence"]["backup_manifest"] == {"status": "unlinked"}
     assert recovery.latest_restore_drill(p.root)["evidence"]["run_id"] == second["evidence"]["run_id"]
+
+
+def test_restore_drill_pins_and_records_exact_backup_manifest(tmp_path: Path):
+    p, source_files = _restore_drill_vault(tmp_path)
+    run_id, digest = _seal_restore_drill_manifest(p, object_limit=2)
+    expected_hashes = {hashlib.sha256(data).hexdigest() for _path, data in source_files[:2]}
+
+    result = recovery.run_restore_drill(p.root, sample_size=3, max_bytes=1024, synthetic=True, backup_run_id=run_id)
+
+    assert result["status"] == "passed"
+    assert result["selected_sample"]["count"] == 2
+    assert {item["sha256"] for item in result["selected_sample"]["items"]} == expected_hashes
+    assert result["evidence"]["backup_manifest"] == {
+        "status": "verified", "run_id": run_id, "schema_version": 1, "sha256": digest,
+    }
+    persisted = recovery.latest_restore_drill(p.root)
+    assert persisted["status"] == "passed"
+    assert persisted["evidence"]["backup_manifest"] == result["evidence"]["backup_manifest"]
+
+
+@pytest.mark.parametrize("failure", ["missing", "invalid", "mismatched"])
+def test_restore_drill_rejects_unverifiable_backup_manifest(tmp_path: Path, failure: str):
+    p, source_files = _restore_drill_vault(tmp_path)
+    if failure == "missing":
+        run_id = 999
+    else:
+        run_id, _digest = _seal_restore_drill_manifest(p)
+        if failure == "invalid":
+            payload = '{"schema_version":99}'
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            with db.connect(p.db) as conn:
+                conn.execute("UPDATE backup_manifests SET payload=?,sha256=? WHERE run_id=?", (payload, digest, run_id))
+        else:
+            source_files[0][0].write_bytes(b"changed after the manifest was sealed")
+
+    result = recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True, backup_run_id=run_id)
+
+    assert result["status"] == "failed"
+    assert result["stages"]["preflight"]["status"] == "failed"
+    assert result["stages"]["restore"]["status"] == "not_run"
+    assert result["evidence"]["backup_manifest"] == {"status": "failed", "run_id": run_id}
+    persisted = recovery.latest_restore_drill(p.root)
+    assert persisted["status"] == "failed"
+    assert persisted["evidence"]["backup_manifest"] == result["evidence"]["backup_manifest"]
 
 
 def test_restore_drill_rejects_a_sample_over_the_byte_budget_before_copying(tmp_path: Path):
@@ -689,6 +752,20 @@ def test_restore_drill_rejects_a_sample_over_the_byte_budget_before_copying(tmp_
     assert result["failures"][0]["stage"] == "preflight"
     assert result["failures"][0]["file_class"] == "photo"
     assert result["stages"]["cleanup"]["status"] == "passed"
+
+
+def test_latest_restore_drill_accepts_legacy_evidence_without_manifest_link(tmp_path: Path):
+    p, _source_files = _restore_drill_vault(tmp_path)
+    result = recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True)
+    report_path = p.reports / "restore-drills" / f"restore-drill-{result['evidence']['run_id']}.json"
+    record = json.loads(report_path.read_text(encoding="utf-8"))
+    del record["evidence"]["backup_manifest"]
+    report_path.write_text(json.dumps(record), encoding="utf-8")
+
+    latest = recovery.latest_restore_drill(p.root)
+
+    assert latest["status"] == "passed"
+    assert "backup_manifest" not in latest["evidence"]
 
 
 def test_restore_drill_uses_actual_source_size_for_its_byte_budget(tmp_path: Path):
@@ -808,4 +885,17 @@ def test_recovery_drill_cli_uses_a_synthetic_fixture_and_omits_sample_paths(tmp_
     payload = json.loads(result.output)
     assert payload["status"] == "passed"
     assert payload["selected_count"] == 1
+    assert payload["backup_manifest"] == {"status": "unlinked"}
     assert "one.jpg" not in result.output
+
+
+def test_recovery_drill_cli_can_pin_a_backup_manifest(tmp_path: Path):
+    p, _source_files = _restore_drill_vault(tmp_path)
+    run_id, digest = _seal_restore_drill_manifest(p)
+
+    result = runner.invoke(app, ["recovery-drill", "--root", str(p.root), "--sample-size", "1", "--max-bytes", "1024", "--backup-run-id", str(run_id)])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["status"] == "passed"
+    assert payload["backup_manifest"] == {"status": "verified", "run_id": run_id, "schema_version": 1, "sha256": digest}

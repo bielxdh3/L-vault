@@ -681,9 +681,17 @@ def recovery_drill_command(
         parser=_parse_recovery_frequency,
         help="Minimum interval since the previous successful real-vault drill.",
     ),
+    backup_run_id: Optional[int] = typer.Option(
+        None,
+        "--backup-run-id",
+        min=1,
+        help="Pin the drill to a verified daily-backup manifest by run ID.",
+    ),
 ):
     """Restore a deterministic sample from the vault to isolated temporary storage."""
-    result = run_restore_drill(root, sample_size=sample_size, frequency=frequency, max_bytes=max_bytes)
+    result = run_restore_drill(
+        root, sample_size=sample_size, frequency=frequency, max_bytes=max_bytes, backup_run_id=backup_run_id,
+    )
     summary = {
         "status": result["status"],
         "started_at_utc": result.get("started_at_utc"),
@@ -691,6 +699,7 @@ def recovery_drill_command(
         "selected_count": result.get("selected_sample", {}).get("count", 0),
         "copied_count": result.get("restore", {}).get("copied", 0),
         "verified_count": result.get("stages", {}).get("verification", {}).get("checked", 0),
+        "backup_manifest": result.get("evidence", {}).get("backup_manifest"),
         "stages": {name: stage.get("status") for name, stage in result.get("stages", {}).items()},
         "failures": [
             {"stage": failure["stage"], "file_class": failure["file_class"]}

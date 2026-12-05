@@ -50,10 +50,14 @@ the objects associated before the issue; only a run with status `ok` is marked
 
 The manifest digest is stored alongside its canonical JSON in the same local
 SQLite database, and a short digest reference is included in the operation
-report. This slice does not add standalone import-manifest verification, an
-external trust anchor, or a hash chain. The digest therefore detects a payload
-change when the stored digest is trusted separately, but does not authenticate
-a database whose payload and digest were both rewritten.
+report. `localvault.import_manifest_verifier.verify_import_manifest` verifies
+the manifest payload, expected digest, and schema without opening SQLite. When
+the caller supplies object bytes keyed by manifest object ID, it also checks
+the recorded sizes and SHA-256 values; resolving those IDs to storage remains
+the caller's responsibility. Retain the expected digest separately when it
+must be trusted independently. This verifier is not a signature or hash chain,
+and does not authenticate a database whose payload and digest were both
+rewritten.
 
 Object lookup is confined to the managed storage roots. POSIX opens each
 component relative to its parent descriptor with no-follow flags. Windows
@@ -83,3 +87,16 @@ SQLite database. It is not an independent authenticity anchor; retain the
 digest separately when that guarantee is required. Real-vault restore
 acceptance remains a manual owner check; automated tests use disposable
 synthetic vault fixtures only.
+
+## Restore drills pinned to a daily-backup manifest
+
+`recovery-drill --backup-run-id <RUN_ID>` verifies the selected successful
+daily-backup manifest and passes that run ID through restore planning and
+execution. The drill restores only object IDs in that manifest, and rechecks
+the same manifest digest before copying. Its durable evidence records the run
+ID, schema version, and digest under `evidence.backup_manifest` with status
+`verified`. A missing, invalid, or changed manifest fails preflight; the drill
+does not silently fall back to the live catalog. Drills without this option
+remain compatible and explicitly report `evidence.backup_manifest.status` as
+`unlinked`; older evidence without this field is treated as legacy unlinked
+evidence. Unlinked drills do not claim that they validated a backup manifest.
