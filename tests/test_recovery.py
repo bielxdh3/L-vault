@@ -29,15 +29,13 @@ runner = CliRunner()
 
 
 def _public_recovery_json(report: dict[str, object]) -> str:
-    stable_report = {
-        key: value
-        for key, value in report.items()
-        if key not in {"started_at_utc", "finished_at_utc"}
-    }
-    stable_report["evidence"] = {
-        key: value for key, value in report["evidence"].items() if key != "run_id"
-    }
-    return json.dumps(stable_report, ensure_ascii=False, separators=(",", ":"))
+    stable = dict(report)
+    stable.pop("started_at_utc", None)
+    stable.pop("finished_at_utc", None)
+    evidence = dict(stable["evidence"])
+    evidence.pop("run_id", None)
+    stable["evidence"] = evidence
+    return json.dumps(stable, ensure_ascii=False, separators=(",", ":"))
 
 
 @pytest.fixture(autouse=True)

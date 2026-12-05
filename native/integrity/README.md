@@ -18,6 +18,10 @@ v1<TAB>index<TAB>io<TAB>raw-os-error-or--
 
 Exit status is `0` when every file is hashed, `1` when a file operation fails, and `64` for an invalid command or path count. Result indices are zero-based.
 
+## Persistent session
+
+The command also supports `hash-session-v2` for sequential requests. See the [session CLI contract](../../docs/native-integrity-cli.md) for protocol details and validation commands.
+
 Build and run the crate checks from the repository root:
 
 ```powershell
@@ -26,3 +30,7 @@ cargo test --locked --offline --manifest-path native/integrity/Cargo.toml
 ```
 
 See the [prototype engineering notes](../../docs/native-integrity-prototype.md) for implementation measurements, local validation context, and future packaging considerations.
+
+## Persistent session
+
+The command also supports `hash-session-v2` for sequential framed requests. See the [CLI contract](../../docs/native-integrity-cli.md) and [Python session client](../../docs/native-integrity-python-session.md) for protocol details, integration behavior, and validation commands.
