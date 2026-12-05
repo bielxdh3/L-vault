@@ -16,6 +16,8 @@ from .utils import atomic_write_bytes, guess_mime, sha256_bytes, unique_path
 
 
 def ingest_gmail_takeout(p: VaultPaths, report: RunReport, dry_run: bool = False, zip_paths: Iterable[Path] | None = None) -> RunReport:
+    if not dry_run:
+        report._import_manifest_enabled = True
     roots = [x for x in p.google_takeout_inbox.iterdir() if x.is_dir()]
     extracted = p.manual_imports_inbox / "extracted_google_takeout"
     selected_zips = sorted(zip_paths) if zip_paths is not None else sorted(p.google_takeout_inbox.glob("*.zip"))
@@ -85,8 +87,8 @@ def _import_messages(conn, p: VaultPaths, messages, mbox_path: Path | None, repo
                     adest.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_bytes(adest, payload)
                     conn.execute("INSERT INTO gmail_attachments (gmail_message_id,filename,path,sha256,size,mime_type) VALUES (?,?,?,?,?,?)", (db_id, name, str(adest), adigest, len(payload), part.get_content_type()))
-                    db.upsert_file(conn, sha256=adigest, path=adest, media_type="gmail_attachment", mime_type=part.get_content_type() or guess_mime(adest), size=len(payload), source="gmail_takeout_attachment")
-            db.upsert_file(conn, sha256=digest, path=dest, original_path=mbox_path, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_takeout")
+                    db.upsert_file(conn, sha256=adigest, path=adest, media_type="gmail_attachment", mime_type=part.get_content_type() or guess_mime(adest), size=len(payload), source="gmail_takeout_attachment", run_id=report.run_id)
+            db.upsert_file(conn, sha256=digest, path=dest, original_path=mbox_path, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_takeout", run_id=report.run_id)
         report.imported_count += 1
         report.storage_added += len(raw)
 
