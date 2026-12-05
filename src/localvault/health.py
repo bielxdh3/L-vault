@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ from . import db
 from .config import VaultPaths, load_config
 from .disk_clone import disk_clone_dashboard_data
 from .locks import lock_is_stale
+from .recovery_freshness import recovery_freshness_snapshot
 from .replica import replica_status
 
 
@@ -31,9 +33,16 @@ def health_snapshot(p: VaultPaths) -> dict[str, Any]:
         last_successful_row = conn.execute("SELECT * FROM backup_runs WHERE status='ok' ORDER BY id DESC LIMIT 1").fetchone()
         last_partial_row = conn.execute("SELECT * FROM backup_runs WHERE status='warning' ORDER BY id DESC LIMIT 1").fetchone()
         last_failed_row = conn.execute("SELECT * FROM backup_runs WHERE status='failed' ORDER BY id DESC LIMIT 1").fetchone()
+        last_daily_backup_row = conn.execute(
+            "SELECT * FROM backup_runs WHERE source='localvault' AND mode='daily_backup' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
         last_verification_row = conn.execute(
             "SELECT * FROM backup_runs WHERE source='vault' AND mode='verify_full' AND status='ok' ORDER BY id DESC LIMIT 1"
         ).fetchone()
+        last_verification_attempt_row = conn.execute(
+            "SELECT * FROM backup_runs WHERE source='vault' AND mode='verify_full' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        daily_backup_capture = _daily_backup_manifest_state(conn, last_daily_backup_row)
         stale_run_count = _stale_run_count(conn)
         recent_import_error_count = int(conn.execute(
             "SELECT COUNT(*) FROM import_errors WHERE created_at >= datetime('now', ?) ",
@@ -44,6 +53,13 @@ def health_snapshot(p: VaultPaths) -> dict[str, Any]:
     clone = disk_clone_dashboard_data(p)
     temp_health = _temp_health(p)
     lock_health = _lock_health(p)
+    replica = replica_status(p)
+    recovery_freshness = recovery_freshness_snapshot(
+        daily_backup=_freshness_run(last_daily_backup_row),
+        daily_backup_capture=daily_backup_capture,
+        full_verification=_freshness_run(last_verification_attempt_row),
+        replica=replica,
+    )
     metrics = {
         "filesystem": filesystem,
         "indexed": indexed,
@@ -67,13 +83,19 @@ def health_snapshot(p: VaultPaths) -> dict[str, Any]:
             "restore": {"status": "available"},
             "clone": {"status": "gated"},
         },
-        "replica": replica_status(p),
+        "replica": replica,
+        "recovery_freshness": recovery_freshness,
         "clone": clone,
     }
     checks = [
         _check("Espaco livre", not filesystem["low_space"], f"{filesystem['free_bytes'] / (1024 ** 3):.1f} GB livres; minimo configurado {minimum_gb:.1f} GB"),
         _check("Indice do cofre", indexed["missing_count"] == 0, f"{indexed['missing_count']} arquivo(s) ausente(s) no indice"),
-        _check("Ultimo backup", _last_run_fresh(last_successful_row), _last_run_message(last_successful_row)),
+        _check(
+            "Ultimo backup",
+            recovery_freshness["sources"]["daily_backup"]["status"] == "current",
+            _freshness_detail(recovery_freshness["sources"]["daily_backup"]),
+        ),
+        _check("Evidencia de recuperacao", recovery_freshness["healthy"], _recovery_freshness_detail(recovery_freshness)),
         _check("Agendador do Windows", _has_ready_daily_task(cfg), "Tarefa LocalVault Daily Backup encontrada" if os.name == "nt" else "Nao aplicavel fora do Windows"),
         _check("Clone: configuracao", True, clone.get("provider_blocker", "Clonagem habilitada por configuracao.") if not clone.get("enabled") else "Clonagem habilitada por configuracao."),
         _check("Clone: provedor", not clone.get("enabled") or bool(clone.get("provider_supported")), clone.get("provider_blocker", "Capacidade validada")),
@@ -196,17 +218,39 @@ def _check(name: str, ok: bool, detail: str) -> dict[str, Any]:
     return {"name": name, "ok": ok, "detail": detail}
 
 
-def _last_run_fresh(row) -> bool:
-    if not row or not row["finished_at"]:
-        return False
-    finished = _parse_datetime(row["finished_at"])
-    return bool(finished and (datetime.now(timezone.utc) - finished).days < 2)
+def _daily_backup_manifest_state(conn, row) -> str:
+    if row is None or row["status"] != "ok":
+        return "missing"
+    try:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='backup_manifests'"
+        ).fetchone()
+        if table is None:
+            return "missing"
+        manifest = conn.execute(
+            "SELECT 1 FROM backup_manifests WHERE run_id=? LIMIT 1",
+            (int(row["id"]),),
+        ).fetchone()
+    except sqlite3.Error:
+        return "failed"
+    return "present" if manifest is not None else "missing"
 
 
-def _last_run_message(row) -> str:
-    if not row:
-        return "Nenhum backup ok registrado"
-    return f"Ultimo ok: {row['finished_at'] or row['started_at']}"
+def _freshness_run(row) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {"run_id": int(row["id"]), "status": str(row["status"]), "finished_at": row["finished_at"]}
+
+
+def _freshness_detail(source: dict[str, Any]) -> str:
+    return f"{source['status']} via {source['evidence_source']} ({source['reason']})"
+
+
+def _recovery_freshness_detail(snapshot: dict[str, Any]) -> str:
+    return "; ".join(
+        f"{name}: {_freshness_detail(source)}"
+        for name, source in snapshot["sources"].items()
+    )
 
 
 def _parse_datetime(value: Any) -> datetime | None:
