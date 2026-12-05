@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -59,7 +60,9 @@ def _configured_file(value: Path | str | None) -> Path | None:
         return None
 
 
-def _sha256_file(path: Path) -> str:
+@lru_cache(maxsize=32)
+def _sha256_file(path: Path, identity: tuple[int, int, int, int]) -> str:
+    """Reuse a digest only while the file's observed identity and metadata match."""
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
@@ -126,8 +129,22 @@ def embed_text(text: str, *, config: LocalEmbeddingConfig) -> LocalEmbeddingResu
         return LocalEmbeddingResult(None, "unavailable", "local_embedding_configuration_invalid")
 
     try:
-        executable_sha256 = _sha256_file(executable)
-        model_sha256 = _sha256_file(model)
+        executable_stat = executable.stat()
+        model_stat = model.stat()
+        executable_identity = (
+            executable_stat.st_dev,
+            executable_stat.st_ino,
+            executable_stat.st_size,
+            executable_stat.st_mtime_ns,
+        )
+        model_identity = (
+            model_stat.st_dev,
+            model_stat.st_ino,
+            model_stat.st_size,
+            model_stat.st_mtime_ns,
+        )
+        executable_sha256 = _sha256_file(executable, executable_identity)
+        model_sha256 = _sha256_file(model, model_identity)
         with tempfile.TemporaryDirectory(prefix="lv-embedding-", dir=work_dir) as temporary:
             output_path = Path(temporary) / "embedding.json"
             with output_path.open("x+b") as output:

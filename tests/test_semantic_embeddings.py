@@ -1,12 +1,16 @@
 from localvault.config import default_config
+import hashlib
 import json
+import os
 import subprocess
 
 import pytest
 
 try:
+    import localvault.semantic_embeddings as semantic_embeddings
     from localvault.semantic_embeddings import LocalEmbeddingConfig, embed_text
 except ImportError:
+    semantic_embeddings = None
     LocalEmbeddingConfig = None
     embed_text = None
 
@@ -62,6 +66,62 @@ def test_configured_local_adapter_validates_protocol_and_never_uses_a_shell(tmp_
     assert captured["timeout"] <= 120
     assert result.metadata["embedding_model_sha256"]
     assert result.metadata["embedding_executable_sha256"]
+
+
+def test_embedding_fingerprints_are_reused_until_file_metadata_changes(tmp_path, monkeypatch):
+    executable = tmp_path / "adapter.exe"
+    model = tmp_path / "model.bin"
+    executable.write_bytes(b"synthetic adapter")
+    model.write_bytes(b"synthetic model")
+    file_hashes = []
+    real_file_digest = hashlib.file_digest
+
+    def counted_file_digest(handle, digest, *, _bufsize=2**18):
+        file_hashes.append(handle.name)
+        return real_file_digest(handle, digest, _bufsize=_bufsize)
+
+    class FakeProcess:
+        returncode = 0
+
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+        def communicate(self, input, timeout):
+            self.stdout.write(b'{"schema":1,"embedding":[0.5]}')
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr(semantic_embeddings.hashlib, "file_digest", counted_file_digest)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda arguments, **kwargs: FakeProcess(kwargs["stdout"]),
+    )
+    config = LocalEmbeddingConfig(True, executable, model, tmp_path)
+
+    first = embed_text("first chunk", config=config)
+    second = embed_text("second chunk", config=config)
+
+    assert first.status == second.status == "embedded"
+    assert first.metadata == second.metadata
+    assert len(file_hashes) == 2
+
+    previous_stat = model.stat()
+    model.write_bytes(b"updated model!!")
+    os.utime(model, ns=(previous_stat.st_atime_ns, previous_stat.st_mtime_ns + 2_000_000_000))
+    updated_stat = model.stat()
+    assert updated_stat.st_size == previous_stat.st_size
+    assert updated_stat.st_mtime_ns != previous_stat.st_mtime_ns
+    updated = embed_text("third chunk", config=config)
+
+    assert updated.status == "embedded"
+    assert updated.metadata["embedding_executable_sha256"] == first.metadata["embedding_executable_sha256"]
+    assert updated.metadata["embedding_model_sha256"] != first.metadata["embedding_model_sha256"]
+    assert len(file_hashes) == 3
 
 
 @pytest.mark.parametrize(
