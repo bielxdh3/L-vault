@@ -161,6 +161,19 @@ def test_delete_rejects_paths_outside_vault_without_deleting_files(tmp_path: Pat
     assert outside.read_text(encoding="utf-8") == "synthetic"
 
 
+def test_delete_rechecks_vault_containment_at_filesystem_boundary(monkeypatch, tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+    monkeypatch.setattr("localvault.vault_index.safe_vault_path", lambda *_args, **_kwargs: outside)
+
+    with pytest.raises(ValueError):
+        delete_local_file_and_index(p, outside)
+
+    assert outside.read_text(encoding="utf-8") == "synthetic"
+
+
 def test_safe_vault_path_can_require_storage_folder(tmp_path: Path):
     root = tmp_path / "vault"
     p = ensure_directories(root)
@@ -212,6 +225,18 @@ def test_open_in_explorer_rejects_path_outside_vault(tmp_path: Path):
     p = ensure_directories(tmp_path / "vault")
     outside = p.config / "synthetic.txt"
     outside.write_text("synthetic", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        open_in_explorer(p.root, outside)
+
+    assert outside.read_text(encoding="utf-8") == "synthetic"
+
+
+def test_open_in_explorer_rechecks_vault_containment_before_filesystem_access(monkeypatch, tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    outside = p.config / "synthetic.txt"
+    outside.write_text("synthetic", encoding="utf-8")
+    monkeypatch.setattr("localvault.vault_index.safe_vault_path", lambda *_args, **_kwargs: outside)
 
     with pytest.raises(ValueError):
         open_in_explorer(p.root, outside)
