@@ -819,16 +819,15 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     def file(path: str = Query(...)):
         try:
             requested = safe_vault_path(p.root, path, require_vault=True)
-            requested_value = os.path.realpath(os.fspath(requested))
-            vault_root = os.path.normcase(os.path.realpath(os.fspath(p.root / "vault")))
-            if not os.path.normcase(requested_value).startswith(os.path.join(vault_root, "")):
+            requested_value = os.path.abspath(os.path.realpath(os.fspath(requested)))
+            vault_root = os.path.abspath(os.path.realpath(os.fspath(p.root / "vault")))
+            if not requested_value.startswith(os.path.join(vault_root, "")):
                 raise ValueError("Path is outside the Vault storage folder.")
-            requested = Path(requested_value)
         except ValueError:
             raise HTTPException(403)
-        if not requested.exists() or not requested.is_file():
+        if not os.path.exists(requested_value) or not os.path.isfile(requested_value):
             raise HTTPException(404)
-        return FileResponse(requested)
+        return FileResponse(requested_value)
 
     return app
 

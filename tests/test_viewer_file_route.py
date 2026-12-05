@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
 
 from localvault import db
@@ -33,6 +34,30 @@ def test_file_route_only_serves_files_inside_vault(tmp_path: Path):
     assert allowed.text == "ok"
     assert blocked.status_code == 403
     assert missing.status_code == 404
+
+
+def test_file_route_uses_abspath_value_checked_at_filesystem_boundary(monkeypatch, tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    vault_file = p.photos / "synthetic.txt"
+    vault_file.write_text("ok", encoding="utf-8")
+    nested = vault_file.parent / "nested"
+    nested.mkdir()
+    noncanonical = nested / ".." / vault_file.name
+    set_password(p.root, "test-password")
+    client = TestClient(create_app(p.root))
+    client.post("/login", data={"password": "test-password"})
+    monkeypatch.setattr("localvault.viewer.safe_vault_path", lambda *_args, **_kwargs: noncanonical)
+    monkeypatch.setattr("localvault.viewer.os.path.realpath", lambda value: os.fspath(value))
+    monkeypatch.setattr(
+        "localvault.viewer.FileResponse",
+        lambda path: PlainTextResponse(os.fspath(path)),
+    )
+
+    response = client.get("/file", params={"path": str(noncanonical)})
+
+    assert response.status_code == 200
+    assert response.text == os.path.abspath(os.fspath(noncanonical))
 
 
 def test_file_route_accepts_configured_root_symlink_alias(tmp_path: Path):
