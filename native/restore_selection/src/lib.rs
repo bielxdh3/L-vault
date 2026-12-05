@@ -10,7 +10,7 @@ const MAX_PUBLIC_ERROR_CHARS: usize = 240;
 
 /// Synthetic or caller-projected metadata needed to select a restore entry.
 ///
-/// `destination` must already be the safe display value intended for public output.
+/// `destination` and any `error` must already be safe values intended for public output.
 /// The parsed suffix is supplied separately so this crate never needs a source path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestoreCandidate<'a> {

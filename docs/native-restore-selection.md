@@ -8,7 +8,7 @@
 
 The conflict policy is validated and carried into the plan; this core does not inspect filesystem conflicts or derive actions from them.
 
-Callers provide the suffix and a destination display value that is already safe to expose. The crate accepts no source path. Its returned entries contain only `source_hash`, `destination`, `action`, `status`, `bytes`, and a non-empty `error` truncated to 240 Unicode characters. `action` and `status` are passed through as supplied.
+Callers provide the suffix, a destination display value already safe to expose, and any error text already safe to expose. The crate accepts no source path. Its returned entries contain only `source_hash`, `destination`, `action`, `status`, `bytes`, and a non-empty `error` truncated to 240 Unicode characters. `action` and `status` are passed through as supplied.
 
 ## Focused tests
 
