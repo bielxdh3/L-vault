@@ -32,6 +32,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "batch_size": 100,
     },
     "photos": {"takeout_enabled": True},
+    "semantic_archive": {
+        "index_dir": str(DEFAULT_ROOT / "index" / "semantic"),
+        "ocr_enabled": False,
+        "ocr_executable": "",
+        "transcription_enabled": False,
+        "transcription_executable": "",
+        "transcription_model": "",
+    },
     "source_sync": {
         "enabled": True,
         "google_takeout_sources": [DEFAULT_DOWNLOADS],
@@ -133,6 +141,7 @@ def default_config(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     config["vault_root"] = str(root)
     config["gmail"]["credentials_file"] = str(root / "config" / "google_oauth_client_secret.json")
     config["gmail"]["token_file"] = str(root / "config" / "gmail_token.json")
+    config["semantic_archive"]["index_dir"] = str(root / "index" / "semantic")
     return config
 
 
