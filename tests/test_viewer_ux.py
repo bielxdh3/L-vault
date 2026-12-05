@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -62,15 +63,15 @@ def test_empty_states_are_explicit_and_get_does_not_start_backup(tmp_path: Path)
     assert list(p.logs.iterdir()) == []
 
 
-def test_dashboard_displays_advisory_score_unknowns_deductions_and_raw_replica_status(tmp_path: Path, monkeypatch):
+def test_dashboard_displays_advisory_score_unknowns_deductions_and_replica_freshness(tmp_path: Path, monkeypatch):
     client, _p = _client(tmp_path)
-    monkeypatch.setattr("localvault.viewer.replica_status", lambda _p: {"status": "completed", "configured": True})
+    monkeypatch.setattr("localvault.health.replica_status", lambda _p: {"status": "completed", "configured": True})
 
     response = client.get("/")
 
     assert response.status_code == 200
     for marker in (
-        "Resiliencia do backup",
+        "Centro de recuperacao",
         "Pontuacao consultiva: 0 / 100",
         "Topologia",
         "0 / 30 pontos",
@@ -82,8 +83,8 @@ def test_dashboard_displays_advisory_score_unknowns_deductions_and_raw_replica_s
         "Add or identify copies in separate physical failure domains",
         "Restore-drill status is missing or unknown",
         "Run and record a restore drill with an explicit passed or failed result",
-        "Manifesto da replica: completed",
-        "nao confirma ausencia de copias",
+        "replica_timestamp_missing",
+        "nao e inferida a existencia nem o dominio fisico",
     ):
         assert marker in response.text
 
@@ -101,8 +102,8 @@ def test_dashboard_stays_available_with_invalid_utf8_replica_manifest(tmp_path: 
     response = client.get("/")
 
     assert response.status_code == 200
-    assert "Resiliencia do backup" in response.text
-    assert "Manifesto da replica: incomplete" in response.text
+    assert "Centro de recuperacao" in response.text
+    assert "Falhou" in response.text
 
 
 def test_dashboard_does_not_count_a_synthetic_restore_run_as_real_restore_evidence(tmp_path: Path):
@@ -116,8 +117,78 @@ def test_dashboard_does_not_count_a_synthetic_restore_run_as_real_restore_eviden
     response = client.get("/")
 
     assert response.status_code == 200
-    assert "synthetic - recovery - ok" in response.text
+    assert "Ultimo teste sintetico de recuperacao" in response.text
+    assert "2026-12-04T00:00:00+00:00" in response.text
     assert "Evidencia de restauracao" in response.text
     assert "0 / 50 pontos" in response.text
     assert "Restore-drill status is missing or unknown" in response.text
-    assert "Synthetic drills are not proof of real vault recovery." in response.text
+    assert "teste sintetico, nao evidencia de restauracao real" in response.text
+
+
+def _insert_run(conn, source: str, mode: str, status: str, started_at: str, finished_at: str | None):
+    cursor = conn.execute(
+        "INSERT INTO backup_runs (source,mode,started_at,finished_at,status) VALUES (?,?,?,?,?)",
+        (source, mode, started_at, finished_at, status),
+    )
+    return int(cursor.lastrowid)
+
+
+def test_dashboard_shows_independent_recovery_sources_and_capacity(tmp_path: Path, monkeypatch):
+    client, p = _client(tmp_path)
+    finished_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    config = p.config / "config.yaml"
+    config.write_text(yaml.safe_dump({"safety": {"minimum_free_gb": 999999}}), encoding="utf-8")
+    digest = "a" * 64
+    monkeypatch.setattr(
+        "localvault.health.replica_status",
+        lambda _p: {
+            "status": "completed",
+            "configured": True,
+            "schema_version": 2,
+            "manifest_sha256": digest,
+            "manifest_verification": {"status": "verified", "manifest_sha256": digest},
+            "manifest": {"operation": {"completed_at": finished_at}},
+        },
+    )
+    with db.connect(p.db) as conn:
+        daily_id = _insert_run(conn, "localvault", "daily_backup", "ok", finished_at, finished_at)
+        conn.execute("INSERT INTO backup_manifests (run_id,payload,sha256) VALUES (?,?,?)", (daily_id, "{}", "hash"))
+        _insert_run(conn, "vault", "verify_full", "ok", finished_at, finished_at)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "Backup diario de Gmail, fotos e Takeout" in response.text
+    assert "Verificacao integral" in response.text
+    assert "Replica" in response.text
+    assert "Teste de restauracao real" in response.text
+    assert "backup_runs + backup_manifests.run_id" in response.text
+    details_start = response.text.index('<details class="recovery-details">')
+    assert "backup_runs + backup_manifests.run_id" not in response.text[:details_start]
+    assert finished_at in response.text
+    assert "idade:" in response.text.casefold() and " dias" in response.text.casefold()
+    assert "idade: nao disponivel" in response.text.casefold()
+    assert "Espaco livre" in response.text
+    assert "Minimo configurado" in response.text
+    assert "Abaixo do minimo configurado" in response.text
+    assert "Sem evidencia duravel de restauracao" in response.text
+    for href in ("/backups", "/control", "/replica", "/restore"):
+        assert response.text.count(f'href="{href}"') >= 2
+
+
+def test_dashboard_separates_incomplete_runs_and_synthetic_restore_tests(tmp_path: Path):
+    client, p = _client(tmp_path)
+    finished_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    with db.connect(p.db) as conn:
+        for status in ("running", "warning", "failed", "interrupted"):
+            _insert_run(conn, "localvault", f"{status}_backup", status, finished_at, None if status == "running" else finished_at)
+        _insert_run(conn, "synthetic", "recovery", "ok", finished_at, finished_at)
+
+    response = client.get("/")
+
+    assert response.status_code == 200
+    for status in ("running", "warning", "failed", "interrupted"):
+        assert status in response.text
+    assert finished_at in response.text
+    assert "teste sintetico" in response.text.casefold()
+    assert "Sem evidencia duravel de restauracao" in response.text

@@ -14,34 +14,104 @@
     {% endfor %}
   </div>
 </section>
-<section class="panel-block" aria-labelledby="resilience-heading">
-  <h2 id="resilience-heading">Resiliencia do backup</h2>
-  <p><strong>Pontuacao consultiva: {{ resilience_score.score }} / 100</strong></p>
-  <p>Indicador consultivo; nao garante recuperabilidade. Os pontos representam apenas evidencias explicitas. Falta de evidencia nao confirma ausencia de copias; nenhum dominio fisico e deduzido.</p>
-  <dl>
-    <dt>Topologia</dt>
-    <dd>{{ resilience_score.topology.score }} / {{ resilience_score.topology.max_score }} pontos; {{ resilience_score.independent_copy_count }} dominio(s) independente(s) identificado(s).</dd>
-    <dt>Evidencia de backup</dt>
-    <dd>{{ resilience_score.backup_evidence.score }} / {{ resilience_score.backup_evidence.max_score }} pontos; sem dados por dominio para frescor, alcance ou integridade.</dd>
-    <dt>Evidencia de restauracao</dt>
-    <dd>{{ resilience_score.restore_evidence.score }} / {{ resilience_score.restore_evidence.max_score }} pontos; status e data de um teste real desconhecidos.</dd>
-  </dl>
-  <h3>Fatos locais</h3>
-  <ul>
-    <li>Ultima execucao registrada: {% if stats.last_run %}{{ stats.last_run.source }} - {{ stats.last_run.mode }} - {{ stats.last_run.status }}{% else %}indisponivel{% endif %}.</li>
-    <li>Manifesto da replica: {{ replica_evidence.get("status", "unknown") }}. Esse status nao identifica dominio fisico nem comprova uma restauracao.</li>
-    <li>Restore drill: unknown. Synthetic drills are not proof of real vault recovery.</li>
-  </ul>
-  <h3>Motivos das deducoes e proximas acoes</h3>
-  <ul>
-    {% for deduction in resilience_score.deductions %}
-    <li>
-      <strong>{{ deduction.factor }} ({{ deduction.points }} pontos; {{ deduction.component }})</strong>
-      <p>Motivo: <span lang="en">{{ deduction.reason }}</span></p>
-      <p>Proxima acao: <span lang="en">{{ deduction.action }}</span></p>
-    </li>
+<section class="panel-block recovery-panel" aria-labelledby="recovery-heading">
+  <div class="recovery-heading">
+    <div>
+      <h2 id="recovery-heading">Centro de recuperacao</h2>
+      <p class="muted">Fatos separados por origem; dados ausentes permanecem desconhecidos.</p>
+    </div>
+    {% if recovery.freshness.healthy and not recovery.filesystem.low_space and not recovery.incomplete_runs and recovery.stale_interrupted_run_count == 0 %}<span class="recovery-overall recovery-current">Evidencias atuais</span>
+    {% else %}<span class="recovery-overall recovery-attention">Requer atencao</span>{% endif %}
+  </div>
+
+  {% set source_labels = {
+    'daily_backup': 'Backup diario de Gmail, fotos e Takeout',
+    'full_verification': 'Verificacao integral',
+    'replica': 'Replica',
+    'restore_drill': 'Teste de restauracao real'
+  } %}
+  {% set status_labels = {
+    'current': 'Atual', 'stale': 'Desatualizado', 'failed': 'Falhou',
+    'missing': 'Ausente', 'unknown': 'Desconhecido'
+  } %}
+  <div class="recovery-grid">
+    {% for key, label in source_labels.items() %}
+    {% set source = recovery.freshness.sources[key] %}
+    <article class="recovery-card">
+      <h3>{{ label }}</h3>
+      <p class="recovery-state recovery-state-{{ source.status }}">{{ status_labels.get(source.status, 'Desconhecido') }}</p>
+      {% if source.status == 'missing' and key == 'restore_drill' %}
+      <p>Sem evidencia duravel de restauracao.</p>
+      {% endif %}
+    </article>
     {% endfor %}
-  </ul>
+  </div>
+
+  <div class="recovery-ops">
+    <p class="recovery-capacity {% if recovery.filesystem.low_space %}recovery-attention{% endif %}">
+      <strong>Espaco livre:</strong> {{ "%.1f"|format(recovery.filesystem.free_bytes / 1024 / 1024 / 1024) }} GB;
+      <strong>Minimo configurado:</strong> {{ "%.1f"|format(recovery.minimum_free_gb) }} GB.
+      {% if recovery.filesystem.low_space %}<span>Abaixo do minimo configurado.</span>{% else %}<span>Acima do minimo configurado.</span>{% endif %}
+    </p>
+    <p><strong>Execucoes em andamento ou sinalizadas:</strong> {{ recovery.incomplete_runs|length }} (ate 10 recentes); {{ recovery.stale_interrupted_run_count }} interrupcao(oes) antiga(s).</p>
+  </div>
+
+  <nav class="recovery-actions" aria-label="Acoes e evidencias de recuperacao">
+    <a href="/backups">Ver execucoes</a>
+    <a href="/control">Ver saude local</a>
+    <a href="/replica">Ver replica</a>
+    <a href="/restore">Planejar restauracao</a>
+  </nav>
+
+  <details class="recovery-details">
+    <summary>Evidencias, lacunas e execucoes recentes</summary>
+    <p><strong>Pontuacao consultiva: {{ resilience_score.score }} / 100.</strong> Nao garante recuperabilidade. Os pontos representam apenas evidencias explicitas; nao e inferida a existencia nem o dominio fisico de copias.</p>
+    <h3>Fontes de evidencia e frescor</h3>
+    <ul>
+      {% for key, label in source_labels.items() %}
+      {% set source = recovery.freshness.sources[key] %}
+      <li><strong>{{ label }}: {{ status_labels.get(source.status, 'Desconhecido') }}</strong> — fonte: {{ source.evidence_source }}; concluido em: {{ source.timestamp or 'Nao registrado' }}; idade: {% if source.age_days is not none %}{{ source.age_days }} dias{% else %}Nao disponivel{% endif %}.</li>
+      {% endfor %}
+    </ul>
+    <dl>
+      <dt>Topologia</dt>
+      <dd>{{ resilience_score.topology.score }} / {{ resilience_score.topology.max_score }} pontos; {{ resilience_score.independent_copy_count }} dominio(s) independente(s) identificado(s).</dd>
+      <dt>Evidencia de backup</dt>
+      <dd>{{ resilience_score.backup_evidence.score }} / {{ resilience_score.backup_evidence.max_score }} pontos.</dd>
+      <dt>Evidencia de restauracao</dt>
+      <dd>{{ resilience_score.restore_evidence.score }} / {{ resilience_score.restore_evidence.max_score }} pontos; teste real {% if recovery.freshness.sources.restore_drill.status == 'current' %}registrado{% else %}desconhecido ou ausente{% endif %}.</dd>
+    </dl>
+    <h3>Lacunas de evidencia</h3>
+    {% if recovery.freshness.gaps %}
+    <ul>
+      {% for gap in recovery.freshness.gaps %}
+      <li><strong>{{ source_labels.get(gap.source, gap.source) }}: {{ status_labels.get(gap.status, gap.status) }}</strong> — <span>{{ gap.reason }}</span></li>
+      {% endfor %}
+    </ul>
+    {% else %}<p>Nenhuma lacuna de frescor registrada.</p>{% endif %}
+    <h3>Execucoes incompletas ou sinalizadas</h3>
+    {% if recovery.incomplete_runs %}
+    <ul>
+      {% for run in recovery.incomplete_runs %}
+      <li>{{ run.source }} — {{ run.mode }} — {{ run.status }} — inicio: {{ run.started_at }} — conclusao: {{ run.finished_at or 'Nao concluida' }} — falhas: {{ run.failed_count }}</li>
+      {% endfor %}
+    </ul>
+    {% else %}<p>Nenhuma execucao incompleta ou sinalizada registrada.</p>{% endif %}
+    <h3>Ultimo teste sintetico de recuperacao</h3>
+    {% if recovery.latest_synthetic_test %}
+    <p>{{ recovery.latest_synthetic_test.status }} em {{ recovery.latest_synthetic_test.finished_at or 'data nao registrada' }}; teste sintetico, nao evidencia de restauracao real.</p>
+    {% else %}<p>Nenhum teste sintetico registrado.</p>{% endif %}
+    <h3>Motivos e proximas acoes da pontuacao</h3>
+    <ul>
+      {% for deduction in resilience_score.deductions %}
+      <li>
+        <strong>{{ deduction.factor }} ({{ deduction.points }} pontos; {{ deduction.component }})</strong>
+        <p>Motivo: <span lang="en">{{ deduction.reason }}</span></p>
+        <p>Proxima acao: <span lang="en">{{ deduction.action }}</span></p>
+      </li>
+      {% endfor %}
+    </ul>
+  </details>
 </section>
 <section class="metrics">
   <div><strong>{{ stats.emails }}</strong><span>Emails no disco</span></div>
@@ -62,13 +132,6 @@
     <button>Atualizar indice</button>
   </form>
 </section>
-{% endif %}
-
-<h2>Ultima execucao</h2>
-{% if stats.last_run %}
-<p>{{ stats.last_run.source }} - {{ stats.last_run.mode }} - {{ stats.last_run.status }}</p>
-{% else %}
-<p>Nenhuma execucao registrada.</p>
 {% endif %}
 
 <h2>Arquivos recentes</h2>
