@@ -29,6 +29,10 @@
   <input id="timeline-date-to" name="date_to" type="date" value="{{ date_to }}">
   <label for="timeline-person">Pessoa ou e-mail exato</label>
   <input id="timeline-person" name="person" type="search" value="{{ person }}" autocomplete="off">
+  {% if location_available %}
+  <label for="timeline-location">Localização</label>
+  <input id="timeline-location" name="location" type="search" value="{{ location }}" autocomplete="off">
+  {% endif %}
   <button type="submit">Filtrar</button>
   <a class="soft-button" href="/timeline">Limpar</a>
 </form>
@@ -48,6 +52,18 @@
     <p class="muted">{{ item.kind_label }} · {{ item.timestamp_value or "Data não identificada" }}</p>
     <h3><a href="{{ item.detail_url }}">{{ item.title }}</a></h3>
     {% if item.summary %}<p>{{ item.summary }}</p>{% endif %}
+    {% if item.duplicate_links|length > 1 %}
+    <details>
+      <summary>Outras cópias arquivadas ({{ item.duplicate_links|length - 1 }})</summary>
+      <ul>
+        {% for copy in item.duplicate_links %}
+        {% if copy.detail_url != item.detail_url %}
+        <li><a href="{{ copy.detail_url }}">{{ copy.title or copy.source_identity }}</a></li>
+        {% endif %}
+        {% endfor %}
+      </ul>
+    </details>
+    {% endif %}
     <dl>
       <dt>Campo da data</dt>
       <dd>{{ item.timestamp_field or "Sem data válida" }}</dd>

@@ -162,3 +162,38 @@ def test_timeline_rejects_reversed_date_range(tmp_path: Path):
     response = client.get("/timeline?date_from=2023-02-03&date_to=2023-02-02")
 
     assert response.status_code == 422
+
+
+def test_timeline_location_filter_is_available_only_when_catalog_has_location_metadata(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    default_view = client.get("/timeline")
+    assert default_view.status_code == 200
+    assert 'name="location"' not in default_view.text
+
+    unsupported = client.get("/timeline?location=Rome")
+    assert unsupported.status_code == 422
+
+    with db.connect(p.db) as conn:
+        conn.execute("ALTER TABLE photo_items ADD COLUMN location TEXT")
+        conn.execute(
+            """INSERT INTO photo_items
+               (filename, path, media_type, google_metadata_date, location)
+               VALUES (?, ?, 'photo', ?, ?)""",
+            ("rome.jpg", str(tmp_path / "private" / "rome.jpg"), "2024-01-01", "Rome"),
+        )
+        conn.execute(
+            """INSERT INTO photo_items
+               (filename, path, media_type, google_metadata_date, location)
+               VALUES (?, ?, 'photo', ?, ?)""",
+            ("paris.jpg", str(tmp_path / "private" / "paris.jpg"), "2024-01-02", "Paris"),
+        )
+
+    response = client.get("/timeline?location=Rome")
+
+    assert response.status_code == 200
+    assert '<label for="timeline-location">Localização</label>' in response.text
+    assert "rome.jpg" in response.text
+    assert "paris.jpg" not in response.text
+    assert str(tmp_path / "private") not in response.text
