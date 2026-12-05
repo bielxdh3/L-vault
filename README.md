@@ -173,6 +173,7 @@ python -m localvault verify --root <VAULT_ROOT>
 python -m localvault health-check --root <VAULT_ROOT> --json
 python -m localvault recovery-test
 python -m localvault recovery-drill --root <VAULT_ROOT> --sample-size 20 --max-bytes 1073741824 --frequency weekly
+python -m localvault recovery-drill --root <VAULT_ROOT> --backup-run-id <RUN_ID>
 python -m localvault restore-plan --root <VAULT_ROOT> --destination <RESTORE_ROOT>
 python -m localvault restore --root <VAULT_ROOT> --destination <RESTORE_ROOT> --dry-run
 python -m localvault replica-plan --root <VAULT_ROOT> --destination <REPLICA_ROOT>
@@ -230,7 +231,7 @@ python -m localvault schedule-install --root <VAULT_ROOT>
 
 `auto-takeout` preserva as fontes por padrao (`safety.never_delete_sources: true`) e copia somente ZIPs validos; apenas `false` habilita move apos verificacao. Restore exige destino separado, conflitos sao `skip` por padrao e replica usa staging, promocao atomica, hash e nunca remove itens do destino por desaparecimento na origem.
 
-`recovery-test` usa somente fixtures sinteticos temporarios; seus resultados nunca provam recuperacao do cofre. `recovery-drill` e separado: restaura os primeiros arquivos elegiveis por ID do indice SQLite para um diretorio temporario, confere quantidade, estrutura, tamanho e SHA-256, registra amostra e falhas em `<VAULT_ROOT>\\reports\\restore-drills`, e remove o destino depois de gravar a evidencia. O limite padrao e 20 arquivos e 1 GiB; `--sample-size` aceita 1–1000 e `--max-bytes` aceita 1 byte–10 GiB. `--frequency daily|weekly` impede uma nova execucao ate passar o intervalo desde o ultimo sucesso real. Nenhuma opcao sobrescreve o cofre.
+`recovery-test` usa somente fixtures sinteticos temporarios; seus resultados nunca provam recuperacao do cofre. `recovery-drill` e separado: restaura os primeiros arquivos elegiveis por ID do indice SQLite para um diretorio temporario, confere quantidade, estrutura, tamanho e SHA-256, registra amostra e falhas em `<VAULT_ROOT>\\reports\\restore-drills`, e remove o destino depois de gravar a evidencia. O opcional `--backup-run-id` restringe amostra e verificacao a um manifesto diario validado, que fica registrado na evidencia pelo run ID, versao e digest. Sem essa opcao, a evidencia declara o manifesto como `unlinked`, preservando comandos agendados existentes sem afirmar que validaram um manifesto. O limite padrao e 20 arquivos e 1 GiB; `--sample-size` aceita 1–1000 e `--max-bytes` aceita 1 byte–10 GiB. `--frequency daily|weekly` impede uma nova execucao ate passar o intervalo desde o ultimo sucesso real. Nenhuma opcao sobrescreve o cofre.
 
 O agendamento semanal de restore drill fica desabilitado por padrao. Para ativa-lo, defina `automation.tasks.restore_drill.enabled: true` em `config/config.yaml`; ajuste `command`, `frequency`, `time` e `days` conforme necessario e rode `schedule-install`, que pede confirmacao antes de registrar tarefas. O dashboard e `health-check --json` consomem a evidencia real mais recente e mantem testes sinteticos como desconhecidos. Testes automatizados usam apenas vaults sinteticos descartaveis; a primeira execucao aprovada pelo proprietario no vault real continua sendo o gate de aceitacao local.
 

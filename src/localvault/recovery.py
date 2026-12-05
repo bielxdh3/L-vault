@@ -225,6 +225,7 @@ def run_restore_drill(
     max_bytes: int = DEFAULT_RECOVERY_DRILL_MAX_BYTES,
     *,
     synthetic: bool = False,
+    backup_run_id: int | None = None,
 ) -> dict[str, object]:
     """Restore and verify a bounded sample from this vault in temporary storage."""
     if type(sample_size) is not int or not 1 <= sample_size <= RECOVERY_SAMPLE_LIMIT:
@@ -233,6 +234,8 @@ def run_restore_drill(
         raise ValueError(f"max_bytes must be an integer between 1 and {RECOVERY_DRILL_MAX_BYTES}.")
     if frequency is not None and frequency not in RECOVERY_FREQUENCIES:
         raise ValueError("frequency must be 'daily' or 'weekly'.")
+    if backup_run_id is not None and (type(backup_run_id) is not int or backup_run_id < 1):
+        raise ValueError("backup_run_id must be a positive integer.")
 
     p = paths(Path(root).expanduser())
     now = datetime.now(timezone.utc)
@@ -245,7 +248,11 @@ def run_restore_drill(
             "finished_at_utc": now.isoformat(),
             "frequency_policy": frequency_policy,
             "fixture": {"synthetic": synthetic, "temporary": True, "bounded": True, "real_backup": not synthetic},
-            "evidence": {"format": "json", "synthetic": synthetic, "persisted": False},
+            "evidence": {
+                "format": "json", "synthetic": synthetic, "persisted": False,
+                "backup_manifest": {"status": "not_run", "run_id": backup_run_id}
+                if backup_run_id is not None else {"status": "unlinked"},
+            },
         }
 
     run_id = uuid.uuid4().hex
@@ -267,6 +274,10 @@ def run_restore_drill(
     }
     failures: list[dict[str, str]] = []
     restore_counts = {"selected": 0, "copied": 0, "errors": 0, "bytes": 0}
+    backup_manifest = (
+        {"status": "not_run", "run_id": backup_run_id}
+        if backup_run_id is not None else {"status": "unlinked"}
+    )
     try:
         temporary = tempfile.TemporaryDirectory(prefix="localvault-restore-drill-")
     except Exception as exc:
@@ -274,7 +285,8 @@ def run_restore_drill(
         stages["preflight"] = {"status": "failed", "selected": 0, "bytes": 0, "max_bytes": max_bytes}
         stages["cleanup"] = {"status": "passed", "temporary_data_removed": True}
         result = _restore_drill_report(
-            run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures, "failed"
+            run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures,
+            "failed", backup_manifest,
         )
         _persist_restore_drill(p.root, result)
         return result
@@ -282,7 +294,11 @@ def run_restore_drill(
     plan = None
     try:
         try:
-            plan = plan_restore(p, destination, limit=sample_size)
+            if backup_run_id is not None:
+                backup_manifest = {"status": "failed", "run_id": backup_run_id}
+            plan = plan_restore(p, destination, limit=sample_size, backup_run_id=backup_run_id)
+            if plan.backup_manifest is not None:
+                backup_manifest = {"status": "verified", **plan.backup_manifest}
             selected_sample = _selected_sample(plan, vault_root, sample_size)
             selected_sample["max_bytes"] = max_bytes
             restore_counts["selected"] = len(plan.items)
@@ -410,7 +426,8 @@ def run_restore_drill(
                 stages["verification"] = {"status": "not_run", "reason": "Restore stage did not pass."}
 
         result = _restore_drill_report(
-            run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures, "running"
+            run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures,
+            "running", backup_manifest,
         )
         _persist_restore_drill(p.root, result)
     finally:
@@ -423,7 +440,8 @@ def run_restore_drill(
 
     status = "passed" if all(stages[name]["status"] == "passed" for name in stages) and not failures else "failed"
     result = _restore_drill_report(
-        run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures, status
+        run_id, started_at, synthetic, frequency_policy, selected_sample, stages, restore_counts, failures,
+        status, backup_manifest,
     )
     _persist_restore_drill(p.root, result)
     return result
@@ -439,6 +457,7 @@ def _restore_drill_report(
     restore_counts: dict[str, int],
     failures: list[dict[str, str]],
     status: str,
+    backup_manifest: dict[str, object],
 ) -> dict[str, object]:
     return {
         "schema": 1,
@@ -450,7 +469,10 @@ def _restore_drill_report(
         "selected_sample": selected_sample,
         "frequency_policy": frequency_policy,
         "fixture": {"synthetic": synthetic, "temporary": True, "bounded": True, "real_backup": not synthetic},
-        "evidence": {"format": "json", "synthetic": synthetic, "persisted": True, "run_id": run_id},
+        "evidence": {
+            "format": "json", "synthetic": synthetic, "persisted": True, "run_id": run_id,
+            "backup_manifest": backup_manifest,
+        },
         "failure_count": len(failures),
         "failures": failures[:RECOVERY_FAILURE_LIMIT],
         "failures_truncated": len(failures) > RECOVERY_FAILURE_LIMIT,
@@ -567,6 +589,31 @@ def _valid_restore_drill_record(value: object) -> bool:
     if not isinstance(fixture, Mapping) or not isinstance(evidence, Mapping):
         return False
     synthetic = fixture.get("synthetic")
+    if "backup_manifest" in evidence:
+        backup_manifest = evidence["backup_manifest"]
+        if not isinstance(backup_manifest, Mapping) or backup_manifest.get("status") not in {
+            "unlinked", "not_run", "failed", "verified",
+        }:
+            return False
+        link_status = backup_manifest["status"]
+        if link_status == "unlinked" and set(backup_manifest) != {"status"}:
+            return False
+        if link_status in {"not_run", "failed"}:
+            if (
+                set(backup_manifest) != {"status", "run_id"}
+                or type(backup_manifest.get("run_id")) is not int
+                or backup_manifest["run_id"] < 1
+            ):
+                return False
+        if link_status == "verified" and (
+            set(backup_manifest) != {"status", "run_id", "schema_version", "sha256"}
+            or type(backup_manifest.get("run_id")) is not int or backup_manifest["run_id"] < 1
+            or type(backup_manifest.get("schema_version")) is not int or backup_manifest["schema_version"] < 1
+            or not isinstance(backup_manifest.get("sha256"), str)
+            or len(backup_manifest["sha256"]) != 64
+            or any(character not in "0123456789abcdef" for character in backup_manifest["sha256"])
+        ):
+            return False
     return (
         type(synthetic) is bool
         and fixture.get("real_backup") is (not synthetic)
