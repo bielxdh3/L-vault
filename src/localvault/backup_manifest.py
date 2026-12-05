@@ -118,6 +118,24 @@ def _read_seal(conn: sqlite3.Connection, run_id: int) -> tuple[str, str] | None:
     ).fetchone()
 
 
+def manifest_object_ids(database: Path, run_id: int, expected_sha256: str) -> set[int]:
+    """Read object IDs from the exact successful daily-backup seal."""
+    if not _sha256(expected_sha256):
+        raise ValueError("invalid_expected_sha256")
+    uri = database.absolute().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            row = _read_seal(conn, run_id)
+    except sqlite3.Error as exc:
+        raise ValueError("catalog_unavailable") from exc
+    if row is None:
+        raise ValueError("manifest_not_found")
+    payload, digest = row
+    if not isinstance(payload, str) or _digest(payload) != digest or digest != expected_sha256:
+        raise ValueError("manifest_digest_mismatch")
+    return {item.id for item in _entries(payload, run_id)}
+
+
 def _recorded_files(conn: sqlite3.Connection, ids: set[int]) -> dict[int, tuple[str, str, str | None, int]]:
     if not ids:
         return {}

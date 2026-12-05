@@ -560,9 +560,10 @@ def restore_plan_command(
     media_type: str = _restore_media_option(),
     limit: Optional[int] = typer.Option(None, "--limit", help="Bound the number of indexed files."),
     conflict: str = _restore_conflict_option(),
+    backup_run_id: Optional[int] = typer.Option(None, "--backup-run-id", min=1, help="Restore only objects in this verified daily-backup manifest."),
 ):
     try:
-        plan = plan_restore(paths(root), destination, media_type=media_type, limit=limit, conflict=conflict)
+        plan = plan_restore(paths(root), destination, media_type=media_type, limit=limit, conflict=conflict, backup_run_id=backup_run_id)
     except RestoreValidationError as exc:
         print(json.dumps({"schema": 1, "status": "rejected", "errors": [str(exc)[:240]]}, ensure_ascii=False))
         raise typer.Exit(2)
@@ -577,9 +578,10 @@ def restore_command(
     limit: Optional[int] = typer.Option(None, "--limit", help="Bound the number of indexed files."),
     conflict: str = _restore_conflict_option(),
     dry_run: bool = dry_option(),
+    backup_run_id: Optional[int] = typer.Option(None, "--backup-run-id", min=1, help="Restore only objects in this verified daily-backup manifest."),
 ):
     try:
-        plan = plan_restore(paths(root), destination, media_type=media_type, limit=limit, conflict=conflict)
+        plan = plan_restore(paths(root), destination, media_type=media_type, limit=limit, conflict=conflict, backup_run_id=backup_run_id)
         result = execute_restore(paths(root), plan, dry_run=dry_run)
     except RestoreValidationError as exc:
         print(json.dumps({"schema": 1, "status": "rejected", "errors": [str(exc)[:240]]}, ensure_ascii=False))

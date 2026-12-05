@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from localvault import db
@@ -31,6 +32,23 @@ def _prepared(tmp_path: Path):
     return p, files
 
 
+def _seal_daily_backup(p: Path) -> int:
+    from localvault.backup_manifest import ManifestObject, seal_manifest
+
+    with db.connect(p.db) as conn:
+        cursor = conn.execute(
+            "INSERT INTO backup_runs (source,mode,started_at,finished_at,status) VALUES (?,?,?,?,?)",
+            ("vault", "daily_backup", "2026-12-05T12:00:00+00:00", "2026-12-05T12:01:00+00:00", "ok"),
+        )
+        run_id = int(cursor.lastrowid)
+        objects = [
+            ManifestObject(int(row["id"]), int(row["size"]), str(row["sha256"]))
+            for row in conn.execute("SELECT id,size,sha256 FROM files ORDER BY id")
+        ]
+        seal_manifest(conn, run_id, "2026-12-05T12:00:00+00:00", "2026-12-05T12:01:00+00:00", objects)
+    return run_id
+
+
 def test_restore_all_copies_bytes_hashes_and_manifest(tmp_path: Path):
     p, files = _prepared(tmp_path)
     destination = tmp_path / "restored"
@@ -46,6 +64,70 @@ def test_restore_all_copies_bytes_hashes_and_manifest(tmp_path: Path):
         assert target.read_bytes() == data
         assert hashlib.sha256(target.read_bytes()).hexdigest() == hashlib.sha256(source.read_bytes()).hexdigest()
     assert all("source_path" not in item for item in manifest["items"])
+
+
+def test_restore_pins_and_records_the_verified_daily_backup_manifest(tmp_path: Path):
+    p, files = _prepared(tmp_path)
+    run_id = _seal_daily_backup(p)
+    destination = tmp_path / "restored-from-seal"
+
+    plan = plan_restore(p, destination, backup_run_id=run_id)
+    planned = plan.public()
+    with db.connect(p.db) as conn:
+        digest = conn.execute("SELECT sha256 FROM backup_manifests WHERE run_id=?", (run_id,)).fetchone()[0]
+        object_ids = {int(row[0]) for row in conn.execute("SELECT id FROM files")}
+
+    assert planned["backup_manifest"] == {"run_id": run_id, "schema_version": 1, "sha256": digest}
+    assert {item["source_object_id"] for item in planned["items"]} == object_ids
+
+    result = execute_restore(p, plan)
+    written = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert written["backup_manifest"] == planned["backup_manifest"]
+    assert {item["source_object_id"] for item in written["items"]} == object_ids
+    assert all((destination / source.relative_to(p.root / "vault")).read_bytes() == data for source, _, data in files)
+
+
+def test_restore_refuses_a_daily_backup_manifest_changed_after_planning(tmp_path: Path):
+    p, files = _prepared(tmp_path)
+    run_id = _seal_daily_backup(p)
+    destination = tmp_path / "must-not-restore"
+    plan = plan_restore(p, destination, backup_run_id=run_id)
+    files[0][0].write_bytes(b"changed after planning")
+
+    with pytest.raises(RestoreValidationError, match="Backup manifest changed after restore planning"):
+        execute_restore(p, plan)
+
+    assert not destination.exists()
+
+
+def test_restore_plan_cli_accepts_a_daily_backup_run_id(tmp_path: Path):
+    p, _ = _prepared(tmp_path)
+    run_id = _seal_daily_backup(p)
+    result = runner.invoke(app, [
+        "restore-plan", "--root", str(p.root), "--destination", str(tmp_path / "planned"),
+        "--backup-run-id", str(run_id),
+    ])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["backup_manifest"]["run_id"] == run_id
+
+
+def test_restore_cli_accepts_a_daily_backup_run_id(tmp_path: Path):
+    p, _ = _prepared(tmp_path)
+    run_id = _seal_daily_backup(p)
+    destination = tmp_path / "restored-by-cli"
+    result = runner.invoke(app, [
+        "restore", "--root", str(p.root), "--destination", str(destination),
+        "--backup-run-id", str(run_id),
+    ])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "completed"
+    assert payload["backup_manifest"]["run_id"] == run_id
+    written = json.loads((destination / ".localvault_restore_manifest.json").read_text(encoding="utf-8"))
+    assert written["backup_manifest"] == payload["backup_manifest"]
 
 
 def test_restore_media_selection_and_limit(tmp_path: Path):

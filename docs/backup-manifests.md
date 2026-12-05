@@ -66,3 +66,20 @@ The daily-backup verifier applies only to `backup_manifests`; import manifests
 have a separate operation-specific object set and are not part of that seal.
 Other backup operations and portable verification remain outside the daily
 backup verifier.
+
+## Restore from an exact daily-backup manifest
+
+`restore` and `restore-plan` accept `--backup-run-id <RUN_ID>` to bind a restore
+to one successful daily-backup manifest. Planning verifies that manifest and
+restores only its recorded object IDs. The plan and resulting restore manifest
+record the run ID, schema version, digest, and source object ID for each item.
+Execution verifies the same digest and object set again before copying, so a
+changed manifest or object aborts the restore. The existing unpinned restore
+behavior is unchanged when the option is omitted; replica restores continue to
+record their exact replica manifest independently.
+
+This reference ties the restore to the manifest found in the same local
+SQLite database. It is not an independent authenticity anchor; retain the
+digest separately when that guarantee is required. Real-vault restore
+acceptance remains a manual owner check; automated tests use disposable
+synthetic vault fixtures only.

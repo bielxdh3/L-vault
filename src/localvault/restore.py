@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import db
+from .backup_manifest import manifest_object_ids, verify_manifest
 from .config import VaultPaths
 from .replica import MANIFEST_NAME as REPLICA_MANIFEST_NAME, verify_replica_manifest
 from .utils import atomic_write_text, copy_preserve, sha256_file
@@ -33,6 +34,7 @@ class RestoreItem:
     status: str = "planned"
     error: str | None = None
     bytes_copied: int = 0
+    source_object_id: int | None = None
 
     def public(self, destination_root: Path) -> dict[str, Any]:
         try:
@@ -48,6 +50,8 @@ class RestoreItem:
         }
         if self.error:
             item["error"] = self.error[:240]
+        if self.source_object_id is not None:
+            item["source_object_id"] = self.source_object_id
         return item
 
 
@@ -58,6 +62,7 @@ class RestorePlan:
     conflict: str
     items: list[RestoreItem] = field(default_factory=list)
     source_manifest: dict[str, Any] | None = None
+    backup_manifest: dict[str, Any] | None = None
 
     def public(self) -> dict[str, Any]:
         payload = {
@@ -70,6 +75,8 @@ class RestorePlan:
         }
         if self.source_manifest:
             payload["source_manifest"] = self.source_manifest
+        if self.backup_manifest:
+            payload["backup_manifest"] = self.backup_manifest
         return payload
 
 
@@ -100,6 +107,8 @@ class RestoreResult:
         }
         if self.plan.source_manifest:
             payload["source_manifest"] = self.plan.source_manifest
+        if self.plan.backup_manifest:
+            payload["backup_manifest"] = self.plan.backup_manifest
         if include_items:
             payload["items"] = [item.public(self.plan.destination_root) for item in items]
         return payload
@@ -112,6 +121,7 @@ def plan_restore(
     media_type: str = "all",
     limit: int | None = None,
     conflict: str = "skip",
+    backup_run_id: int | None = None,
 ) -> RestorePlan:
     _validate_options(media_type, limit, conflict)
     vault_root = (p.root / "vault").resolve()
@@ -126,13 +136,33 @@ def plan_restore(
             "manifest_sha256": evidence["manifest_sha256"],
             "schema_version": evidence["schema_version"],
         }
+    backup_manifest = None
+    object_ids = None
+    if backup_run_id is not None:
+        if type(backup_run_id) is not int or backup_run_id < 1:
+            raise RestoreValidationError("Backup run ID must be a positive integer.")
+        evidence = verify_manifest(p.db, p.root, backup_run_id)
+        if evidence["status"] != "ok":
+            reason = evidence.get("error") or "object_mismatch"
+            raise RestoreValidationError(f"Backup manifest verification failed: {reason}.")
+        try:
+            object_ids = manifest_object_ids(p.db, backup_run_id, evidence["sha256"])
+        except ValueError as exc:
+            raise RestoreValidationError(f"Backup manifest verification failed: {exc}.") from exc
+        backup_manifest = {
+            "run_id": backup_run_id,
+            "schema_version": evidence["schema_version"],
+            "sha256": evidence["sha256"],
+        }
     if not p.db.is_file():
         raise RestoreValidationError("LocalVault index database is not available.")
     items: list[RestoreItem] = []
     with db.connect(p.db) as conn:
         rows = conn.execute(
-            "SELECT path,sha256,size,media_type FROM files ORDER BY id"
+            "SELECT id,path,sha256,size,media_type FROM files ORDER BY id"
         ).fetchall()
+    if object_ids is not None:
+        rows = [row for row in rows if int(row["id"]) in object_ids]
     for row in rows:
         source = Path(row["path"])
         if not _matches_media(source, row["media_type"], media_type):
@@ -154,10 +184,18 @@ def plan_restore(
                 else:
                     target = _next_rename_target(target, destination_root, vault_root)
                     action = "rename"
-            items.append(RestoreItem(source, str(row["sha256"] or ""), target, int(row["size"] or 0), action=action, status="skipped" if action == "skip" else "planned"))
+            items.append(RestoreItem(
+                source,
+                str(row["sha256"] or ""),
+                target,
+                int(row["size"] or 0),
+                action=action,
+                status="skipped" if action == "skip" else "planned",
+                source_object_id=int(row["id"]) if object_ids is not None else None,
+            ))
         except RestoreValidationError as exc:
             items.append(RestoreItem(source, str(row["sha256"] or ""), destination_root, int(row["size"] or 0), action="reject", status="error", error=str(exc)))
-    return RestorePlan(destination_root, media_type, conflict, items, source_manifest)
+    return RestorePlan(destination_root, media_type, conflict, items, source_manifest, backup_manifest)
 
 
 def execute_restore(p: VaultPaths, plan: RestorePlan, *, dry_run: bool = False) -> RestoreResult:
@@ -169,6 +207,18 @@ def execute_restore(p: VaultPaths, plan: RestorePlan, *, dry_run: bool = False) 
         evidence = verify_replica_manifest(p.root)
         if evidence["status"] != "verified" or evidence["manifest_sha256"] != plan.source_manifest["manifest_sha256"]:
             raise RestoreValidationError("Source replica manifest changed after restore planning or failed verification.")
+    if plan.backup_manifest:
+        run_id = plan.backup_manifest.get("run_id")
+        expected_digest = plan.backup_manifest.get("sha256")
+        evidence = verify_manifest(p.db, p.root, run_id, expected_digest)
+        if evidence["status"] != "ok":
+            raise RestoreValidationError("Backup manifest changed after restore planning or failed verification.")
+        try:
+            object_ids = manifest_object_ids(p.db, run_id, expected_digest)
+        except (ValueError, TypeError):
+            raise RestoreValidationError("Backup manifest changed after restore planning or failed verification.") from None
+        if any(item.source_object_id not in object_ids for item in plan.items):
+            raise RestoreValidationError("Restore plan contains an object outside its backup manifest.")
     for item in plan.items:
         if item.status in {"error", "skipped"}:
             continue
