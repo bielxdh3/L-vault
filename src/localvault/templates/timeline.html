@@ -1,0 +1,44 @@
+{% extends "base.html" %}{% block title %}Linha do tempo - LocalVault{% endblock %}
+{% block content %}
+<section class="page-head">
+  <div>
+    <h1>Linha do tempo</h1>
+    <p class="muted">Fotos, vídeos e e-mails em ordem cronológica, com a origem das datas.</p>
+  </div>
+  <p class="muted" aria-live="polite">Itens {{ range_start }}-{{ range_end }} de {{ total }}</p>
+</section>
+
+{% if items %}
+<section class="status-grid" aria-label="Eventos da linha do tempo">
+  {% for item in items %}
+  <article>
+    <p class="muted">{{ item.kind_label }} · {{ item.timestamp_value or "Data não identificada" }}</p>
+    <h2><a href="{{ item.detail_url }}">{{ item.title }}</a></h2>
+    {% if item.summary %}<p>{{ item.summary }}</p>{% endif %}
+    <dl>
+      <dt>Campo da data</dt>
+      <dd>{{ item.timestamp_field or "Sem data válida" }}</dd>
+      <dt>Origem da data</dt>
+      <dd>{{ item.timestamp_source or "Não identificada" }}</dd>
+      <dt>Confiança</dt>
+      <dd>{{ item.timestamp_confidence or "Indisponível" }}</dd>
+      {% if item.timestamp_precision %}
+      <dt>Precisão</dt>
+      <dd>{{ item.timestamp_precision }}</dd>
+      {% endif %}
+    </dl>
+  </article>
+  {% endfor %}
+</section>
+{% else %}
+<p class="empty-state">Nenhum evento disponível na linha do tempo.</p>
+{% endif %}
+
+{% if total %}
+<nav aria-label="Paginação da linha do tempo">
+  {% if has_previous %}<a class="soft-button" rel="prev" href="/timeline?page={{ page - 1 }}">Página anterior</a>{% endif %}
+  <span aria-current="page">Página {{ page }}</span>
+  {% if has_next %}<a class="soft-button" rel="next" href="/timeline?page={{ page + 1 }}">Próxima página</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

@@ -23,6 +23,8 @@ INCREMENTAL_OVERLAP_DAYS = 1
 
 
 def backup_gmail_api(p: VaultPaths, report: RunReport, dry_run: bool = False, max_messages: int | None = None) -> RunReport:
+    if not dry_run:
+        report._import_manifest_enabled = True
     cfg = load_config(p.root)["gmail"]
     if not cfg.get("api_enabled"):
         report.warn("Gmail API disabled in config.yaml.")
@@ -72,7 +74,7 @@ def _save(conn, p: VaultPaths, service, gmail_id: str, report: RunReport, dry_ru
     existing = conn.execute("SELECT id,eml_path,raw_sha256 FROM gmail_messages WHERE gmail_id=?", (gmail_id,)).fetchone()
     if existing and existing["eml_path"] and Path(existing["eml_path"]).exists():
         if not dry_run:
-            _ensure_renderable_for_existing(conn, p, int(existing["id"]), Path(existing["eml_path"]), existing["raw_sha256"])
+            _ensure_renderable_for_existing(conn, p, int(existing["id"]), Path(existing["eml_path"]), existing["raw_sha256"], report.run_id)
         report.skipped_duplicates += 1
         return 0
     msg = service.users().messages().get(userId="me", id=gmail_id, format="raw").execute()
@@ -84,7 +86,7 @@ def _save(conn, p: VaultPaths, service, gmail_id: str, report: RunReport, dry_ru
         if not dry_run and not existing_hash["gmail_id"]:
             conn.execute("UPDATE gmail_messages SET gmail_id=?,thread_id=?,labels=?,snippet=? WHERE id=?", (gmail_id, msg.get("threadId"), ",".join(msg.get("labelIds", [])), msg.get("snippet"), existing_hash["id"]))
         if not dry_run:
-            _ensure_renderable_for_existing(conn, p, int(existing_hash["id"]), Path(existing_hash["eml_path"]), existing_hash["raw_sha256"] or digest)
+            _ensure_renderable_for_existing(conn, p, int(existing_hash["id"]), Path(existing_hash["eml_path"]), existing_hash["raw_sha256"] or digest, report.run_id)
         report.skipped_duplicates += 1
         return internal_date_ms
     parsed = email.message_from_bytes(raw, policy=policy.default)
@@ -116,41 +118,45 @@ def _save(conn, p: VaultPaths, service, gmail_id: str, report: RunReport, dry_ru
             if old_path:
                 updated = conn.execute("UPDATE files SET path=?,sha256=?,size=?,source=? WHERE path=?", (str(dest), digest, len(raw), "gmail_api", old_path)).rowcount
                 if not updated:
-                    db.upsert_file(conn, sha256=digest, path=dest, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_api")
+                    db.upsert_file(conn, sha256=digest, path=dest, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_api", run_id=report.run_id)
+                else:
+                    file_row = conn.execute("SELECT id FROM files WHERE path=?", (str(dest),)).fetchone()
+                    db.associate_import_object(conn, report.run_id, int(file_row["id"]), sha256=digest, size=len(raw), source_type="gmail_api")
             else:
-                db.upsert_file(conn, sha256=digest, path=dest, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_api")
+                db.upsert_file(conn, sha256=digest, path=dest, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_api", run_id=report.run_id)
         else:
             cur = conn.execute("""INSERT OR IGNORE INTO gmail_messages
             (gmail_id,thread_id,message_id_header,subject,sender,recipients,cc,bcc,message_date,labels,snippet,eml_path,raw_sha256,source)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (gmail_id, *values))
-            db.upsert_file(conn, sha256=digest, path=dest, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_api")
+            db.upsert_file(conn, sha256=digest, path=dest, media_type="email", mime_type="message/rfc822", size=len(raw), source="gmail_api", run_id=report.run_id)
             if cur.lastrowid:
                 existing = conn.execute("SELECT id,eml_path FROM gmail_messages WHERE id=?", (cur.lastrowid,)).fetchone()
         db_id = int((existing or conn.execute("SELECT id,eml_path FROM gmail_messages WHERE gmail_id=?", (gmail_id,)).fetchone())["id"])
-        _store_renderable_parts(conn, p, db_id, parsed, digest)
+        _store_renderable_parts(conn, p, db_id, parsed, digest, report.run_id)
     report.imported_count += 1
     report.storage_added += len(raw)
     return internal_date_ms
 
 
-def _ensure_renderable_for_existing(conn, p: VaultPaths, message_id: int, eml_path: Path, digest: str | None) -> None:
+def _ensure_renderable_for_existing(conn, p: VaultPaths, message_id: int, eml_path: Path, digest: str | None,
+                                    run_id: int | None = None) -> None:
     if conn.execute("SELECT gmail_message_id FROM gmail_bodies WHERE gmail_message_id=?", (message_id,)).fetchone():
         return
     raw = eml_path.read_bytes()
     parsed = email.message_from_bytes(raw, policy=policy.default)
-    _store_renderable_parts(conn, p, message_id, parsed, digest or sha256_bytes(raw))
+    _store_renderable_parts(conn, p, message_id, parsed, digest or sha256_bytes(raw), run_id)
 
 
-def _store_renderable_parts(conn, p: VaultPaths, message_id: int, parsed, digest: str) -> None:
+def _store_renderable_parts(conn, p: VaultPaths, message_id: int, parsed, digest: str, run_id: int | None = None) -> None:
     body_text, body_html = _extract_bodies(parsed)
-    cid_map = _extract_attachments(conn, p, message_id, parsed, digest)
+    cid_map = _extract_attachments(conn, p, message_id, parsed, digest, run_id)
     body_html_path = None
     if body_html:
         body_html = _rewrite_cid_sources(body_html, cid_map)
         body_html_path = unique_path(p.gmail_messages / "rendered" / digest[:2] / f"{digest}.html")
         atomic_write_text(body_html_path, body_html, encoding="utf-8")
-        db.upsert_file(conn, sha256=sha256_bytes(body_html.encode("utf-8")), path=body_html_path, media_type="email_body", mime_type="text/html", size=len(body_html.encode("utf-8")), source="gmail_api_body")
+        db.upsert_file(conn, sha256=sha256_bytes(body_html.encode("utf-8")), path=body_html_path, media_type="email_body", mime_type="text/html", size=len(body_html.encode("utf-8")), source="gmail_api_body", run_id=run_id)
     conn.execute(
         """
         INSERT INTO gmail_bodies (gmail_message_id,body_text,body_html_path)
@@ -177,7 +183,8 @@ def _extract_bodies(parsed) -> tuple[str | None, str | None]:
     return text_body, html_body
 
 
-def _extract_attachments(conn, p: VaultPaths, message_id: int, parsed, digest: str) -> dict[str, Path]:
+def _extract_attachments(conn, p: VaultPaths, message_id: int, parsed, digest: str,
+                         run_id: int | None = None) -> dict[str, Path]:
     cid_map: dict[str, Path] = {}
     conn.execute("DELETE FROM gmail_attachments WHERE gmail_message_id=?", (message_id,))
     for index, part in enumerate(parsed.walk() if parsed.is_multipart() else [parsed], start=1):
@@ -200,7 +207,7 @@ def _extract_attachments(conn, p: VaultPaths, message_id: int, parsed, digest: s
             "INSERT INTO gmail_attachments (gmail_message_id,filename,path,sha256,size,mime_type,content_id,is_inline) VALUES (?,?,?,?,?,?,?,?)",
             (message_id, name, str(adest), adigest, len(payload), part.get_content_type(), content_id, 1 if is_inline else 0),
         )
-        db.upsert_file(conn, sha256=adigest, path=adest, media_type="gmail_attachment", mime_type=part.get_content_type() or guess_mime(adest), size=len(payload), source="gmail_api_attachment")
+        db.upsert_file(conn, sha256=adigest, path=adest, media_type="gmail_attachment", mime_type=part.get_content_type() or guess_mime(adest), size=len(payload), source="gmail_api_attachment", run_id=run_id)
         if content_id:
             cid_map[content_id] = adest
     return cid_map
