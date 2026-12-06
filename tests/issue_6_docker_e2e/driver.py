@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -56,8 +57,7 @@ def main() -> None:
                 "  api_enabled: false",
                 "source_sync:",
                 "  enabled: true",
-                "  google_takeout_sources:",
-                f'    - "{source_root}"',
+                "  google_takeout_sources: []",
                 "safety:",
                 "  minimum_free_gb: 0",
                 "  never_delete_sources: true",
@@ -66,6 +66,9 @@ def main() -> None:
         ),
         encoding="utf-8",
     )
+    takeout_inbox = vault_root / "inbox" / "google_takeout"
+    takeout_inbox.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(archive_path, takeout_inbox / archive_path.name)
 
     backup = _run_cli("daily-backup", "--root", str(vault_root))
     assert backup.returncode == 0, f"LocalVault daily-backup failed: {_safe_output(backup, vault_root, source_root)}"
@@ -168,7 +171,11 @@ def main() -> None:
         synthetic=True,
         backup_run_id=run_id if manifest is not None else None,
     )
-    assert drill_result["status"] == "passed", "generated backup restore drill failed"
+    if drill_result["status"] != "passed":
+        details = json.dumps(drill_result.get("failures", []), sort_keys=True).replace(
+            str(vault_root), "<generated-vault>"
+        )
+        raise AssertionError(f"generated backup restore drill failed: {details}")
     drill = recovery.latest_restore_drill(vault_root)
     assert drill is not None and drill["status"] == "passed", "restore drill result was not durably recorded"
     assert drill["evidence"]["run_id"] == drill_result["evidence"]["run_id"]
