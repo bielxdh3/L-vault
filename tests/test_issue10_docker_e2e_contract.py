@@ -8,6 +8,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_PATH = ROOT / "tests" / "issue10_docker_e2e.compose.yaml"
+DOCKERFILE_PATH = ROOT / "tests" / "issue10_docker_e2e.Dockerfile"
 RUNNER_PATH = ROOT / "tests" / "issue10_docker_e2e.py"
 
 
@@ -33,6 +34,13 @@ def test_issue10_compose_is_offline_ephemeral_and_uses_read_only_custody_for_ver
     assert compose["services"]["capture"]["volumes"][2]["read_only"] is False
     assert compose["services"]["verify"]["volumes"][2]["read_only"] is True
     assert compose["services"]["capture"]["volumes"][3] == compose["services"]["verify"]["volumes"][3]
+
+
+def test_issue10_image_mountpoint_is_writable_by_the_unprivileged_user():
+    dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+
+    assert "RUN mkdir -p /data && chown 10001:10001 /data" in dockerfile
+    assert dockerfile.index("RUN mkdir -p /data && chown 10001:10001 /data") < dockerfile.index("USER 10001:10001")
 
 
 def test_issue10_sanitizer_drops_unallowlisted_paths_and_keeps_actionable_mismatches():
