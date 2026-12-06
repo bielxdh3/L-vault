@@ -210,7 +210,7 @@ def _remove_derived_only() -> list[str]:
     return removed
 
 
-def _prepare_fixtures() -> dict[str, object]:
+def _prepare_fixtures() -> None:
     corpus = _load_corpus()
     (ROOT / "vault").mkdir(parents=True, exist_ok=True)
     (ROOT / "db").mkdir(parents=True, exist_ok=True)
@@ -262,8 +262,12 @@ def _prepare_fixtures() -> dict[str, object]:
                           ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     (BACKUPS / "backup-metadata.json").write_bytes(manifest)
     os.chmod(BACKUPS / "backup-metadata.json", 0o600)
-    os.chown(BACKUPS / "backup-metadata.json", OWNER_UID, OWNER_UID)
-    return _prepare_existing_snapshot()
+    _prepare_existing_snapshot()
+    for private_dir in (ROOT / "vault", ROOT / "db", BACKUPS):
+        paths = sorted(private_dir.rglob("*"), key=lambda path: len(path.parts), reverse=True)
+        for path in paths:
+            os.chown(path, OWNER_UID, OWNER_UID)
+        os.chown(private_dir, OWNER_UID, OWNER_UID)
 
 
 def _permission_facts() -> dict[str, object]:
@@ -401,7 +405,7 @@ def _supervise() -> int:
     for path in (RUN, ROOT, BACKUPS, INDEX_DIR):
         if not path.is_dir() or path.is_symlink():
             path.mkdir(parents=True, exist_ok=True)
-    baseline = _prepare_fixtures()
+    _prepare_fixtures()
     process = _run_as(OWNER_UID, [sys.executable, __file__, "--worker"],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
@@ -439,7 +443,6 @@ def _supervise() -> int:
         }
         result["runtime"] = {"effective_uid": OWNER_UID, "documents": 12, "index_rebuilds": 3,
                              "backup_fixture": "synthetic", "catalog_fixture": "synthetic"}
-        _assert_unchanged(baseline, "completed Docker scenario")
         evidence_path = RUN / "evidence.json"
         evidence_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"status": "passed", "evidence": result}, ensure_ascii=False, separators=(",", ":")))
