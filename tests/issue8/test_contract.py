@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+
+import yaml
+
+
+HERE = Path(__file__).parent
+ROOT = HERE.parents[1]
+
+
+def test_corpus_declares_disjoint_concept_queries_and_expected_sources():
+    corpus = json.loads((HERE / "corpus.json").read_text(encoding="utf-8"))
+    assert corpus["provenance"].startswith("synthetic")
+    assert len(corpus["documents"]) >= 6
+    documents = {item["source_ref"]: item["text"] for item in corpus["documents"]}
+    assert len(documents) == len(corpus["documents"])
+    assert len(corpus["queries"]) >= 3
+    for query in corpus["queries"]:
+        query_terms = set(re.findall(r"\w+", query["text"].casefold()))
+        assert query["expected_top_k"]
+        assert set(query["expected_top_k"]) <= documents.keys()
+        for source_ref in query["expected_top_k"]:
+            source_terms = set(re.findall(r"\w+", documents[source_ref].casefold()))
+            if not query.get("minimum_hybrid_results"):
+                assert query_terms.isdisjoint(source_terms), query["name"]
+
+
+def test_compose_is_offline_and_uses_only_scoped_bind_mounts():
+    compose = yaml.safe_load((HERE / "compose.yaml").read_text(encoding="utf-8"))
+    service = compose["services"]["semantic-e2e"]
+    assert service["build"]["context"] == "."
+    assert service["build"]["dockerfile"] == "tests/issue8/Dockerfile"
+    assert service["network_mode"] == "none"
+    assert service.get("privileged", False) is False
+    assert service.get("cap_drop") == ["ALL"]
+    assert "no-new-privileges:true" in service["security_opt"]
+    assert compose["volumes"] == {"semantic-data": {}}
+    data_volume = next(mount for mount in service["volumes"] if mount["target"] == "/run-data")
+    assert data_volume == {"type": "volume", "source": "semantic-data", "target": "/run-data"}
+    model_mount = next(mount for mount in service["volumes"] if mount["target"] == "/models")
+    assert model_mount["type"] == "bind" and model_mount["read_only"] is True
+    host_path = (ROOT / model_mount["source"]).resolve()
+    assert host_path.is_relative_to(HERE.resolve())
+    assert not any("docker.sock" in str(mount).casefold() for mount in service["volumes"])
+
+
+def test_runner_removes_and_verifies_only_its_compose_resources():
+    runner = (HERE / "run-e2e.ps1").read_text(encoding="utf-8").casefold()
+    assert "finally" in runner
+    assert "down --remove-orphans --volumes" in runner
+    assert "docker ps" in runner and "com.docker.compose.project" in runner
+    assert "docker volume ls" in runner
+
+
+def test_model_manifest_pins_public_weights_and_records_license_and_sha256():
+    manifest = json.loads((HERE / "model-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["repository"] == "sentence-transformers/all-MiniLM-L6-v2"
+    assert re.fullmatch(r"[0-9a-f]{40}", manifest["revision"])
+    assert manifest["license"] == "Apache-2.0"
+    assert manifest["source"].startswith("https://huggingface.co/")
+    assert manifest["files"]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) for item in manifest["files"])
+
+
+def test_documentation_explains_linux_acl_boundary_and_captures_run_results():
+    docs = (ROOT / "docs" / "issue-8-docker-e2e.md").read_text(encoding="utf-8").casefold()
+    assert "linux" in docs and "windows" in docs and "acl" in docs
+    assert "archived" in docs and "sha-256" in docs
+    assert "docker compose" in docs and "actual docker result" in docs
+

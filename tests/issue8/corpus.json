@@ -1,0 +1,91 @@
+{
+  "provenance": "synthetic issue-8 acceptance corpus; fictional people and events; no owner or vault data",
+  "documents": [
+    {
+      "source_ref": "file:1",
+      "filename": "clinic-storm-report.md",
+      "text": "A storm knocked out electricity at the clinic. Staff packed insulin vials in insulated coolers, added ice packs, and tracked temperatures until the generator restarted."
+    },
+    {
+      "source_ref": "file:2",
+      "filename": "clinic-refrigerator-log.md",
+      "text": "After a transformer failure cut power, the nurse moved insulin pens into a chilled carrier and logged each reading to avoid spoilage."
+    },
+    {
+      "source_ref": "file:3",
+      "filename": "pharmacy-fridge-alarm.md",
+      "text": "A fridge alarm signaled a blackout; the pharmacist transferred vaccines to thermal boxes with frozen gel and monitored the safe range."
+    },
+    {
+      "source_ref": "file:4",
+      "filename": "photo-recovery-notes.md",
+      "text": "Ari copied the family photo collection from the offsite solid-state drive to a spare disk and opened several images to confirm the recovered files."
+    },
+    {
+      "source_ref": "file:5",
+      "filename": "archive-drill-checklist.md",
+      "text": "The family archive was reconstructed from a second copy stored in another building; the restoration checklist verified filenames and sample images."
+    },
+    {
+      "source_ref": "file:6",
+      "filename": "failed-drive-recovery.md",
+      "text": "When drive electronics failed, the archivist fetched the mirror copy, rebuilt the photo folder, and compared every checksum with the catalog."
+    },
+    {
+      "source_ref": "file:7",
+      "filename": "sealed-manifest-check.md",
+      "text": "Nia compared each object's SHA-256 fingerprint and byte length to the sealed manifest before restoring the backup."
+    },
+    {
+      "source_ref": "file:8",
+      "filename": "catalog-integrity-procedure.md",
+      "text": "The recovery operator matched the stored digest and file size against the recorded catalog entry, then accepted the payload."
+    },
+    {
+      "source_ref": "file:9",
+      "filename": "replica-validation-log.md",
+      "text": "Before replication, the technician validated the manifest signature and confirmed that each archived object had unchanged contents."
+    },
+    {
+      "source_ref": "file:10",
+      "filename": "bread-recipe.md",
+      "text": "The baker mixed rye flour, warm water, yeast, and salt, then left the dough to rise beside the kitchen window."
+    },
+    {
+      "source_ref": "file:11",
+      "filename": "garden-observations.md",
+      "text": "Tomato seedlings grew best in loose soil with morning light and regular watering during the first week."
+    },
+    {
+      "source_ref": "file:12",
+      "filename": "train-itinerary.md",
+      "text": "The weekend trip plan lists a train departure at nine, a museum visit, and dinner near the river."
+    }
+  ],
+  "queries": [
+    {
+      "name": "cold-chain-after-outage",
+      "text": "Which safeguards preserved temperature-sensitive doses throughout municipal service outage?",
+      "expected_top_k": ["file:1", "file:2", "file:3"],
+      "minimum_vector_results": 3
+    },
+    {
+      "name": "restore-pictures-after-device-failure",
+      "text": "What methods restored cherished pictures after mechanical failure?",
+      "expected_top_k": ["file:4", "file:5", "file:6"],
+      "minimum_vector_results": 3
+    },
+    {
+      "name": "detect-silent-content-changes",
+      "text": "Which procedure spots covert modification of preserved information?",
+      "expected_top_k": ["file:7", "file:8", "file:9"],
+      "minimum_vector_results": 3
+    },
+    {
+      "name": "hybrid-insulin-retrieval",
+      "text": "How was insulin kept safe when the power stopped?",
+      "expected_top_k": ["file:1", "file:2", "file:3"],
+      "minimum_hybrid_results": 1
+    }
+  ]
+}

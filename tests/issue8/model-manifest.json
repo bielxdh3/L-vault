@@ -1,0 +1,12 @@
+{
+  "repository": "sentence-transformers/all-MiniLM-L6-v2",
+  "revision": "8b3219a92973c328a8e22fadcfa821b5dc75636a",
+  "license": "Apache-2.0",
+  "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/8b3219a92973c328a8e22fadcfa821b5dc75636a",
+  "files": [
+    {"path": "onnx/model.onnx", "local_name": "model.onnx", "sha256": "c01c3fb6f89996e15c1cb92ea3fa9cc3c76e9f385ed0b88ca71aebfad2be1547"},
+    {"path": "tokenizer.json", "local_name": "tokenizer.json", "sha256": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"},
+    {"path": "tokenizer_config.json", "local_name": "tokenizer_config.json", "sha256": "acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b"},
+    {"path": "special_tokens_map.json", "local_name": "special_tokens_map.json", "sha256": "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3"}
+  ]
+}

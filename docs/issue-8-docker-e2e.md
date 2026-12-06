@@ -1,0 +1,89 @@
+# Issue #8 Docker E2E
+
+This dedicated acceptance harness exercises the existing L-Vault semantic
+catalog rebuild and search using only generated fixtures. It proves meaning
+search across disjoint wording, keeps derived-index damage separate from
+archived backup bytes and metadata, and checks Linux access for the index
+owner and a different unprivileged UID. The files and people in the corpus
+are fictional; the harness never opens an owner vault or credentials.
+
+## Reproduce
+
+From the repository root in PowerShell, run:
+
+```powershell
+& .\tests\issue8\run-e2e.ps1
+```
+
+`fetch-model.ps1` downloads the public model assets into the ignored,
+issue-specific `tests/issue8/.runtime/model` directory on E: and checks every
+file against [model-manifest.json](../tests/issue8/model-manifest.json).
+`run-e2e.ps1` builds a uniquely named Compose project, runs it, captures output,
+and always runs `docker compose down --remove-orphans --volumes` scoped to that
+project. It then checks that no container or volume carrying that project label
+remains. JSON output, build/run logs, and teardown evidence remain in that
+run's ignored E: directory under `tests/issue8/.runtime/runs/`. No global
+Docker cleanup is used.
+
+## Isolation and data boundaries
+
+Compose attaches the inference container to `network_mode: none`, makes the
+container root filesystem read-only, drops all capabilities except the three
+needed by the fixture supervisor to set disposable fixture ownership and
+switch UIDs, and enables `no-new-privileges`. The inference adapter uses the
+local ONNX and tokenizer files with the CPU provider; its process has no
+network interface. The generated vault, catalog, backups, and derived index
+live in one Compose project-scoped named volume that is deleted during teardown.
+There is no privileged mode, device, Docker socket mount, or production-service
+dependency. The only host bind mount is the read-only public model cache.
+
+The supervisor creates a synthetic vault, SQLite catalog, backup copy, and
+backup metadata manifest. The application rebuilds only
+`/run-data/semantic-index/text.sqlite` and its SQLite sidecars. It never
+receives a backup path as its index destination. Before and after each index
+operation, the test reads every generated backup file, checks its bytes against
+the synthetic source and metadata manifest, and records SHA-256, size, mode,
+modification time, exact manifest bytes, and catalog rows. A corrupt index is
+removed only from the disposable volume before a full rebuild verifies recovery.
+
+## Model and generated corpus
+
+The small English sentence-embedding model is
+`sentence-transformers/all-MiniLM-L6-v2`, pinned to revision
+`8b3219a92973c328a8e22fadcfa821b5dc75636a`. The Hugging Face model page
+identifies its license as Apache-2.0 and publishes the ONNX weights at that
+revision: [model revision and license](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/8b3219a92973c328a8e22fadcfa821b5dc75636a).
+All downloaded model/tokenizer files have fixed SHA-256 values in
+`tests/issue8/model-manifest.json`; the model is not committed.
+
+The 12-record synthetic corpus covers a clinic cold-chain outage, photo
+recovery from a failed device, and stored-content integrity checks, plus three
+unrelated decoys. Three predeclared concept queries use wording with no shared
+tokens with their expected source texts and require vector evidence. A fourth
+query deliberately shares terms and requires hybrid evidence. Expected top-k
+source IDs are recorded before inference in `tests/issue8/corpus.json`.
+
+## Linux permission scope
+
+The scenario runs the application as UID 10001 and checks the effective Linux
+owner/mode and actual read/list access for the index directory, SQLite file,
+and live `-wal` / `-shm` sidecars. The distinct UID 10002 attempts to list the
+directory and open each file while the sidecars are held open; every attempt
+must fail with `PermissionError`. Expected modes are `0700` for the directory
+and `0600` for each index file and sidecar.
+
+These observations apply to the Linux filesystem inside Docker Desktop's Linux
+VM, including the Linux permission view of the dedicated E: bind mount. They
+do not inspect or prove Windows NTFS ACLs, Windows user/group access, or host
+directory sharing policy. No Windows ACL is changed by this test; host ACL
+acceptance remains a separate native-Windows check.
+
+## Actual Docker result
+
+Pending the first captured Docker run. The recorded result will include the
+exact command and tested head SHA, Docker and Compose versions, build/run exit
+codes, the unique project cleanup outcome, expected and actual top-k IDs with
+vector/hybrid evidence, backup hashes and read checks before and after index
+operations, and the observed Linux ownership/modes and denied UID. A coordinator
+or independent verifier must rerun the exact published head before issue #8
+E2E is treated as independently reproduced.
