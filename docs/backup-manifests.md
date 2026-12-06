@@ -29,6 +29,9 @@ added catalog IDs as part of an older backup. These checks can detect
 persistent catalog changes during verification, but are not an atomic view
 of the database and filesystem.
 
+The Issue #10 evidence matrix and owner-only real-vault acceptance procedure
+are in [backup-manifest acceptance](issue-10-acceptance.md).
+
 ## Import operation manifests, version 1
 
 Each non-dry import run stores a canonical manifest in `import_manifests`.
