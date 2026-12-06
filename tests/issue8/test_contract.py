@@ -72,6 +72,12 @@ def test_fixture_ownership_moves_after_root_setup_and_snapshot():
     assert setup.count("os.chown(") == 2
 
 
+def test_semantic_index_fixture_is_inside_generated_vault_root():
+    source = (HERE / "run_e2e.py").read_text(encoding="utf-8")
+    assert 'ROOT = RUN / "vaultroot"' in source
+    assert 'INDEX_DIR = ROOT / "index" / "semantic"' in source
+
+
 def test_model_manifest_pins_public_weights_and_records_license_and_sha256():
     manifest = json.loads((HERE / "model-manifest.json").read_text(encoding="utf-8"))
     assert manifest["repository"] == "sentence-transformers/all-MiniLM-L6-v2"

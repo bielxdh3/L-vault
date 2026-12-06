@@ -39,7 +39,7 @@ dependency. The only host bind mount is the read-only public model cache.
 
 The supervisor creates a synthetic vault, SQLite catalog, backup copy, and
 backup metadata manifest. The application rebuilds only
-`/run-data/semantic-index/text.sqlite` and its SQLite sidecars. It never
+`/run-data/vaultroot/index/semantic/text.sqlite` and its SQLite sidecars. It never
 receives a backup path as its index destination. Before and after each index
 operation, the test reads every generated backup file, checks its bytes against
 the synthetic source and metadata manifest, and records SHA-256, size, mode,

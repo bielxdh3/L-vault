@@ -18,7 +18,7 @@ from localvault.semantic_catalog import rebuild_catalog_index, search_semantic_i
 RUN = Path("/run-data")
 ROOT = RUN / "vaultroot"
 BACKUPS = RUN / "backups"
-INDEX_DIR = RUN / "semantic-index"
+INDEX_DIR = ROOT / "index" / "semantic"
 INDEX_PATH = INDEX_DIR / "text.sqlite"
 CORPUS_PATH = Path("/opt/issue8/corpus.json")
 MODEL_PATH = Path("/models/model.onnx")
