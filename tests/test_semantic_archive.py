@@ -225,6 +225,49 @@ def _create_v1_archive(index_path: Path, *, source_ref: str, text: str) -> None:
         )
 
 
+def test_vectorless_rebuild_avoids_repeated_staging_scans_and_keeps_dimension_state(tmp_path, monkeypatch):
+    scan_calls = 0
+    clear_unused_dimension = SemanticArchive._clear_unused_dimension
+
+    def count_scans(conn, *, staging=False):
+        nonlocal scan_calls
+        scan_calls += 1
+        clear_unused_dimension(conn, staging=staging)
+
+    monkeypatch.setattr(SemanticArchive, "_clear_unused_dimension", staticmethod(count_scans))
+    index_path = tmp_path / "derived.sqlite"
+    archive = SemanticArchive(index_path)
+
+    archive.rebuild([
+        *[
+            ArchiveChunk(f"plain:{number}", "chunk:1", f"content item {number}")
+            for number in range(256)
+        ],
+        ArchiveChunk("vector:1", "chunk:1", "vector evidence", embedding=[1.0, 0.0]),
+        *[
+            ArchiveChunk(f"plain:tail:{number}", "chunk:1", f"tail item {number}")
+            for number in range(256)
+        ],
+    ])
+
+    assert scan_calls == 0
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM chunks").fetchone() == (513,)
+        assert connection.execute("SELECT value FROM archive_state WHERE key='vector_dimension'").fetchone() == ("2",)
+    result, = archive.search("unmatched words", query_embedding=[1.0, 0.0])
+    assert result.vector_score == pytest.approx(1.0)
+    assert result.evidence == "vector"
+
+    archive.upsert(ArchiveChunk("vector:1", "chunk:1", "lexical evidence"))
+
+    assert scan_calls == 1
+    with sqlite3.connect(index_path) as connection:
+        assert connection.execute("SELECT value FROM archive_state WHERE key='vector_dimension'").fetchone() is None
+    result, = archive.search("lexical", query_embedding=[1.0, 0.0])
+    assert result.vector_score is None
+    assert result.evidence == "lexical"
+
+
 def test_v1_archive_resumes_staged_rebuild_after_interruption(tmp_path, monkeypatch):
     from localvault import semantic_archive
 
