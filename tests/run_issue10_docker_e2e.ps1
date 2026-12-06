@@ -51,12 +51,18 @@ $verifyOutput = @()
 $runFailure = $null
 
 function Get-PhaseSummary($lines, $phaseName) {
-    $line = $lines | ForEach-Object { "$($_)".Trim() } | Where-Object { $_ -like "{`"phase`":`"$phaseName`"*" } | Select-Object -Last 1
-    if (-not $line) { return $null }
-    try { return ($line | ConvertFrom-Json) } catch { return $null }
+    foreach ($candidate in $lines) {
+        $line = "$candidate".Trim()
+        if (-not $line.StartsWith('{')) { continue }
+        try { $payload = $line | ConvertFrom-Json } catch { continue }
+        if ($payload.phase -eq $phaseName -or $payload.status -eq 'failed') { return $payload }
+    }
+    return $null
 }
 
+$previousErrorActionPreference = $ErrorActionPreference
 try {
+    $ErrorActionPreference = 'Continue'
     $captureOutput = @(& docker compose --project-name $projectName --file $composeFile run --build --rm capture 2>&1)
     $captureExit = $LASTEXITCODE
     if ($captureExit -ne 0) {
@@ -69,6 +75,7 @@ try {
 } catch {
     $runFailure = 'compose_invocation_failed'
 } finally {
+    $ErrorActionPreference = 'Continue'
     try {
         & docker compose --project-name $projectName --file $composeFile down --remove-orphans --volumes 1>$null 2>$null
         $cleanupExit = $LASTEXITCODE
@@ -87,6 +94,7 @@ try {
     } catch {
         $volumeCheckExit = 1
     }
+    $ErrorActionPreference = $previousErrorActionPreference
     Remove-Item Env:\ISSUE10_JOB_DIR, Env:\ISSUE10_IMAGE_NAME, Env:\ISSUE10_HEAD_SHA, Env:\ISSUE10_RUN_COMMAND, Env:\ISSUE10_PROJECT_NAME -ErrorAction SilentlyContinue
 }
 

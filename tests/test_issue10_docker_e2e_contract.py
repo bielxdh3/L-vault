@@ -1,5 +1,7 @@
 import importlib.util
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -58,6 +60,48 @@ def test_issue10_sanitizer_drops_unallowlisted_paths_and_keeps_actionable_mismat
         "mismatches": [{"id": 7, "reason": "sha256_mismatch"}],
         "error": "manifest_digest_mismatch",
     }
+
+
+def test_issue10_failure_output_redacts_paths_addresses_and_secrets():
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    result = module.sanitized_error_text(
+        'Traceback (most recent call last):\n'
+        'RuntimeError: backup failed at /data/vault/private.sqlite for owner@example.invalid token=abc123\n'
+    )
+
+    assert result == "RuntimeError: backup failed at <path> for <email> token=<redacted>"
+
+
+def test_issue10_failed_cli_summary_keeps_expected_exit_and_sanitized_error():
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.COMMANDS.clear()
+    completed = subprocess.CompletedProcess(
+        args=["python", "-m", "localvault"],
+        returncode=1,
+        stdout="Status: failed\nFailed: 1\n",
+        stderr="RuntimeError: backup failed at /data/vault/private.sqlite for owner@example.invalid token=abc123\n",
+    )
+
+    with patch.object(module.subprocess, "run", return_value=completed):
+        try:
+            module.run_cli("daily-backup", ["daily-backup", "--root", "/data/vault"], expected_exit=0, json_output=False)
+        except module.HarnessFailure:
+            pass
+        else:
+            raise AssertionError("unexpected CLI exit should fail the harness")
+
+    assert module.COMMANDS == [{
+        "label": "daily-backup",
+        "expected_exit_code": 0,
+        "exit_code": 1,
+        "sanitized_output": {"status": "failed", "failed": 1},
+        "sanitized_stderr": "RuntimeError: backup failed at <path> for <email> token=<redacted>",
+    }]
 
 
 def test_issue10_launcher_removes_and_checks_only_its_compose_project():

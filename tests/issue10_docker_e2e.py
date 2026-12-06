@@ -5,6 +5,7 @@ import hashlib
 import json
 import mailbox
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -84,10 +85,13 @@ def run_cli(label: str, args: list[str], *, expected_exit: int, json_output: boo
             payload = {}
     summary = {
         "label": label,
-        "argv": argv,
+        "expected_exit_code": expected_exit,
         "exit_code": completed.returncode,
         "sanitized_output": sanitized_cli_result(completed.returncode, payload) if json_output else sanitized_text_output(completed.stdout),
     }
+    sanitized_stderr = sanitized_error_text(completed.stderr)
+    if sanitized_stderr is not None:
+        summary["sanitized_stderr"] = sanitized_stderr
     COMMANDS.append(summary)
     if completed.returncode != expected_exit:
         raise HarnessFailure(f"{label} returned an unexpected exit code")
@@ -125,6 +129,29 @@ class HarnessFailure(RuntimeError):
 
 
 COMMANDS: list[dict[str, Any]] = []
+
+
+def sanitized_error_text(output: str) -> str | None:
+    """Keep the final useful error line while removing paths and private identifiers."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    useful = next(
+        (
+            line
+            for line in reversed(lines)
+            if not line.startswith(("Traceback", 'File "', "During handling", "The above exception"))
+        ),
+        lines[-1],
+    )
+    useful = re.sub(r"(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|/(?:[^\s/:]+/)+)[^\s,:;]*", "<path>", useful)
+    useful = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "<email>", useful)
+    useful = re.sub(
+        r"(?i)\b(token|api[_ -]?key|secret|password)\b(\s*[:=]\s*)\S+",
+        r"\1\2<redacted>",
+        useful,
+    )
+    return re.sub(r"\s+", " ", useful)[:240]
 
 
 def create_corpus() -> Path:
@@ -416,7 +443,10 @@ def main() -> int:
         return 2
     except (AssertionError, HarnessFailure, OSError, ValueError, sqlite3.Error) as exc:
         reason = str(exc) if isinstance(exc, HarnessFailure) else "harness_assertion_failed"
-        print(json.dumps({"status": "failed", "reason": reason}, separators=(",", ":")))
+        failure = {"status": "failed", "reason": reason}
+        if COMMANDS:
+            failure["commands"] = COMMANDS
+        print(json.dumps(failure, sort_keys=True, separators=(",", ":")))
         return 1
 
 
