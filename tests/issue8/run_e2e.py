@@ -217,8 +217,8 @@ def _prepare_fixtures() -> dict[str, object]:
     BACKUPS.mkdir(parents=True, exist_ok=True)
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
     for private_dir in (ROOT / "vault", ROOT / "db", BACKUPS):
-        os.chown(private_dir, OWNER_UID, OWNER_UID)
         os.chmod(private_dir, 0o700)
+        os.chown(private_dir, OWNER_UID, OWNER_UID)
     os.chmod(INDEX_DIR, 0o700)
     os.chown(INDEX_DIR, OWNER_UID, OWNER_UID)
 
@@ -233,11 +233,11 @@ def _prepare_fixtures() -> dict[str, object]:
             relative = f"documents/{file_id:02d}-{document['filename']}"
             vault_path = ROOT / "vault" / relative
             vault_path.parent.mkdir(parents=True, exist_ok=True)
-            os.chown(vault_path.parent, OWNER_UID, OWNER_UID)
             os.chmod(vault_path.parent, 0o700)
+            os.chown(vault_path.parent, OWNER_UID, OWNER_UID)
             vault_path.write_bytes(content)
-            os.chown(vault_path, OWNER_UID, OWNER_UID)
             os.chmod(vault_path, 0o600)
+            os.chown(vault_path, OWNER_UID, OWNER_UID)
             digest = hashlib.sha256(content).hexdigest()
             connection.execute(
                 "INSERT INTO files (sha256,path,media_type,mime_type,size,source) VALUES (?,?,?,?,?,?)",
@@ -245,8 +245,8 @@ def _prepare_fixtures() -> dict[str, object]:
             )
             backup_path = BACKUPS / f"{file_id:02d}.bin"
             backup_path.write_bytes(content)
-            os.chown(backup_path, OWNER_UID, OWNER_UID)
             os.chmod(backup_path, 0o600)
+            os.chown(backup_path, OWNER_UID, OWNER_UID)
             records.append({
                 "source_ref": source_ref,
                 "filename": document["filename"],
@@ -256,13 +256,13 @@ def _prepare_fixtures() -> dict[str, object]:
                 "mime_type": "text/markdown",
                 "fixture_source": "synthetic issue-8 corpus",
             })
-    os.chown(database_path, OWNER_UID, OWNER_UID)
     os.chmod(database_path, 0o600)
+    os.chown(database_path, OWNER_UID, OWNER_UID)
     manifest = json.dumps({"schema": 1, "provenance": corpus["provenance"], "records": records},
                           ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     (BACKUPS / "backup-metadata.json").write_bytes(manifest)
-    os.chown(BACKUPS / "backup-metadata.json", OWNER_UID, OWNER_UID)
     os.chmod(BACKUPS / "backup-metadata.json", 0o600)
+    os.chown(BACKUPS / "backup-metadata.json", OWNER_UID, OWNER_UID)
     return _prepare_existing_snapshot()
 
 
