@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_PATH = ROOT / "tests" / "issue10_docker_e2e.compose.yaml"
 DOCKERFILE_PATH = ROOT / "tests" / "issue10_docker_e2e.Dockerfile"
 RUNNER_PATH = ROOT / "tests" / "issue10_docker_e2e.py"
+GMAIL_STUB_PATH = ROOT / "tests" / "issue10_docker_e2e_sitecustomize.py"
 
 
 def test_issue10_compose_is_offline_ephemeral_and_uses_read_only_custody_for_verification():
@@ -41,6 +42,38 @@ def test_issue10_image_mountpoint_is_writable_by_the_unprivileged_user():
 
     assert "RUN mkdir -p /data && chown 10001:10001 /data" in dockerfile
     assert dockerfile.index("RUN mkdir -p /data && chown 10001:10001 /data") < dockerfile.index("USER 10001:10001")
+
+
+def test_issue10_offline_fixture_stubs_only_the_gmail_api_adapter():
+    assert GMAIL_STUB_PATH.is_file()
+    dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+    stub = GMAIL_STUB_PATH.read_text(encoding="utf-8")
+    compose = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    runner = RUNNER_PATH.read_text(encoding="utf-8")
+
+    assert "COPY issue10_docker_e2e_sitecustomize.py /app/sitecustomize.py" in dockerfile
+    assert compose["services"]["capture"]["environment"]["ISSUE10_E2E_STUB_GMAIL_API"] == "1"
+    assert 'os.environ.get("ISSUE10_E2E_STUB_GMAIL_API") == "1"' in stub
+    assert "gmail_api._service = _synthetic_gmail_api_service" in stub
+    assert 'return {"messages": []}' in stub
+    assert 'config["gmail"]["api_enabled"] = True' in runner
+    assert 'config["source_sync"]["enabled"] = True' in runner
+
+
+def test_issue10_synthetic_gmail_api_stub_returns_an_empty_page(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "src"))
+    from localvault import gmail_api
+
+    original_service = gmail_api._service
+    monkeypatch.setattr(gmail_api, "_service", original_service)
+    monkeypatch.setenv("ISSUE10_E2E_STUB_GMAIL_API", "1")
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e_sitecustomize", GMAIL_STUB_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    service = gmail_api._service(Path("unused-credentials"), Path("unused-token"))
+
+    assert service.users().messages().list(userId="me").execute() == {"messages": []}
 
 
 def test_issue10_sanitizer_drops_unallowlisted_paths_and_keeps_actionable_mismatches():

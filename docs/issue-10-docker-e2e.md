@@ -34,6 +34,13 @@ then checks Docker's project labels to confirm no containers or volumes remain.
 Generated E: artifacts and Docker's build image/cache remain available for
 inspection.
 
+The fixture enables the Gmail API path with a test-only `sitecustomize` adapter
+that returns an empty synthetic message page. It does not load credentials or
+make a network request; the generated Takeout mail and photos exercise the
+normal local import path. Source sync is enabled with an empty source list, so
+the backup run has no disabled-source warnings and can be sealed only after
+full verification succeeds.
+
 ## Evidence produced
 
 The capture container runs `localvault init`, places synthetic Takeout photos,
@@ -58,9 +65,11 @@ reference the same run ID, schema version, and digest as the independent pin;
 the drill must pass with at least one selected, copied, and verified object.
 The path-free report is saved as
 `<job>\evidence\issue10-docker-e2e.json`; it contains the exact
-relative launcher command, tested Git head, actual CLI argument vectors and
-exit codes, allowlisted output fields, object IDs and mismatch reasons, and no
-raw command output, object names, or host paths. `execution.json` records the
+relative launcher command, tested Git head, CLI command labels with expected
+and actual exit codes, allowlisted output fields, object IDs and mismatch
+reasons, and no raw command arguments, command output, object names, or host
+paths.
+`execution.json` records the
 Compose phase exit codes and the post-teardown container and volume checks.
 
 Review the retained capture and verification records together. The independent

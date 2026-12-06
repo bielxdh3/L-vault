@@ -220,8 +220,8 @@ def initialize_and_capture() -> dict[str, Any]:
     create_corpus()
     config_path = VAULT / "config" / "config.yaml"
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    config["gmail"]["api_enabled"] = False
-    config["source_sync"]["enabled"] = False
+    config["gmail"]["api_enabled"] = True
+    config["source_sync"]["enabled"] = True
     config["source_sync"]["google_takeout_sources"] = []
     config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 

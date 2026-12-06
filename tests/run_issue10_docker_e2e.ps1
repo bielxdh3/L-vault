@@ -33,6 +33,7 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'pyproject.toml') -Destination $buil
 Copy-Item -LiteralPath (Join-Path $repoRoot 'src') -Destination $buildRoot -Recurse
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'issue10_docker_e2e.Dockerfile') -Destination (Join-Path $buildRoot 'Dockerfile')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'issue10_docker_e2e.py') -Destination (Join-Path $buildRoot 'issue10_docker_e2e.py')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'issue10_docker_e2e_sitecustomize.py') -Destination (Join-Path $buildRoot 'issue10_docker_e2e_sitecustomize.py')
 
 $env:ISSUE10_JOB_DIR = $jobRoot.Replace('\', '/')
 $env:ISSUE10_IMAGE_NAME = $imageName
