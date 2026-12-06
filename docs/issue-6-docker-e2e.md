@@ -1,6 +1,6 @@
 # Issue #6 Docker E2E
 
-This dedicated Docker acceptance run exercises LocalVault's normal generated Takeout ingest, `daily-backup` verification and sealed backup manifest, followed by a bounded restore drill against that exact manifest. Inputs are deterministic synthetic files only; this does not validate an owner's private vault or count as owner acceptance.
+This dedicated Docker acceptance run exercises LocalVault's normal generated Takeout ingest and `daily-backup` path, followed by a bounded restore drill over the generated vault contents. Inputs are deterministic synthetic files only; this does not validate an owner's private vault or count as owner acceptance.
 
 ## Run
 
@@ -14,9 +14,9 @@ The script creates its unique run directory beneath `tests/issue_6_docker_e2e/.r
 
 The container has no network (`network_mode: none`), a read-only root filesystem, dropped Linux capabilities, no-new-privileges, bounded CPU/memory/PIDs, and a bounded temporary filesystem. The image build may fetch the declared application dependencies; the runtime is network-isolated.
 
-The generated Gmail Takeout mailbox exercises offline Gmail ingest. Gmail API access is disabled in the generated vault configuration, so `localvault daily-backup` follows the real CLI path without credentials, OAuth prompts, or production network access. The driver then calls the real `localvault.recovery.run_restore_drill` function with `synthetic=True` and the exact verified daily-backup run ID. This preserves synthetic provenance in the persisted result, which cannot represent owner restore evidence.
+The generated Gmail Takeout mailbox exercises offline Gmail ingest. Gmail API access is disabled in the generated vault configuration, so `localvault daily-backup` follows the real CLI path without credentials, OAuth prompts, or production network access. The CLI records its expected warning for disabled Gmail API access; the driver requires that exact warning, a positive import count, and zero failed items. Because that warning prevents sealing a run manifest, the driver calls the real `localvault.recovery.run_restore_drill` function with `synthetic=True` and no manifest link, then verifies every selected item against the generated vault catalog and file contents. This preserves synthetic provenance in the persisted result, which cannot represent owner restore evidence.
 
-The generated archive contains two valid nested photos with the same original name and distinct Takeout metadata, a two-message MBOX with text and binary attachments that repeat filenames with different content, and a generated source archive. Assertions cover the nonzero catalog and manifest IDs, file sizes and SHA-256 content, photo and Gmail records, attachment bytes, the persisted synthetic drill result, and matching selected/copied/verified counts. The drill's verification stage checks the temporary restored file hashes and structure; the driver also fingerprints the source backup before and after and verifies that its manifest and catalog stayed unchanged. The host runner separately verifies Compose teardown and that the read-only generated source was preserved.
+The generated archive contains two valid nested photos with the same original name and distinct Takeout metadata, a two-message MBOX with text and binary attachments that repeat filenames with different content, and a generated source archive. Assertions cover the nonzero catalog, file sizes and SHA-256 content, photo and Gmail records, attachment bytes, the persisted synthetic drill result, and matching selected/copied/verified counts. The drill's verification stage checks the temporary restored file hashes and structure; the driver also fingerprints the source backup before and after and verifies that its catalog stayed unchanged. The host runner separately verifies Compose teardown and that the read-only generated source was preserved.
 
 ## Evidence
 

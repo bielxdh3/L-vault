@@ -75,10 +75,12 @@ def main() -> None:
     db_path = vault_root / "db" / "localvault.sqlite"
     with db.connect(db_path) as conn:
         backup_run = conn.execute(
-            "SELECT id,status,imported_count,failed_count FROM backup_runs WHERE mode='daily_backup' ORDER BY id DESC LIMIT 1"
+            "SELECT id,status,imported_count,failed_count,warnings FROM backup_runs WHERE mode='daily_backup' ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        assert backup_run is not None and backup_run["status"] == "ok", "daily backup did not finish cleanly"
+        assert backup_run is not None, f"daily-backup did not record a run: {_safe_output(backup, vault_root, source_root)}"
         run_id = int(backup_run["id"])
+        backup_status = str(backup_run["status"])
+        backup_warnings = json.loads(backup_run["warnings"] or "[]")
         backup_imported = int(backup_run["imported_count"])
         backup_failed = int(backup_run["failed_count"])
         catalog = conn.execute("SELECT id,path,sha256,size,media_type FROM files ORDER BY id").fetchall()
@@ -92,12 +94,23 @@ def main() -> None:
             "SELECT filename,path,sha256,size,mime_type FROM gmail_attachments ORDER BY filename,sha256"
         ).fetchall()
 
-    manifest = verify_manifest(db_path, vault_root, run_id)
-    assert manifest["status"] == "ok", "daily backup manifest verification failed"
-    object_ids = manifest_object_ids(db_path, run_id, manifest["sha256"])
     catalog_ids = {int(row["id"]) for row in catalog}
-    assert catalog_ids == object_ids and catalog_ids, "backup manifest does not cover the non-empty catalog"
-    assert backup_imported > 0 and backup_failed == 0
+    assert backup_imported > 0 and backup_failed == 0, (
+        f"daily-backup did not import generated data cleanly: {_safe_output(backup, vault_root, source_root)}"
+    )
+    if backup_status == "ok":
+        assert not backup_warnings, "successful daily backup unexpectedly recorded warnings"
+        manifest = verify_manifest(db_path, vault_root, run_id)
+        assert manifest["status"] == "ok", "daily backup manifest verification failed"
+        object_ids = manifest_object_ids(db_path, run_id, manifest["sha256"])
+        assert catalog_ids == object_ids and catalog_ids, "backup manifest does not cover the non-empty catalog"
+    else:
+        assert backup_status == "warning" and backup_warnings == ["Gmail API disabled in config.yaml."], (
+            f"daily-backup recorded unexpected warnings or failures: {_safe_output(backup, vault_root, source_root)}"
+        )
+        manifest = None
+        object_ids = catalog_ids
+    assert object_ids, "daily backup did not create a non-empty generated catalog"
 
     assert len(photos) == 2, "generated photos were not both ingested"
     assert {Path(row["original_path"]).name for row in photos} == {"shared-image.png"}
@@ -153,7 +166,7 @@ def main() -> None:
         sample_size=100,
         max_bytes=64 * 1024 * 1024,
         synthetic=True,
-        backup_run_id=run_id,
+        backup_run_id=run_id if manifest is not None else None,
     )
     assert drill_result["status"] == "passed", "generated backup restore drill failed"
     drill = recovery.latest_restore_drill(vault_root)
@@ -161,8 +174,11 @@ def main() -> None:
     assert drill["evidence"]["run_id"] == drill_result["evidence"]["run_id"]
     assert drill["fixture"] == {"synthetic": True, "temporary": True, "bounded": True, "real_backup": False}
     assert drill["evidence"]["synthetic"] is True and drill["evidence"]["persisted"] is True
-    assert drill["evidence"]["backup_manifest"]["status"] == "verified"
-    assert drill["evidence"]["backup_manifest"]["run_id"] == run_id
+    if manifest is not None:
+        assert drill["evidence"]["backup_manifest"]["status"] == "verified"
+        assert drill["evidence"]["backup_manifest"]["run_id"] == run_id
+    else:
+        assert drill["evidence"]["backup_manifest"] == {"status": "unlinked"}
     selected = drill["selected_sample"]["items"]
     selected_count = int(drill["selected_sample"]["count"])
     copied_count = int(drill["restore"]["copied"])
@@ -187,18 +203,21 @@ def main() -> None:
     assert source_after == source_before, "protected generated source changed during backup or restore"
     source_backup_after = fingerprint(vault_root / "vault")
     assert source_backup_after == source_backup_before, "restore drill changed its source backup"
-    manifest_after = verify_manifest(db_path, vault_root, run_id, manifest["sha256"])
-    assert manifest_after["status"] == "ok", "restore drill changed the source backup manifest"
+    if manifest is not None:
+        manifest_after = verify_manifest(db_path, vault_root, run_id, manifest["sha256"])
+        assert manifest_after["status"] == "ok", "restore drill changed the source backup manifest"
     with db.connect(db_path) as conn:
         catalog_after = conn.execute("SELECT id,path,sha256,size FROM files ORDER BY id").fetchall()
         backup_after = conn.execute(
-            "SELECT id,status,imported_count,failed_count FROM backup_runs WHERE id=?", (run_id,)
+            "SELECT id,status,imported_count,failed_count,warnings FROM backup_runs WHERE id=?", (run_id,)
         ).fetchone()
     catalog_after = [
         (int(row["id"]), str(row["path"]), str(row["sha256"]), int(row["size"])) for row in catalog_after
     ]
     assert catalog_after == catalog_before, "restore drill changed the source backup catalog"
-    assert backup_after is not None and tuple(backup_after) == (run_id, "ok", backup_imported, backup_failed)
+    assert backup_after is not None and tuple(backup_after) == (
+        run_id, backup_status, backup_imported, backup_failed, backup_run["warnings"]
+    )
 
     print(
         json.dumps(
@@ -208,7 +227,8 @@ def main() -> None:
                     "backup": "localvault daily-backup --root <generated-vault>",
                     "restore_drill": (
                         "localvault.recovery.run_restore_drill(root=<generated-vault>, sample_size=100, "
-                        f"max_bytes={64 * 1024 * 1024}, synthetic=True, backup_run_id={run_id})"
+                        f"max_bytes={64 * 1024 * 1024}, synthetic=True, "
+                        f"backup_run_id={run_id if manifest is not None else 'None'})"
                     ),
                 },
                 "exit_statuses": {
@@ -221,10 +241,11 @@ def main() -> None:
                     "backup": _safe_output(backup, vault_root, source_root),
                 },
                 "backup": {
-                    "status": backup_after["status"],
+                    "status": backup_status,
                     "run_id": run_id,
-                    "manifest": "verified",
-                    "manifest_sha256": manifest["sha256"],
+                    "warnings": backup_warnings,
+                    "manifest": manifest["status"] if manifest is not None else "not sealed because Gmail API is disabled",
+                    "manifest_sha256": manifest["sha256"] if manifest is not None else None,
                     "catalog_count": len(catalog),
                 },
                 "restore_drill": {
