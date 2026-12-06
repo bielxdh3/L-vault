@@ -254,3 +254,7 @@ def main() -> None:
             separators=(",", ":"),
         )
     )
+
+
+if __name__ == "__main__":
+    main()
