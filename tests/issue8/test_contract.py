@@ -50,11 +50,15 @@ def test_compose_is_offline_and_uses_only_scoped_bind_mounts():
 def test_runner_removes_and_verifies_only_its_compose_resources():
     runner = (HERE / "run-e2e.ps1").read_text(encoding="utf-8").casefold()
     assert "finally" in runner
+    assert "function invoke-dockercommand" in runner
+    assert "$erroractionpreference = 'continue'" in runner
+    assert "$exitcode = $lastexitcode" in runner
     assert "$psnativecommanduseerroractionpreference = $false" in runner
-    assert re.search(r"@compose\s+--progress plain build", runner)
-    assert "down --remove-orphans --volumes" in runner
-    assert "docker ps" in runner and "com.docker.compose.project" in runner
-    assert "docker volume ls" in runner
+    assert "$compose + @('--progress', 'plain', 'build')" in runner
+    assert "$compose + @('down', '--remove-orphans', '--volumes')" in runner
+    assert "@('ps', '-a', '-q', '--filter'," in runner
+    assert "@('volume', 'ls', '-q', '--filter'," in runner
+    assert "com.docker.compose.project=$project" in runner
 
 
 def test_model_manifest_pins_public_weights_and_records_license_and_sha256():
