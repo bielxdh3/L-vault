@@ -594,6 +594,10 @@ class SemanticArchive:
         chunks_table = "rebuild_chunks" if staging else "chunks"
         state_table = "rebuild_state" if staging else "archive_state"
         dimension = cls._dimension(conn, staging=staging)
+        replacing_vector = vector is None and dimension is not None and conn.execute(
+            f"SELECT 1 FROM {chunks_table} WHERE source_ref = ? AND chunk_id = ? AND embedding IS NOT NULL",
+            (source_ref, chunk_id),
+        ).fetchone() is not None
         if vector is not None:
             if dimension is not None and dimension != len(vector):
                 raise ValueError("embedding dimension does not match this index")
@@ -609,7 +613,7 @@ class SemanticArchive:
             (source_ref, chunk_id, text, metadata_json,
              json.dumps(vector, separators=(",", ":"), allow_nan=False) if vector is not None else None),
         )
-        if vector is None:
+        if replacing_vector:
             cls._clear_unused_dimension(conn, staging=staging)
 
     @staticmethod
