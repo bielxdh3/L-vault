@@ -146,6 +146,30 @@ def test_manifest_tampering_and_unsupported_version_are_reported(vault):
     assert json.loads(_verify(p, row["run_id"], "--sha256", row["sha256"]).output)["error"] == "manifest_digest_mismatch"
 
 
+def test_independent_digest_rejects_a_locally_rehashed_manifest(vault):
+    p, _ = vault
+    assert _backup(p).exit_code == 0
+    row, = _rows(p)
+    trusted_digest = row["sha256"]
+
+    rewritten = json.loads(row["payload"])
+    rewritten["finished_at"] += "-rewritten"
+    payload = json.dumps(rewritten, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    replacement_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    assert replacement_digest != trusted_digest
+    with db.connect(p.db) as conn:
+        conn.execute("UPDATE backup_manifests SET payload=?,sha256=? WHERE run_id=?",
+                     (payload, replacement_digest, row["run_id"]))
+
+    unpinned = _verify(p, row["run_id"])
+    assert unpinned.exit_code == 0
+    assert json.loads(unpinned.output)["sha256"] == replacement_digest
+
+    pinned = _verify(p, row["run_id"], "--sha256", trusted_digest)
+    assert pinned.exit_code == 1
+    assert json.loads(pinned.output)["error"] == "manifest_digest_mismatch"
+
+
 def test_success_includes_cataloged_source_sync_objects_without_exporting_names(vault):
     p, _ = vault
     target = p.google_takeout_inbox / "synthetic-private-archive.zip"
