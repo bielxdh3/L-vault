@@ -2,11 +2,26 @@ $ErrorActionPreference = 'Stop'
 $testRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $testRoot '..\..'))
 $baseCommit = '068dc5b4d718b3807ead97488fb566524dc215df'
-$testedHead = (& git -C $repoRoot rev-parse HEAD 2>$null | Out-String).Trim()
-$headExit = $LASTEXITCODE
+
+function Invoke-CapturedNative {
+    param([scriptblock]$Command)
+    $priorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $capturedOutput = @(& $Command 2>&1 | ForEach-Object { [string]$_ })
+        $capturedExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $priorPreference
+    }
+    return [pscustomobject]@{ Output = $capturedOutput; ExitCode = $capturedExitCode }
+}
+
+$headResult = Invoke-CapturedNative { & git -C $repoRoot rev-parse HEAD }
+$testedHead = ($headResult.Output -join "`n").Trim()
+$headExit = $headResult.ExitCode
 if ($headExit -ne 0 -or $testedHead -notmatch '^[0-9a-f]{40}$') { throw 'Could not resolve the tested Git head.' }
-$baseIsAncestor = & git -C $repoRoot merge-base --is-ancestor $baseCommit $testedHead 2>$null
-$baseAncestorExit = $LASTEXITCODE
+$baseAncestorResult = Invoke-CapturedNative { & git -C $repoRoot merge-base --is-ancestor $baseCommit $testedHead }
+$baseAncestorExit = $baseAncestorResult.ExitCode
 if ($baseAncestorExit -ne 0) { throw 'The required main base is not an ancestor of the tested head.' }
 
 $runId = [Guid]::NewGuid().ToString('N')
@@ -80,11 +95,13 @@ function ConvertTo-SafeText([object[]]$Lines, [string]$RunRoot, [string]$RepoRoo
 try {
     New-Item -ItemType Directory -Path $sourceRoot,$contextRoot -Force | Out-Null
     $fixtureHelper = Join-Path $testRoot 'fixture_data.py'
-    $fixtureCreateOutput = @(& python $fixtureHelper --create $runRoot 2>&1)
-    $fixtureCreateExit = $LASTEXITCODE
+    $fixtureCreateResult = Invoke-CapturedNative { & python $fixtureHelper --create $runRoot }
+    $fixtureCreateOutput = @($fixtureCreateResult.Output)
+    $fixtureCreateExit = $fixtureCreateResult.ExitCode
     if ($fixtureCreateExit -ne 0) { throw 'Generated fixture creation failed.' }
-    $beforeFingerprint = (& python $fixtureHelper --fingerprint $sourceRoot 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'Generated source fingerprinting failed before Docker run.' }
+    $beforeFingerprintResult = Invoke-CapturedNative { & python $fixtureHelper --fingerprint $sourceRoot }
+    $beforeFingerprint = ($beforeFingerprintResult.Output -join "`n").Trim()
+    if ($beforeFingerprintResult.ExitCode -ne 0) { throw 'Generated source fingerprinting failed before Docker run.' }
 
     Copy-Item -LiteralPath (Join-Path $repoRoot 'pyproject.toml') -Destination $contextRoot
     Copy-Item -LiteralPath (Join-Path $repoRoot 'src') -Destination $contextRoot -Recurse
@@ -92,22 +109,26 @@ try {
 
     Push-Location $testRoot
     try {
-        $buildOutput = @(& docker compose --project-name $project --file compose.yaml build --quiet 2>&1)
-        $buildExit = $LASTEXITCODE
+        $buildResult = Invoke-CapturedNative { & docker compose --project-name $project --file compose.yaml build --quiet }
+        $buildOutput = @($buildResult.Output)
+        $buildExit = $buildResult.ExitCode
         if ($buildExit -ne 0) { throw 'Docker Compose image build failed.' }
-        $runOutput = @(& docker compose --project-name $project --file compose.yaml run --rm --no-deps issue6-e2e 2>&1)
-        $runExit = $LASTEXITCODE
+        $runResult = Invoke-CapturedNative { & docker compose --project-name $project --file compose.yaml run --rm --no-deps issue6-e2e }
+        $runOutput = @($runResult.Output)
+        $runExit = $runResult.ExitCode
         $jsonLine = @($runOutput | ForEach-Object { [string]$_ } | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
         if ($jsonLine.Count -eq 1) { $containerSummary = $jsonLine[0] | ConvertFrom-Json }
         if ($runExit -ne 0 -or -not $containerSummary) { throw 'Docker Compose issue #6 integration run failed.' }
         if ($containerSummary.exit_statuses.driver -ne 0) { throw 'Issue #6 container driver did not report success.' }
 
-        $createdVolumes = @(& docker volume ls --quiet --filter "label=com.docker.compose.project=$project" 2>&1 | Where-Object { [string]$_ -match '\S' })
-        $createdVolumeInspectExit = $LASTEXITCODE
+        $createdVolumeResult = Invoke-CapturedNative { & docker volume ls --quiet --filter "label=com.docker.compose.project=$project" }
+        $createdVolumes = @($createdVolumeResult.Output | Where-Object { [string]$_ -match '\S' })
+        $createdVolumeInspectExit = $createdVolumeResult.ExitCode
         if ($createdVolumeInspectExit -ne 0 -or $createdVolumes.Count -ne 1) { throw 'Expected one disposable volume in the isolated Compose project.' }
 
-        $afterFingerprint = (& python $fixtureHelper --fingerprint $sourceRoot 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { throw 'Generated source fingerprinting failed after Docker run.' }
+        $afterFingerprintResult = Invoke-CapturedNative { & python $fixtureHelper --fingerprint $sourceRoot }
+        $afterFingerprint = ($afterFingerprintResult.Output -join "`n").Trim()
+        if ($afterFingerprintResult.ExitCode -ne 0) { throw 'Generated source fingerprinting failed after Docker run.' }
         $hostSourceUnchanged = $beforeFingerprint -ceq $afterFingerprint
         if (-not $hostSourceUnchanged) { throw 'Protected generated source changed during Docker run.' }
     } finally {
@@ -118,20 +139,24 @@ try {
 } finally {
     try {
         Push-Location $testRoot
-        $downOutput = @(& docker compose --project-name $project --file compose.yaml down --remove-orphans --rmi local --volumes 2>&1)
-        $downExit = $LASTEXITCODE
+        $downResult = Invoke-CapturedNative { & docker compose --project-name $project --file compose.yaml down --remove-orphans --rmi local --volumes }
+        $downOutput = @($downResult.Output)
+        $downExit = $downResult.ExitCode
         Pop-Location
     } catch {
         if (-not $failure) { $failure = "Scoped Docker Compose cleanup failed: $($_.Exception.Message)" }
         if ((Get-Location).Path -eq $testRoot) { Pop-Location }
     }
     try {
-        $remainingContainers = @(& docker ps --quiet --all --filter "label=com.docker.compose.project=$project" 2>&1 | Where-Object { [string]$_ -match '\S' })
-        $containerInspectExit = $LASTEXITCODE
-        $remainingNetworks = @(& docker network ls --quiet --filter "label=com.docker.compose.project=$project" 2>&1 | Where-Object { [string]$_ -match '\S' })
-        $networkInspectExit = $LASTEXITCODE
-        $remainingVolumes = @(& docker volume ls --quiet --filter "label=com.docker.compose.project=$project" 2>&1 | Where-Object { [string]$_ -match '\S' })
-        $volumeInspectExit = $LASTEXITCODE
+        $remainingContainersResult = Invoke-CapturedNative { & docker ps --quiet --all --filter "label=com.docker.compose.project=$project" }
+        $remainingContainers = @($remainingContainersResult.Output | Where-Object { [string]$_ -match '\S' })
+        $containerInspectExit = $remainingContainersResult.ExitCode
+        $remainingNetworksResult = Invoke-CapturedNative { & docker network ls --quiet --filter "label=com.docker.compose.project=$project" }
+        $remainingNetworks = @($remainingNetworksResult.Output | Where-Object { [string]$_ -match '\S' })
+        $networkInspectExit = $remainingNetworksResult.ExitCode
+        $remainingVolumesResult = Invoke-CapturedNative { & docker volume ls --quiet --filter "label=com.docker.compose.project=$project" }
+        $remainingVolumes = @($remainingVolumesResult.Output | Where-Object { [string]$_ -match '\S' })
+        $volumeInspectExit = $remainingVolumesResult.ExitCode
         $cleanupVerified = $downExit -eq 0 -and $containerInspectExit -eq 0 -and $networkInspectExit -eq 0 -and $volumeInspectExit -eq 0 -and $remainingContainers.Count -eq 0 -and $remainingNetworks.Count -eq 0 -and $remainingVolumes.Count -eq 0
         if (-not $cleanupVerified -and -not $failure) {
             $failure = 'Scoped Docker cleanup did not verify that project containers, networks, and volumes stopped and were removed.'
@@ -141,10 +166,12 @@ try {
     }
 
     $userHome = if ($env:USERPROFILE) { [System.IO.Path]::GetFullPath($env:USERPROFILE) } else { '' }
-    $dockerVersionOutput = @(& docker version --format '{{.Client.Version}} / {{.Server.Version}}' 2>&1)
-    $dockerVersionExit = $LASTEXITCODE
-    $composeVersionOutput = @(& docker compose version 2>&1)
-    $composeVersionExit = $LASTEXITCODE
+    $dockerVersionResult = Invoke-CapturedNative { & docker version --format '{{.Client.Version}} / {{.Server.Version}}' }
+    $dockerVersionOutput = @($dockerVersionResult.Output)
+    $dockerVersionExit = $dockerVersionResult.ExitCode
+    $composeVersionResult = Invoke-CapturedNative { & docker compose version }
+    $composeVersionOutput = @($composeVersionResult.Output)
+    $composeVersionExit = $composeVersionResult.ExitCode
     if ($failure) {
         $failure = ConvertTo-SafeText @($failure) $runRoot $repoRoot $userHome
     }
