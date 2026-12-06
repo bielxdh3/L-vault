@@ -61,6 +61,17 @@ def test_runner_removes_and_verifies_only_its_compose_resources():
     assert "com.docker.compose.project=$project" in runner
 
 
+def test_fixture_ownership_moves_after_root_setup_and_snapshot():
+    source = (HERE / "run_e2e.py").read_text(encoding="utf-8")
+    setup = source.split("def _prepare_fixtures() -> None:", 1)[1].split(
+        "\n\ndef _permission_facts", 1
+    )[0]
+    snapshot_at = setup.index("_prepare_existing_snapshot()")
+    assert setup.index("db.init_db(database_path)") < snapshot_at
+    assert snapshot_at < setup.index("os.chown(")
+    assert setup.count("os.chown(") == 2
+
+
 def test_model_manifest_pins_public_weights_and_records_license_and_sha256():
     manifest = json.loads((HERE / "model-manifest.json").read_text(encoding="utf-8"))
     assert manifest["repository"] == "sentence-transformers/all-MiniLM-L6-v2"

@@ -218,9 +218,7 @@ def _prepare_fixtures() -> None:
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
     for private_dir in (ROOT / "vault", ROOT / "db", BACKUPS):
         os.chmod(private_dir, 0o700)
-        os.chown(private_dir, OWNER_UID, OWNER_UID)
     os.chmod(INDEX_DIR, 0o700)
-    os.chown(INDEX_DIR, OWNER_UID, OWNER_UID)
 
     database_path = ROOT / "db" / "localvault.sqlite"
     db.init_db(database_path)
@@ -234,10 +232,8 @@ def _prepare_fixtures() -> None:
             vault_path = ROOT / "vault" / relative
             vault_path.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(vault_path.parent, 0o700)
-            os.chown(vault_path.parent, OWNER_UID, OWNER_UID)
             vault_path.write_bytes(content)
             os.chmod(vault_path, 0o600)
-            os.chown(vault_path, OWNER_UID, OWNER_UID)
             digest = hashlib.sha256(content).hexdigest()
             connection.execute(
                 "INSERT INTO files (sha256,path,media_type,mime_type,size,source) VALUES (?,?,?,?,?,?)",
@@ -246,7 +242,6 @@ def _prepare_fixtures() -> None:
             backup_path = BACKUPS / f"{file_id:02d}.bin"
             backup_path.write_bytes(content)
             os.chmod(backup_path, 0o600)
-            os.chown(backup_path, OWNER_UID, OWNER_UID)
             records.append({
                 "source_ref": source_ref,
                 "filename": document["filename"],
@@ -257,13 +252,12 @@ def _prepare_fixtures() -> None:
                 "fixture_source": "synthetic issue-8 corpus",
             })
     os.chmod(database_path, 0o600)
-    os.chown(database_path, OWNER_UID, OWNER_UID)
     manifest = json.dumps({"schema": 1, "provenance": corpus["provenance"], "records": records},
                           ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     (BACKUPS / "backup-metadata.json").write_bytes(manifest)
     os.chmod(BACKUPS / "backup-metadata.json", 0o600)
     _prepare_existing_snapshot()
-    for private_dir in (ROOT / "vault", ROOT / "db", BACKUPS):
+    for private_dir in (ROOT / "vault", ROOT / "db", BACKUPS, INDEX_DIR):
         paths = sorted(private_dir.rglob("*"), key=lambda path: len(path.parts), reverse=True)
         for path in paths:
             os.chown(path, OWNER_UID, OWNER_UID)
