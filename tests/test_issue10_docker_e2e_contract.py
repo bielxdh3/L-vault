@@ -1,0 +1,67 @@
+import importlib.util
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPOSE_PATH = ROOT / "tests" / "issue10_docker_e2e.compose.yaml"
+RUNNER_PATH = ROOT / "tests" / "issue10_docker_e2e.py"
+
+
+def test_issue10_compose_is_offline_ephemeral_and_uses_read_only_custody_for_verification():
+    assert COMPOSE_PATH.is_file()
+    compose = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+
+    assert set(compose["services"]) == {"capture", "verify"}
+    assert set(compose["volumes"]) == {"issue10_data"}
+    assert compose["services"]["capture"]["command"] == ["capture"]
+    assert compose["services"]["verify"]["command"] == ["verify"]
+    for service in compose["services"].values():
+        assert service["network_mode"] == "none"
+        assert service["read_only"] is True
+        assert service["privileged"] is False
+        assert "/var/run/docker.sock" not in str(service)
+        assert [volume["type"] for volume in service["volumes"]] == ["bind", "bind", "bind", "volume"]
+        assert service["volumes"][3] == {"type": "volume", "source": "issue10_data", "target": "/data"}
+
+    assert compose["services"]["capture"]["volumes"][1]["target"] == "/control"
+    assert compose["services"]["capture"]["volumes"][1]["read_only"] is False
+    assert compose["services"]["verify"]["volumes"][1]["read_only"] is True
+    assert compose["services"]["capture"]["volumes"][2]["read_only"] is False
+    assert compose["services"]["verify"]["volumes"][2]["read_only"] is True
+    assert compose["services"]["capture"]["volumes"][3] == compose["services"]["verify"]["volumes"][3]
+
+
+def test_issue10_sanitizer_drops_unallowlisted_paths_and_keeps_actionable_mismatches():
+    assert RUNNER_PATH.is_file()
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    result = module.sanitized_cli_result(1, {
+        "status": "mismatch",
+        "run_id": 42,
+        "schema_version": 1,
+        "sha256": "a" * 64,
+        "mismatches": [{"id": 7, "reason": "sha256_mismatch", "path": "/private/path.jpg"}],
+        "error": "manifest_digest_mismatch",
+        "traceback": "private traceback",
+    })
+
+    assert result == {
+        "exit_code": 1,
+        "status": "mismatch",
+        "run_id": 42,
+        "schema_version": 1,
+        "sha256": "a" * 64,
+        "mismatches": [{"id": 7, "reason": "sha256_mismatch"}],
+        "error": "manifest_digest_mismatch",
+    }
+
+
+def test_issue10_launcher_removes_and_checks_only_its_compose_project():
+    launcher = (ROOT / "tests" / "run_issue10_docker_e2e.ps1").read_text(encoding="utf-8")
+
+    assert "down --remove-orphans --volumes" in launcher
+    assert 'label=com.docker.compose.project=$projectName' in launcher

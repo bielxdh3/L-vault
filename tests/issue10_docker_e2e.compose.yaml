@@ -1,0 +1,96 @@
+services:
+  capture:
+    build:
+      context: ${ISSUE10_JOB_DIR:?ISSUE10_JOB_DIR is required}/build-context
+      dockerfile: Dockerfile
+    image: ${ISSUE10_IMAGE_NAME:?ISSUE10_IMAGE_NAME is required}
+    pull_policy: never
+    command: ["capture"]
+    network_mode: none
+    read_only: true
+    user: "10001:10001"
+    init: true
+    pids_limit: 64
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      ISSUE10_HEAD_SHA: ${ISSUE10_HEAD_SHA:?ISSUE10_HEAD_SHA is required}
+      ISSUE10_RUN_COMMAND: ${ISSUE10_RUN_COMMAND:?ISSUE10_RUN_COMMAND is required}
+      ISSUE10_PROJECT_NAME: ${ISSUE10_PROJECT_NAME:?ISSUE10_PROJECT_NAME is required}
+    volumes:
+      - type: bind
+        source: ${ISSUE10_JOB_DIR:?ISSUE10_JOB_DIR is required}/evidence
+        target: /evidence
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ISSUE10_JOB_DIR:?ISSUE10_JOB_DIR is required}/control
+        target: /control
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ISSUE10_JOB_DIR:?ISSUE10_JOB_DIR is required}/custody
+        target: /custody
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: volume
+        source: issue10_data
+        target: /data
+
+  verify:
+    image: ${ISSUE10_IMAGE_NAME:?ISSUE10_IMAGE_NAME is required}
+    pull_policy: never
+    command: ["verify"]
+    network_mode: none
+    read_only: true
+    user: "10001:10001"
+    init: true
+    pids_limit: 64
+    privileged: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      ISSUE10_HEAD_SHA: ${ISSUE10_HEAD_SHA:?ISSUE10_HEAD_SHA is required}
+      ISSUE10_RUN_COMMAND: ${ISSUE10_RUN_COMMAND:?ISSUE10_RUN_COMMAND is required}
+      ISSUE10_PROJECT_NAME: ${ISSUE10_PROJECT_NAME:?ISSUE10_PROJECT_NAME is required}
+    volumes:
+      - type: bind
+        source: ${ISSUE10_JOB_DIR:?ISSUE10_JOB_DIR is required}/evidence
+        target: /evidence
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ISSUE10_JOB_DIR:?ISSUE10_JOB_DIR is required}/control
+        target: /control
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ISSUE10_JOB_DIR:?ISSUE10_JOB_DIR is required}/custody
+        target: /custody
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: issue10_data
+        target: /data
+
+volumes:
+  issue10_data: {}

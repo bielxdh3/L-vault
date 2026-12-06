@@ -1,0 +1,14 @@
+FROM python:3.12-slim-bookworm
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /app
+COPY pyproject.toml ./pyproject.toml
+COPY src ./src
+RUN python -m pip install --no-cache-dir .
+COPY issue10_docker_e2e.py /app/issue10_docker_e2e.py
+USER 10001:10001
+ENTRYPOINT ["python", "/app/issue10_docker_e2e.py"]
