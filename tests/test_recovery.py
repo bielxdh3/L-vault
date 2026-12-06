@@ -671,6 +671,38 @@ def _seal_restore_drill_manifest(p, *, object_limit=None):
     return run_id, str(seal["sha256"])
 
 
+def test_restore_drill_fails_when_post_copy_verification_fails(tmp_path: Path, monkeypatch):
+    p, _source_files = _restore_drill_vault(tmp_path)
+    monkeypatch.setattr(recovery.tempfile, "tempdir", str(tmp_path))
+
+    def fail_verification(_p, destination, **_kwargs):
+        assert any(path.is_file() for path in destination.rglob("*"))
+        return [{
+            "file_class": "photo",
+            "item_path": "synthetic-photo.jpg",
+            "error": "synthetic post-copy verification mismatch",
+        }]
+
+    monkeypatch.setattr(recovery, "_restore_match_failures", fail_verification)
+
+    result = recovery.run_restore_drill(p.root, sample_size=1, max_bytes=1024, synthetic=True)
+
+    assert result["stages"]["restore"]["status"] == "passed"
+    assert result["stages"]["restore"]["copied"] == result["stages"]["restore"]["selected"] > 0
+    assert result["stages"]["verification"] == {"status": "failed", "checked": 1, "errors": 1}
+    assert result["failures"] == [{
+        "stage": "verification",
+        "file_class": "photo",
+        "item_path": "synthetic-photo.jpg",
+        "error": "synthetic post-copy verification mismatch",
+    }]
+    assert result["status"] == "failed"
+    assert result["stages"]["cleanup"] == {"status": "passed", "temporary_data_removed": True}
+    assert result["evidence"]["persisted"] is True
+    assert recovery.latest_restore_drill(p.root)["status"] == "failed"
+    assert list(tmp_path.glob("localvault-restore-drill-*")) == []
+
+
 def test_real_restore_drill_is_bounded_repeatable_and_cleans_up_synthetic_fixture(tmp_path: Path, monkeypatch):
     assert callable(getattr(recovery, "run_restore_drill", None)), "real restore drill API is missing"
     assert callable(getattr(recovery, "latest_restore_drill", None)), "real restore drill evidence loader is missing"
