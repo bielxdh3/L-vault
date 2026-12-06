@@ -50,6 +50,8 @@ def test_compose_is_offline_and_uses_only_scoped_bind_mounts():
 def test_runner_removes_and_verifies_only_its_compose_resources():
     runner = (HERE / "run-e2e.ps1").read_text(encoding="utf-8").casefold()
     assert "finally" in runner
+    assert "$psnativecommanduseerroractionpreference = $false" in runner
+    assert re.search(r"@compose\s+--progress plain build", runner)
     assert "down --remove-orphans --volumes" in runner
     assert "docker ps" in runner and "com.docker.compose.project" in runner
     assert "docker volume ls" in runner

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -13,7 +14,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(HERE))
 
-from run_e2e import _verify_fixture_backups
+from run_e2e import _assert_private_fixture_mode, _verify_fixture_backups
 
 
 def _write_fixture(root: Path) -> tuple[dict[str, object], bytes]:
@@ -25,7 +26,10 @@ def _write_fixture(root: Path) -> tuple[dict[str, object], bytes]:
     for document in documents:
         file_id = int(str(document["source_ref"]).split(":", 1)[1])
         content = str(document["text"]).encode("utf-8")
-        (root / f"{file_id:02d}.bin").write_bytes(content)
+        backup_path = root / f"{file_id:02d}.bin"
+        backup_path.write_bytes(content)
+        if os.name == "posix":
+            backup_path.chmod(0o600)
         records.append({
             "source_ref": document["source_ref"],
             "filename": document["filename"],
@@ -37,7 +41,10 @@ def _write_fixture(root: Path) -> tuple[dict[str, object], bytes]:
         "provenance": "synthetic test fixture",
         "records": records,
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    (root / "backup-metadata.json").write_bytes(manifest)
+    manifest_path = root / "backup-metadata.json"
+    manifest_path.write_bytes(manifest)
+    if os.name == "posix":
+        manifest_path.chmod(0o600)
     return {"documents": documents, "provenance": "synthetic test fixture"}, manifest
 
 
@@ -60,3 +67,21 @@ def test_backup_fixture_rejects_unusable_bytes(tmp_path: Path):
 
     with pytest.raises(RuntimeError, match="backup fixture does not match its manifest"):
         _verify_fixture_backups(tmp_path, corpus)
+
+
+def test_backup_fixture_rejects_group_or_world_readable_files(tmp_path: Path):
+    if os.name != "posix":
+        pytest.skip("POSIX file permission modes are exercised by the Docker E2E")
+    corpus, _ = _write_fixture(tmp_path)
+    (tmp_path / "02.bin").chmod(0o644)
+
+    with pytest.raises(RuntimeError, match="backup fixture permissions are too broad"):
+        _verify_fixture_backups(tmp_path, corpus)
+
+
+def test_fixture_mode_guard_rejects_group_or_other_access():
+    _assert_private_fixture_mode(0o600)
+
+    for mode in (0o640, 0o604, 0o644):
+        with pytest.raises(RuntimeError, match="backup fixture permissions are too broad"):
+            _assert_private_fixture_mode(mode)

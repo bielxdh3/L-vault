@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $runId = [guid]::NewGuid().ToString('N')
@@ -22,7 +23,7 @@ $remainingVolumes = @()
 $failure = $null
 Push-Location $repoRoot
 try {
-    $buildOutput = & docker @compose build --progress plain 2>&1
+    $buildOutput = & docker @compose --progress plain build 2>&1
     $buildExitCode = $LASTEXITCODE
     $buildOutput | Set-Content -LiteralPath (Join-Path $runRoot 'docker-build.log') -Encoding utf8
     $buildOutput | Write-Output
@@ -47,7 +48,8 @@ try {
         $cleanupOutput = @($_.Exception.Message)
         $cleanupExitCode = -1
     }
-    $cleanupOutput | Set-Content -LiteralPath (Join-Path $runRoot 'docker-teardown.log') -Encoding utf8
+    $cleanupText = @($cleanupOutput) -join [Environment]::NewLine
+    Set-Content -LiteralPath (Join-Path $runRoot 'docker-teardown.log') -Value $cleanupText -Encoding utf8
     $cleanupOutput | Write-Output
 
     try {

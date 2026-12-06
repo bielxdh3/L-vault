@@ -80,10 +80,21 @@ def _backup_snapshot() -> dict[str, object]:
     return snapshot
 
 
+def _assert_private_fixture_mode(mode: int) -> None:
+    if mode & 0o077:
+        raise RuntimeError("backup fixture permissions are too broad")
+
+
 def _verify_fixture_backups(backups: Path, corpus: dict[str, object]) -> dict[str, object]:
+    if backups.is_symlink() or not backups.is_dir():
+        raise RuntimeError("synthetic backup directory is not readable")
+    if os.name == "posix":
+        _assert_private_fixture_mode(stat.S_IMODE(backups.stat(follow_symlinks=False).st_mode))
     manifest_path = backups / "backup-metadata.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise RuntimeError("synthetic backup metadata is not readable")
+    if os.name == "posix":
+        _assert_private_fixture_mode(stat.S_IMODE(manifest_path.stat(follow_symlinks=False).st_mode))
     manifest_bytes = manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict):
@@ -115,6 +126,8 @@ def _verify_fixture_backups(backups: Path, corpus: dict[str, object]) -> dict[st
         backup_path = backups / f"{file_id:02d}.bin"
         if backup_path.is_symlink() or not backup_path.is_file():
             raise RuntimeError("backup fixture does not match its manifest")
+        if os.name == "posix":
+            _assert_private_fixture_mode(stat.S_IMODE(backup_path.stat(follow_symlinks=False).st_mode))
         content = backup_path.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
         if (content != documents[source_ref] or type(record.get("size")) is not int
@@ -203,6 +216,9 @@ def _prepare_fixtures() -> dict[str, object]:
     (ROOT / "db").mkdir(parents=True, exist_ok=True)
     BACKUPS.mkdir(parents=True, exist_ok=True)
     INDEX_DIR.mkdir(parents=True, exist_ok=True)
+    for private_dir in (ROOT / "vault", ROOT / "db", BACKUPS):
+        os.chown(private_dir, OWNER_UID, OWNER_UID)
+        os.chmod(private_dir, 0o700)
     os.chmod(INDEX_DIR, 0o700)
     os.chown(INDEX_DIR, OWNER_UID, OWNER_UID)
 
@@ -217,9 +233,11 @@ def _prepare_fixtures() -> dict[str, object]:
             relative = f"documents/{file_id:02d}-{document['filename']}"
             vault_path = ROOT / "vault" / relative
             vault_path.parent.mkdir(parents=True, exist_ok=True)
+            os.chown(vault_path.parent, OWNER_UID, OWNER_UID)
+            os.chmod(vault_path.parent, 0o700)
             vault_path.write_bytes(content)
-            os.chmod(vault_path.parent, 0o755)
-            os.chmod(vault_path, 0o644)
+            os.chown(vault_path, OWNER_UID, OWNER_UID)
+            os.chmod(vault_path, 0o600)
             digest = hashlib.sha256(content).hexdigest()
             connection.execute(
                 "INSERT INTO files (sha256,path,media_type,mime_type,size,source) VALUES (?,?,?,?,?,?)",
@@ -227,7 +245,8 @@ def _prepare_fixtures() -> dict[str, object]:
             )
             backup_path = BACKUPS / f"{file_id:02d}.bin"
             backup_path.write_bytes(content)
-            os.chmod(backup_path, 0o644)
+            os.chown(backup_path, OWNER_UID, OWNER_UID)
+            os.chmod(backup_path, 0o600)
             records.append({
                 "source_ref": source_ref,
                 "filename": document["filename"],
@@ -237,10 +256,13 @@ def _prepare_fixtures() -> dict[str, object]:
                 "mime_type": "text/markdown",
                 "fixture_source": "synthetic issue-8 corpus",
             })
+    os.chown(database_path, OWNER_UID, OWNER_UID)
+    os.chmod(database_path, 0o600)
     manifest = json.dumps({"schema": 1, "provenance": corpus["provenance"], "records": records},
                           ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     (BACKUPS / "backup-metadata.json").write_bytes(manifest)
-    os.chmod(BACKUPS / "backup-metadata.json", 0o644)
+    os.chown(BACKUPS / "backup-metadata.json", OWNER_UID, OWNER_UID)
+    os.chmod(BACKUPS / "backup-metadata.json", 0o600)
     return _prepare_existing_snapshot()
 
 
