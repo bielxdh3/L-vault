@@ -44,6 +44,14 @@ def test_issue10_image_mountpoint_is_writable_by_the_unprivileged_user():
     assert dockerfile.index("RUN mkdir -p /data && chown 10001:10001 /data") < dockerfile.index("USER 10001:10001")
 
 
+def test_issue10_image_installs_runtime_dependencies_without_building_project_wheel():
+    dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+
+    assert "PYTHONPATH=/app/src:/app" in dockerfile
+    assert "tomllib" in dockerfile
+    assert "pip install --no-cache-dir ." not in dockerfile
+
+
 def test_issue10_offline_fixture_stubs_only_the_gmail_api_adapter():
     assert GMAIL_STUB_PATH.is_file()
     dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
