@@ -80,10 +80,10 @@ acceptance remains a separate native-Windows check.
 
 ## Actual Docker result
 
-Pending the first captured Docker run. The recorded result will include the
-exact command and tested head SHA, Docker and Compose versions, build/run exit
-codes, the unique project cleanup outcome, expected and actual top-k IDs with
-vector/hybrid evidence, backup hashes and read checks before and after index
-operations, and the observed Linux ownership/modes and denied UID. A coordinator
-or independent verifier must rerun the exact published head before issue #8
-E2E is treated as independently reproduced.
+The default Windows host-bind runner was executed on commit `7f38c6a37be7d6575c821f9455fbb66d75fa9556`, after merging current `main` at `ebe2e1e7d47bfe3e4f244dbd9866a555af1f24a0`. Docker Client/Server 29.9.2 and Compose 5.6.1 were used; the image build, scenario, and teardown each exited 0. All four pinned public model files matched `model-manifest.json`, and inference ran offline with `network_mode: none`.
+
+- The four semantic queries returned their expected top-three source sets; result order is not fixed. Corrupt-index recovery and deleted-index rebuild both succeeded.
+- All 12 synthetic backup files and catalog rows remained unchanged across five checkpoints. UID 10001 had access to the index directory (`0700`) and SQLite/WAL/SHM files (`0600`); UID 10002 was denied access to all four paths.
+- Scoped teardown exited 0 and verified zero project containers and volumes. The run used the checked-in read-only host bind for the public model cache.
+
+The later commit `346d0a9a7e5130031745a1ca2a16a1a9be2fcbe7` only removed an extra trailing blank line from `tests/issue8/test_contract.py`; no Docker harness or scenario source changed after the run. The run summary and logs remain in the ignored issue-specific runtime directory on the test machine.
