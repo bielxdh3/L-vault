@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "outcome": "build_did_not_complete",
+  "command": ".\\tests\\run_issue10_docker_e2e.ps1",
+  "head_sha": "df298cf767b11739cdb1d9276bc524254a3e121f",
+  "compose_project": "lvault-issue10-3aeb58322bd9",
+  "data_provenance": "Synthetic-only harness. Build context copied the project package and dedicated E2E runner files; fixture capture never started. No owner vault or production data was accessed.",
+  "environment": {
+    "docker_engine_client_server": "29.9.2",
+    "docker_compose": "v5.6.1"
+  },
+  "capture": {
+    "compose_command": "docker compose --project-name <project> --file tests/issue10_docker_e2e.compose.yaml run --build --rm capture",
+    "duration_before_stop_minutes": 10,
+    "result": "Buildx remained idle without producing the image; no capture container started.",
+    "root_cause": "unconfirmed"
+  },
+  "verification": {
+    "result": "not_started"
+  },
+  "acceptance_scenarios": {
+    "legacy_replica_schema": "not_run",
+    "daily_backup_sealing_with_replica_evidence": "not_run",
+    "replica_freshness_after_actual_verification": "not_run",
+    "incomplete_daily_backup": "not_run",
+    "incomplete_import": "not_run",
+    "incomplete_replica": "not_run"
+  },
+  "teardown": {
+    "command": "docker compose --project-name <project> --file tests/issue10_docker_e2e.compose.yaml down --remove-orphans --volumes",
+    "exit_code": 0,
+    "container_query_exit_code": 0,
+    "remaining_containers": 0,
+    "volume_query_exit_code": 0,
+    "remaining_volumes": 0
+  },
+  "acceptance_status": "blocked_before_fixture_capture; this record is not a passing Docker acceptance run"
+}

@@ -101,6 +101,15 @@ command output are omitted.
 `execution.json` records the
 Compose phase exit codes and the post-teardown container and volume checks.
 
+## Latest recorded local attempt
+
+[`issue-10-docker-e2e-evidence.json`](issue-10-docker-e2e-evidence.json)
+records the local attempt at commit `df298cf`. Buildx did not produce the
+runner image, so neither capture nor verification started. The exact Compose
+project teardown completed and confirmed no remaining containers or volumes.
+This records command provenance and cleanup only; it does not prove any of the
+acceptance scenarios above.
+
 Review the retained capture and verification records together. The independent
 pin itself is not copied into repository evidence. The repository acceptance
 record is a concrete synthetic run and does not satisfy the separate owner

@@ -21,6 +21,12 @@ comment](https://github.com/bielxdh3/L-vault/issues/10#issuecomment-7438402544).
 That comment is historical evidence; the paths and tests above identify the
 implementation exercised by this branch.
 
+PR #80's recorded local Docker attempt is attached as
+[`issue-10-docker-e2e-evidence.json`](issue-10-docker-e2e-evidence.json). It
+stopped before fixture capture and is not a passing acceptance run; schema
+compatibility, replica freshness, and incomplete-operation Docker scenarios
+remain unproven until the bounded harness completes successfully.
+
 ## owner acceptance procedure
 
 Run this procedure against the owner's real vault and a completed daily-backup
