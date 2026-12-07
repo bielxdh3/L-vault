@@ -14,9 +14,14 @@ From this E: worktree in PowerShell:
 ```
 
 Each invocation creates a unique job directory beneath
-`E:\L-vault-issue10-docker-e2e` by default. It keeps generated
+`E:\L-vault-issue10-docker-e2e` by default on Windows. It keeps generated
 fixtures, the independent custody pin, and sanitized evidence there. An
-alternate data root can be passed with `-DataRoot`, and it must remain on E:.
+alternate data root can be passed with `-DataRoot`; on Windows it must remain
+on E:.
+When `-DataRoot` is omitted on a non-Windows host, the launcher uses that
+host's temporary directory. CI runs this E2E on an isolated GitHub-hosted
+Ubuntu runner with its runner temporary directory as the data root; Windows
+continues to require the repository and output root on E:.
 The script copies only `pyproject.toml`, `src/`, and the dedicated runner files
 to the temporary build context; the repository's `.git` directory and unrelated
 files are not sent to Docker.

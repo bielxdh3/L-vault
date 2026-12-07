@@ -150,3 +150,19 @@ def test_issue10_launcher_removes_and_checks_only_its_compose_project():
 
     assert "down --remove-orphans --volumes" in launcher
     assert 'label=com.docker.compose.project=$projectName' in launcher
+
+
+def test_issue10_launcher_supports_hosted_non_windows_temp_storage():
+    launcher = (ROOT / "tests" / "run_issue10_docker_e2e.ps1").read_text(encoding="utf-8")
+
+    assert "GetTempPath()" in launcher
+    assert "$env:OS -eq 'Windows_NT'" in launcher
+
+
+def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert "  issue10-docker-e2e:" in workflow
+    assert "runs-on: ubuntu-latest" in workflow
+    assert "timeout-minutes: 20" in workflow
+    assert './tests/run_issue10_docker_e2e.ps1 -DataRoot "$env:RUNNER_TEMP/lvault-issue10"' in workflow

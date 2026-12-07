@@ -15,6 +15,28 @@ permissions:
   contents: read
 
 jobs:
+  issue10-docker-e2e:
+    name: Issue #10 Docker E2E
+    if: github.event_name == 'push' || github.event.pull_request.head.ref == 'codex/issue10-docker-e2e-20261206'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Run isolated synthetic Docker E2E
+        shell: pwsh
+        run: ./tests/run_issue10_docker_e2e.ps1 -DataRoot "$env:RUNNER_TEMP/lvault-issue10"
+
+      - name: Confirm clean checkout
+        shell: pwsh
+        run: |
+          if (git status --porcelain) {
+            git status --short
+            throw "Validation generated repository changes"
+          }
+
   windows-python:
     name: Windows Python 3.12
     runs-on: windows-latest
