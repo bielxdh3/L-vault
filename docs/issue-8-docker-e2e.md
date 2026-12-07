@@ -7,6 +7,10 @@ archived backup bytes and metadata, and checks Linux access for the index
 owner and a different unprivileged UID. The files and people in the corpus
 are fictional; the harness never opens an owner vault or credentials.
 
+The owner's real-archive relevance check and sanitized aggregate reporting
+procedure are in [Issue #8 private-vault relevance acceptance](issue-8-relevance-acceptance.md).
+The Docker evidence below remains synthetic and does not satisfy that gate.
+
 ## Reproduce
 
 From the repository root in PowerShell, run:
