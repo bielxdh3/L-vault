@@ -33,12 +33,14 @@ needed by the fixture supervisor to set disposable fixture ownership and
 switch UIDs, and enables `no-new-privileges`. The inference adapter uses the
 local ONNX and tokenizer files with the CPU provider; its process has no
 network interface. The generated vault, catalog, backups, and derived index
-live in one Compose project-scoped named volume that is deleted during teardown.
-There is no privileged mode, device, Docker socket mount, or production-service
-dependency. The only host bind mount is the read-only public model cache.
+live in a bounded 256 MiB tmpfs at `/run-data` and disappear with the
+container. This keeps runtime SQLite and fixture I/O off Docker Desktop's
+named-volume path. There is no privileged mode, device, Docker socket mount, or
+production-service dependency. The only host bind mount is the read-only public
+model cache.
 
 The supervisor creates a synthetic vault, SQLite catalog, backup copy, and
-backup metadata manifest. The application rebuilds only
+backup metadata manifest in the disposable tmpfs. The application rebuilds only
 `/run-data/vaultroot/index/semantic/text.sqlite` and its SQLite sidecars. It never
 receives a backup path as its index destination. Before and after each index
 operation, the test reads every generated backup file, checks its bytes against
