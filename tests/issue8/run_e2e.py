@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 
-from localvault import db
+from localvault import db, semantic_archive
 from localvault.config import default_config
 from localvault.semantic_archive import ArchiveChunk, SemanticArchive, _verify_private_storage
 from localvault.semantic_catalog import rebuild_catalog_index, search_semantic_indexes
@@ -198,6 +198,9 @@ def _search_all(options: dict[str, object], *, only_first: bool = False) -> list
 
 def _exercise_rebuild_acceptance(index_dir: Path) -> dict[str, object]:
     index_dir.mkdir(parents=True, exist_ok=True)
+    batch_size = semantic_archive._REBUILD_BATCH_SIZE
+    if batch_size > 64:
+        raise RuntimeError("semantic rebuild batch exceeds the 64-row acceptance bound")
 
     scale_path = index_dir / "scale.sqlite"
     scale_archive = SemanticArchive(scale_path)
@@ -213,10 +216,10 @@ def _exercise_rebuild_acceptance(index_dir: Path) -> dict[str, object]:
     try:
         scale_chunks = [
             *[ArchiveChunk(f"scale:plain:{number}", "chunk:1", f"ordinary archive record {number}")
-              for number in range(256)],
+              for number in range(4096)],
             ArchiveChunk("scale:vector", "chunk:1", "single vector record", embedding=[1.0, 0.0]),
             *[ArchiveChunk(f"scale:tail:{number}", "chunk:1", f"later archive record {number}")
-              for number in range(256)],
+              for number in range(4095)],
         ]
         scale_archive.rebuild(scale_chunks)
     finally:
@@ -227,19 +230,19 @@ def _exercise_rebuild_acceptance(index_dir: Path) -> dict[str, object]:
         vector_dimension = connection.execute(
             "SELECT value FROM archive_state WHERE key='vector_dimension'"
         ).fetchone()[0]
-    if scale_rows != 513 or scan_calls != 0 or vector_dimension != "2":
-        raise RuntimeError("513-row rebuild exceeded its vectorless staging-scan bound")
+    if scale_rows != 8192 or scan_calls != 0 or vector_dimension != "2":
+        raise RuntimeError("8192-row rebuild exceeded its vectorless staging-scan bound")
 
     resume_path = index_dir / "resume.sqlite"
     resume_archive = SemanticArchive(resume_path)
     resume_archive.upsert(ArchiveChunk("existing:1", "chunk:1", "previous complete archive marker"))
     resume_chunks = [
         ArchiveChunk(f"resume:{number}", "chunk:1", f"resumable synthetic record {number}")
-        for number in range(513)
+        for number in range(8192)
     ]
 
     def interrupted_input():
-        yield from resume_chunks[:257]
+        yield from resume_chunks[:batch_size + 1]
         raise RuntimeError("synthetic interruption after one full rebuild batch")
 
     try:
@@ -253,24 +256,26 @@ def _exercise_rebuild_acceptance(index_dir: Path) -> dict[str, object]:
     with sqlite3.connect(resume_path) as connection:
         checkpoint_rows = connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone()[0]
     previous_preserved = [item.source_ref for item in resume_archive.search("previous complete archive marker")] == ["existing:1"]
-    if checkpoint_rows != 256 or not previous_preserved:
+    if checkpoint_rows != batch_size or not previous_preserved:
         raise RuntimeError("interrupted rebuild did not retain one bounded checkpoint and the prior index")
 
     SemanticArchive(resume_path).rebuild(resume_chunks)
     with sqlite3.connect(resume_path) as connection:
         published_rows = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         staging_rows = connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone()[0]
-    if published_rows != 513 or staging_rows != 0:
+    if published_rows != 8192 or staging_rows != 0:
         raise RuntimeError("resumable rebuild did not publish its complete input")
 
     return {
         "scale": {
             "rows": scale_rows,
+            "maximum_rebuild_batch_rows": batch_size,
             "vectorless_staging_scan_calls": scan_calls,
             "vector_dimension": int(vector_dimension),
         },
         "resume": {
             "input_rows": len(resume_chunks),
+            "maximum_rebuild_batch_rows": batch_size,
             "checkpoint_rows_after_interruption": checkpoint_rows,
             "existing_index_preserved_after_interruption": previous_preserved,
             "published_rows_after_resume": published_rows,

@@ -110,15 +110,17 @@ def test_runtime_acceptance_proves_resume_scale_and_independent_media_controls(t
     index_dir.mkdir()
     rebuild_result = rebuild(index_dir)
     assert rebuild_result["scale"] == {
-        "rows": 513,
+        "rows": 8192,
+        "maximum_rebuild_batch_rows": 64,
         "vectorless_staging_scan_calls": 0,
         "vector_dimension": 2,
     }
     assert rebuild_result["resume"] == {
-        "input_rows": 513,
-        "checkpoint_rows_after_interruption": 256,
+        "input_rows": 8192,
+        "maximum_rebuild_batch_rows": 64,
+        "checkpoint_rows_after_interruption": 64,
         "existing_index_preserved_after_interruption": True,
-        "published_rows_after_resume": 513,
+        "published_rows_after_resume": 8192,
         "staging_rows_after_resume": 0,
     }
 

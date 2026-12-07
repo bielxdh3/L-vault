@@ -63,6 +63,27 @@ tokens with their expected source texts and require vector evidence. A fourth
 query deliberately shares terms and requires hybrid evidence. Expected top-k
 source IDs are recorded before inference in `tests/issue8/corpus.json`.
 
+## Extended rebuild and processor acceptance
+
+The same offline container runs an 8,192-row synthetic rebuild with one vector
+between vectorless groups. It records calls to the vectorless staging-scan
+helper and requires zero calls; the actual mixed-vector SQLite rebuild must
+publish all 8,192 rows and retain vector dimension 2.
+
+A second 8,192-row rebuild is interrupted after 65 input records. With the
+current 64-row batch limit, exactly 64 rows must be checkpointed while the
+previous complete index remains searchable. Replaying the identical input
+must publish all 8,192 rows and clear staging. No production batch-size setting
+is changed by the scenario.
+
+Generated image, audio, and unsupported binary fixtures exercise OCR-only and
+transcription-only configurations separately, with semantic embeddings off
+for OCR and enabled for the transcription branch using the pinned local model.
+The extractor processes are deterministic in-container stubs, so this checks
+the processor routing and archive boundary without claiming OCR or speech-model
+quality. Unsupported binary media must report `unsupported` before either
+processor is invoked.
+
 ## Linux permission scope
 
 The scenario runs the application as UID 10001 and checks the effective Linux
