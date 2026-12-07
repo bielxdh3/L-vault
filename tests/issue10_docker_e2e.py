@@ -336,6 +336,15 @@ def mutate_object_without_changing_size(path: Path) -> None:
     path.write_bytes(bytes((original[0] ^ 1,)) + original[1:])
 
 
+def prepare_substitution_copy(source: Path, vault: Path, object_id: int) -> Path:
+    destination = vault / "synthetic-substitution" / f"{object_id}.bin"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise HarnessFailure("synthetic substitution path already exists")
+    shutil.copyfile(source, destination)
+    return destination
+
+
 def verify_and_exercise() -> dict[str, Any]:
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     capture = json.loads((EVIDENCE_DIR / "capture.json").read_text(encoding="utf-8"))
@@ -396,8 +405,9 @@ def verify_and_exercise() -> dict[str, Any]:
     assert_mismatch(removed, first_id, "missing")
 
     reset_vault()
+    substitute_path = prepare_substitution_copy(Path(second_path), VAULT, first_id)
     with sqlite3.connect(VAULT / "db" / "localvault.sqlite") as connection:
-        connection.execute("UPDATE files SET path=? WHERE id=?", (second_path, first_id))
+        connection.execute("UPDATE files SET path=? WHERE id=?", (str(substitute_path), first_id))
     substituted = run_pinned_verification("object_substituted", pin, 1)
     assert_mismatch_one_of(substituted, first_id, {"size_mismatch", "sha256_mismatch"})
 

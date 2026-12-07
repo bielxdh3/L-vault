@@ -144,6 +144,20 @@ def test_issue10_substitution_accepts_any_content_integrity_mismatch():
     )
 
 
+def test_issue10_substitution_copy_uses_a_fresh_synthetic_path(tmp_path):
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    source = tmp_path / "existing-object.bin"
+    source.write_bytes(b"another synthetic object")
+
+    substitute = module.prepare_substitution_copy(source, tmp_path / "vault", 7)
+
+    assert substitute != source
+    assert substitute.is_file()
+    assert substitute.read_bytes() == source.read_bytes()
+
+
 def test_issue10_failed_cli_summary_keeps_expected_exit_and_sanitized_error():
     spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
