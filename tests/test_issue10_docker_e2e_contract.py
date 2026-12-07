@@ -1,8 +1,14 @@
 import importlib.util
+import os
+import queue
+import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 
@@ -222,6 +228,91 @@ def test_issue10_launcher_transfers_only_its_bind_mounts_to_container_user():
     assert "& sudo chown -R '10001:10001' -- $evidenceRoot $controlRoot $custodyRoot" in launcher
     assert "& sudo chown -R $runnerOwner -- $evidenceRoot $controlRoot $custodyRoot" in launcher
     assert launcher.index("chown -R $runnerOwner") > launcher.index("down --remove-orphans --volumes")
+
+
+def test_issue10_launcher_streams_compose_output_before_command_exit(tmp_path):
+    powershell = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+    if not powershell:
+        pytest.skip("PowerShell is required to exercise the Docker launcher")
+
+    bootstrap = tmp_path / "exercise-launcher.ps1"
+    bootstrap.write_text(
+        """function id {
+    if ($args[0] -eq '-u') { Write-Output '1000' } else { Write-Output '1000' }
+    $global:LASTEXITCODE = 0
+}
+function sudo { $global:LASTEXITCODE = 0 }
+function docker {
+    $global:LASTEXITCODE = 0
+    if ($args -contains 'run') {
+        $phase = [string]$args[-1]
+        if ($phase -eq 'capture') {
+            [System.IO.File]::WriteAllText($env:ISSUE10_TEST_MARKER, 'started')
+        }
+        Write-Output ('[buildkit] phase=' + $phase)
+        Start-Sleep -Milliseconds 2000
+        Write-Output ('{"phase":"' + $phase + '","status":"passed"}')
+    }
+}
+$env:OS = 'Linux'
+& $env:ISSUE10_TEST_RUNNER -DataRoot $env:ISSUE10_TEST_DATA
+""",
+        encoding="utf-8",
+    )
+    child_env = os.environ.copy()
+    child_env.update(
+        {
+            "OS": "Linux",
+            "ISSUE10_TEST_RUNNER": str(ROOT / "tests" / "run_issue10_docker_e2e.ps1"),
+            "ISSUE10_TEST_DATA": str(tmp_path / "data"),
+            "ISSUE10_TEST_MARKER": str(tmp_path / "docker-started"),
+        }
+    )
+    process = subprocess.Popen(
+        [powershell, "-NoLogo", "-NoProfile", "-File", str(bootstrap)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=child_env,
+    )
+    observed = queue.Queue()
+    lines = []
+
+    def read_output():
+        for line in process.stdout:
+            line = line.rstrip()
+            if line:
+                lines.append(line)
+                if line.startswith("[buildkit] phase=capture"):
+                    observed.put(line)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    try:
+        marker_path = tmp_path / "docker-started"
+        marker_deadline = time.monotonic() + 10
+        while not marker_path.exists() and process.poll() is None and time.monotonic() < marker_deadline:
+            time.sleep(0.05)
+        assert marker_path.exists(), "The launcher did not invoke the fake Compose command."
+        first_build_line = observed.get(timeout=0.75)
+        assert first_build_line == "[buildkit] phase=capture"
+        exit_code = process.wait(timeout=20)
+    except (queue.Empty, subprocess.TimeoutExpired):
+        process.kill()
+        process.wait(timeout=5)
+        pytest.fail("The launcher did not stream the fake BuildKit line before the command exited.")
+    finally:
+        reader.join(timeout=5)
+
+    output = "\n".join(lines)
+    assert exit_code == 0, output
+    assert "[buildkit] phase=verify" in output
+    capture_logs = list((tmp_path / "data").glob("run-*/evidence/compose-capture.log"))
+    verify_logs = list((tmp_path / "data").glob("run-*/evidence/compose-verify.log"))
+    assert len(capture_logs) == len(verify_logs) == 1
+    assert "[buildkit] phase=capture" in capture_logs[0].read_text(encoding="utf-8")
+    assert "[buildkit] phase=verify" in verify_logs[0].read_text(encoding="utf-8")
 
 
 def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():

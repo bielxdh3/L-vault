@@ -62,6 +62,28 @@ $runnerOwner = $null
 $bindMountOwnershipExit = 0
 $runnerOwnershipRestoreExit = 0
 
+function Invoke-StreamingDockerCommand {
+    param(
+        [string[]]$Arguments,
+        [string]$LogPath
+    )
+    $savedErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        [System.IO.File]::WriteAllText($LogPath, '')
+        $output = @(& docker @Arguments 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            Write-Host $line
+            [System.IO.File]::AppendAllText($LogPath, $line + [Environment]::NewLine)
+            $line
+        })
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorActionPreference
+    }
+    [pscustomobject]@{ Output = @($output); ExitCode = $exitCode }
+}
+
 function Get-PhaseSummary($lines, $phaseName) {
     foreach ($candidate in $lines) {
         $line = "$candidate".Trim()
@@ -91,13 +113,27 @@ try {
         }
     }
     if ($null -eq $runFailure) {
-        $captureOutput = @(& docker compose --project-name $projectName --file $composeFile run --build --rm capture 2>&1)
-        $captureExit = $LASTEXITCODE
+        $captureLogPath = Join-Path $evidenceRoot 'compose-capture.log'
+        Write-Host '[issue10-docker] phase=capture status=started'
+        $captureResult = Invoke-StreamingDockerCommand -Arguments @(
+            'compose', '--progress', 'plain', '--project-name', $projectName, '--file', $composeFile,
+            'run', '--build', '--rm', 'capture'
+        ) -LogPath $captureLogPath
+        $captureOutput = @($captureResult.Output)
+        $captureExit = $captureResult.ExitCode
+        Write-Host ("[issue10-docker] phase=capture status=completed exit_code={0}" -f $captureExit)
         if ($captureExit -ne 0) {
             $runFailure = 'capture_failed'
         } else {
-            $verifyOutput = @(& docker compose --project-name $projectName --file $composeFile run --rm verify 2>&1)
-            $verifyExit = $LASTEXITCODE
+            $verifyLogPath = Join-Path $evidenceRoot 'compose-verify.log'
+            Write-Host '[issue10-docker] phase=verify status=started'
+            $verifyResult = Invoke-StreamingDockerCommand -Arguments @(
+                'compose', '--progress', 'plain', '--project-name', $projectName, '--file', $composeFile,
+                'run', '--rm', 'verify'
+            ) -LogPath $verifyLogPath
+            $verifyOutput = @($verifyResult.Output)
+            $verifyExit = $verifyResult.ExitCode
+            Write-Host ("[issue10-docker] phase=verify status=completed exit_code={0}" -f $verifyExit)
             if ($verifyExit -ne 0) { $runFailure = 'verification_failed' }
         }
     }

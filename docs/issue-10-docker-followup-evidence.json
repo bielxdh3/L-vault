@@ -20,6 +20,30 @@
     "runner_summary_written": false,
     "current_attempt_build_step": "not captured; the launcher buffers Compose output and Ctrl+C ended it before execution.json was written"
   },
+  "instrumented_retry": {
+    "source_head_sha": "6ef7998a216cc1412f5687dd27e980b33b4033cb",
+    "launcher_change_under_test": "Compose output streamed line by line to the console and per-run capture/verify logs; BuildKit progress set to plain.",
+    "launcher_source_state": "working-tree change under test; not included in source_head_sha",
+    "time_limit_minutes": 10,
+    "result": "interrupted_at_ten_minute_cap_before_compose_output",
+    "compose_output_lines_received": 0,
+    "capture_log_bytes": 0,
+    "image_produced": "unconfirmed",
+    "capture_started": "Compose capture command invoked; container start unconfirmed",
+    "verification_started": false,
+    "runner_summary_written": false,
+    "root_cause": "unconfirmed",
+    "acceptance_scenarios": "not_run",
+    "teardown": {
+      "compose_down_invoked": true,
+      "compose_down_exit_code": "unconfirmed; scoped command remained blocked and was stopped",
+      "containers_remaining": 0,
+      "container_check": "separate query scoped to the unique Compose project returned no containers",
+      "volumes_remaining": "unconfirmed",
+      "volume_check": "scoped query remained blocked and was stopped",
+      "verified": false
+    }
+  },
   "prior_build_diagnostics": [
     {
       "commit": "df298cf767b11739cdb1d9276bc524254a3e121f",
