@@ -46,6 +46,28 @@ normal local import path. Source sync is enabled with an empty source list, so
 the backup run has no disabled-source warnings and can be sealed only after
 full verification succeeds.
 
+## Replica and incomplete-operation acceptance
+
+The capture phase creates a schema v2 replica with the real `replica` CLI while
+the destination is not yet configured for freshness reporting. After it is
+configured, `health-check --json` must report replica freshness as unknown
+before `verify`; running the full `verify` command must make it current only
+when the verified manifest digest equals the replica pointer digest.
+
+The fixture then writes a generated schema v1 replica manifest for the
+synthetic catalog into the vault root. A subsequent `daily-backup` must report
+that legacy manifest as verified with schema version 1, continue through
+catalog capture, and seal a daily backup manifest that passes
+`verify-backup-manifest`. This exercises the boundary where replica evidence
+must not short-circuit daily capture and sealing.
+
+The verification phase runs three incomplete-operation cases on disposable
+copies: a catalog hash mismatch makes `daily-backup` warn without increasing
+the sealed-manifest count; a malformed generated Takeout ZIP produces an
+`incomplete` import manifest; and a replica run blocked by a generated low
+space threshold returns `low_space` without publishing a replica manifest.
+The original successful fixture is restored between cases.
+
 ## Evidence produced
 
 The capture container runs `localvault init`, places synthetic Takeout photos,
@@ -72,10 +94,21 @@ The path-free report is saved as
 `<job>\evidence\issue10-docker-e2e.json`; it contains the exact
 relative launcher command, tested Git head, CLI command labels with expected
 and actual exit codes, allowlisted output fields, object IDs and mismatch
-reasons. A failed daily-backup also records only sanitized report error text;
-item paths and raw command output are omitted.
+reasons, schema compatibility, replica freshness before and after verification,
+and outcomes for incomplete backup, import, and replica operations. A failed
+daily-backup also records only sanitized report error text; item paths and raw
+command output are omitted.
 `execution.json` records the
 Compose phase exit codes and the post-teardown container and volume checks.
+
+## Latest recorded local attempt
+
+[`issue-10-docker-e2e-evidence.json`](issue-10-docker-e2e-evidence.json)
+records the local attempt at commit `df298cf`. Buildx did not produce the
+runner image, so neither capture nor verification started. The exact Compose
+project teardown completed and confirmed no remaining containers or volumes.
+This records command provenance and cleanup only; it does not prove any of the
+acceptance scenarios above.
 
 Review the retained capture and verification records together. The independent
 pin itself is not copied into repository evidence. The repository acceptance

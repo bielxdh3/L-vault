@@ -240,3 +240,58 @@ def test_issue10_daily_backup_failure_report_keeps_only_sanitized_errors(tmp_pat
     assert module.daily_backup_report_errors() == [
         "RuntimeError: failed at <path> for <email> token=<redacted>"
     ]
+
+
+def test_issue10_docker_e2e_checks_legacy_replica_sealing_and_verified_freshness():
+    runner = RUNNER_PATH.read_text(encoding="utf-8")
+
+    assert "create_legacy_replica_manifest" in runner
+    assert '"replica-freshness-before-verification"' in runner
+    assert '"replica-freshness-after-verification"' in runner
+    assert '"daily-backup-with-legacy-replica"' in runner
+    assert '"manifest_evidence"' in runner
+
+
+def test_issue10_docker_e2e_checks_incomplete_daily_backup_is_not_sealed():
+    runner = RUNNER_PATH.read_text(encoding="utf-8")
+
+    assert '"incomplete-daily-backup"' in runner
+    assert "backup_manifest_count" in runner
+    assert "daily backup incomplete operation created a manifest" in runner
+
+
+def test_issue10_health_evidence_keeps_only_replica_verification_identity():
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    result = module.sanitized_cli_result(0, {
+        "metrics": {
+            "recovery_freshness": {
+                "sources": {
+                    "replica": {
+                        "status": "current",
+                        "reason": "verified_replica_manifest",
+                        "evidence": {
+                            "manifest_sha256": "a" * 64,
+                            "manifest_verification": {
+                                "status": "verified",
+                                "manifest_sha256": "a" * 64,
+                                "destination": "C:\\private\\replica",
+                            },
+                            "manifest": {"path": "C:\\private\\replica\\manifest.json"},
+                        },
+                    }
+                }
+            }
+        }
+    })
+
+    assert result["replica_freshness"] == {
+        "status": "current",
+        "reason": "verified_replica_manifest",
+        "manifest_sha256": "a" * 64,
+        "verification_status": "verified",
+        "verified_manifest_sha256": "a" * 64,
+    }
+    assert "private" not in repr(result)
