@@ -2,11 +2,24 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 function Invoke-DockerCommand {
-    param([string[]]$Arguments)
+    param(
+        [string[]]$Arguments,
+        [string]$LogPath
+    )
     $savedErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $output = & docker @Arguments 2>&1
+        if ($LogPath) {
+            [System.IO.File]::WriteAllText($LogPath, '')
+        }
+        $output = @(& docker @Arguments 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            Write-Host $line
+            if ($LogPath) {
+                [System.IO.File]::AppendAllText($LogPath, $line + [Environment]::NewLine)
+            }
+            $line
+        })
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $savedErrorActionPreference
@@ -38,20 +51,18 @@ $remainingVolumes = @()
 $failure = $null
 Push-Location $repoRoot
 try {
-    $buildResult = Invoke-DockerCommand -Arguments ($compose + @('--progress', 'plain', 'build'))
+    $buildLogPath = Join-Path $runRoot 'docker-build.log'
+    $buildResult = Invoke-DockerCommand -Arguments ($compose + @('--progress', 'plain', 'build')) -LogPath $buildLogPath
     $buildOutput = @($buildResult.Output)
     $buildExitCode = $buildResult.ExitCode
-    $buildOutput | Set-Content -LiteralPath (Join-Path $runRoot 'docker-build.log') -Encoding utf8
-    $buildOutput | Write-Output
     if ($buildExitCode -ne 0) {
         throw "Docker image build failed with exit code $buildExitCode."
     }
 
-    $runResult = Invoke-DockerCommand -Arguments ($compose + @('run', '--rm', 'semantic-e2e'))
+    $dockerLogPath = Join-Path $runRoot 'docker-output.log'
+    $runResult = Invoke-DockerCommand -Arguments ($compose + @('run', '--rm', 'semantic-e2e')) -LogPath $dockerLogPath
     $dockerOutput = @($runResult.Output)
     $runExitCode = $runResult.ExitCode
-    $dockerOutput | Set-Content -LiteralPath (Join-Path $runRoot 'docker-output.log') -Encoding utf8
-    $dockerOutput | Write-Output
     if ($runExitCode -ne 0) {
         throw "Docker E2E run failed with exit code $runExitCode."
     }
