@@ -33,12 +33,12 @@ needed by the fixture supervisor to set disposable fixture ownership and
 switch UIDs, and enables `no-new-privileges`. The inference adapter uses the
 local ONNX and tokenizer files with the CPU provider; its process has no
 network interface. The generated vault, catalog, backups, and derived index
-live in a bounded 256 MiB tmpfs at `/run-data` with root mode `0755`, preventing
-group and world writes at the mount root. The container removes its temporary
-files when it exits. This keeps runtime SQLite and fixture I/O off Docker
-Desktop's named-volume path. There is no privileged mode, device, Docker socket
-mount, or production-service dependency. The only host bind mount is the
-read-only public model cache.
+live in a bounded 256 MiB tmpfs at `/run-data` with root-owned mode `0711`.
+Non-root UIDs can traverse known child paths but cannot list or create at the
+mount root. The container removes its temporary files when it exits. This
+keeps runtime SQLite and fixture I/O off Docker Desktop's named-volume path.
+There is no privileged mode, device, Docker socket mount, or production-service
+dependency. The only host bind mount is the read-only public model cache.
 
 The supervisor creates a synthetic vault, SQLite catalog, backup copy, and
 backup metadata manifest in the disposable tmpfs. The application rebuilds only
@@ -150,27 +150,53 @@ The image build and scenario both exited 0. The four concept/hybrid queries retu
 
 Scoped teardown exited 0 and verified zero project containers and volumes. The run summary and streamed output remain in the ignored `tests/issue8/.runtime/runs/c83bee767eaa48ba8d7d7393b0cb4bdb/` directory. Private-vault relevance and Windows NTFS ACL behavior remain owner-only checks; this Docker run does not close issue #8.
 
-## Owner run with explicit tmpfs root mode (2026-12-07)
+## Owner run with tmpfs root access checks (2026-12-07)
 
-The command `& .\tests\issue8\run-e2e.ps1` ran from a working tree based on
-`41a22a4e8731c8718f58ef0b93ad50a4c3860a61`. The `/run-data` mode and contract
-assertion from that tree were committed unchanged in `95b18503db1e27dd9f4f532af7a91ab526ad7564`.
-Docker Client/Server was `29.9.2/29.9.2`; Compose was `5.6.1`. The four public
-model files matched the pinned manifest. The image build exited 0 and the
-scenario output was `{"status":"passed"}`.
+The independent probe on merged PR #86 found `/run-data` at Docker's default
+mode `1777`, where UID 10002 could list and create at the tmpfs root. An initial
+`0755` follow-up still allowed root listing, so it was superseded. The final
+configuration and in-container checks are commit
+`ef969d35ce06d69e133dd19e78f49a397ab1ffdb`.
 
-The four semantic queries, corruption/deletion recovery, 8,192-row rebuild and
-resume (64-row maximum batch and checkpoint), independent processor controls,
-and unsupported-media handling passed. All 12 synthetic backup files,
-metadata, and catalog rows were unchanged. UID 10001 retained access to its
-index directory (`0700`) and SQLite/WAL/SHM files (`0600`); UID 10002 was denied
-all four paths. Inference ran offline with no network interface.
+The command `& .\tests\issue8\run-e2e.ps1` ran on that exact HEAD. Docker
+Client/Server was `29.9.2/29.9.2`; Compose was `5.6.1`. The four public model
+files matched the pinned manifest, the image build exited 0, and scenario
+output was `{"status":"passed"}`. The permission evidence reported:
+
+```json
+{
+  "tmpfs_root": {
+    "uid": 0,
+    "mode": "0711",
+    "intended_uid": 10001,
+    "intended_uid_traverse": true,
+    "intended_uid_list": false,
+    "intended_uid_create": false
+  },
+  "denied_uid": 10002,
+  "unprivileged_denied": {
+    "tmpfs_root_list": true,
+    "tmpfs_root_create": true,
+    "semantic": true,
+    "text.sqlite": true,
+    "text.sqlite-wal": true,
+    "text.sqlite-shm": true
+  }
+}
+```
+
+UID 10001 retained access to its index directory (`0700`) and SQLite/WAL/SHM
+files (`0600`). The four semantic queries, corruption/deletion recovery,
+8,192-row rebuild and resume (64-row maximum batch and checkpoint), independent
+processor controls, and unsupported-media handling passed. All 12 synthetic
+backup files, metadata, and catalog rows remained unchanged; inference ran
+offline with no network interface.
 
 The scoped teardown command exited 0. It emitted `No resource found to remove`
 warnings; the runner's post-teardown checks exited 0 and reported zero
 project-labeled containers and volumes. The summary and full streamed output
-remain in the ignored `tests/issue8/.runtime/runs/e066cbedf7a84b3fbf1801cc717b2f99/`
-directory. The run used synthetic fixtures and did not access an owner vault.
-Its permission checks describe the Linux filesystem inside Docker's VM; they
-do not establish Windows NTFS ACL behavior or private-vault relevance. Issue
-#8 remains open pending those owner-only checks and the remaining acceptance.
+remain in the ignored `tests/issue8/.runtime/runs/2250a9f7066a4ed8936a47c2d319c89a/`
+directory. This run used synthetic fixtures and no owner vault. The permission
+evidence applies only to the Linux filesystem inside Docker's VM; it does not
+establish Windows NTFS ACL behavior or private-vault relevance. Issue #8
+remains open pending those owner-only checks and the remaining acceptance.
