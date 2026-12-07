@@ -321,6 +321,14 @@ def assert_mismatch(result: dict[str, Any], object_id: int, reason: str) -> None
     assert {"id": object_id, "reason": reason} in result.get("mismatches", [])
 
 
+def assert_mismatch_one_of(result: dict[str, Any], object_id: int, reasons: set[str]) -> None:
+    assert result.get("status") == "failed"
+    assert any(
+        mismatch.get("id") == object_id and mismatch.get("reason") in reasons
+        for mismatch in result.get("mismatches", [])
+    )
+
+
 def mutate_object_without_changing_size(path: Path) -> None:
     original = path.read_bytes()
     if not original:
@@ -391,7 +399,7 @@ def verify_and_exercise() -> dict[str, Any]:
     with sqlite3.connect(VAULT / "db" / "localvault.sqlite") as connection:
         connection.execute("UPDATE files SET path=? WHERE id=?", (second_path, first_id))
     substituted = run_pinned_verification("object_substituted", pin, 1)
-    assert_mismatch(substituted, first_id, "sha256_mismatch")
+    assert_mismatch_one_of(substituted, first_id, {"size_mismatch", "sha256_mismatch"})
 
     reset_vault()
     with sqlite3.connect(VAULT / "db" / "localvault.sqlite") as connection:

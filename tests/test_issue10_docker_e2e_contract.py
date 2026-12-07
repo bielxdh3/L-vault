@@ -132,6 +132,18 @@ def test_issue10_object_mutation_preserves_size_to_exercise_hash_mismatch(tmp_pa
     assert mutated != original
 
 
+def test_issue10_substitution_accepts_any_content_integrity_mismatch():
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    module.assert_mismatch_one_of(
+        {"status": "failed", "mismatches": [{"id": 7, "reason": "size_mismatch"}]},
+        7,
+        {"size_mismatch", "sha256_mismatch"},
+    )
+
+
 def test_issue10_failed_cli_summary_keeps_expected_exit_and_sanitized_error():
     spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
