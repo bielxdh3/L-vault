@@ -16,8 +16,7 @@ RUN groupadd --gid 10001 lvtest \
     && groupadd --gid 10002 lvdenied \
     && useradd --uid 10002 --gid 10002 --no-create-home lvdenied
 
-COPY tests/issue8/run_e2e.py tests/issue8/embedder.py /opt/issue8/
+COPY --chmod=0555 tests/issue8/run_e2e.py tests/issue8/embedder.py /opt/issue8/
 COPY tests/issue8/corpus.json tests/issue8/model-manifest.json /opt/issue8/
-RUN chmod 0555 /opt/issue8/run_e2e.py /opt/issue8/embedder.py
 
 ENTRYPOINT ["python", "/opt/issue8/run_e2e.py"]

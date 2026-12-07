@@ -108,3 +108,24 @@ The default Windows host-bind runner was executed on commit `7f38c6a37be7d6575c8
 - Scoped teardown exited 0 and verified zero project containers and volumes. The run used the checked-in read-only host bind for the public model cache.
 
 The later commit `346d0a9a7e5130031745a1ca2a16a1a9be2fcbe7` only removed an extra trailing blank line from `tests/issue8/test_contract.py`; no Docker harness or scenario source changed after the run. The run summary and logs remain in the ignored issue-specific runtime directory on the test machine.
+
+## Updated owner acceptance attempt (2026-12-07)
+
+The follow-up command was `& .\tests\issue8\run-e2e.ps1` at HEAD
+`2821a46f38a27433a124973b1d5ebf06b81e3d37`, with the uncommitted Dockerfile
+change from the final `RUN chmod` to `COPY --chmod=0555` present in the build
+context. All four public model files matched `model-manifest.json`. The buffered
+Compose build did not return after approximately two minutes, so it was
+interrupted before the image build result or acceptance scenario was emitted.
+No Docker scenario ran, and the script did not write `docker-build.log` or
+`run-summary.json` for this attempt.
+
+The run's unique Compose project was
+`lvault-issue8-6ea087336c2e4e8ebbcc500486a8a20e`. After interruption, a scoped
+`docker ps -a` label query returned no containers and `docker volume ls` returned
+no volumes. The owner acceptance result for the 8,192-row resume/scale checks,
+the processor-control cases, and unsupported media therefore remains pending
+inside Docker. The full local Python suite passed 777 tests with 6 skipped on
+this worktree; no owner vault, private data, real OCR engine, or transcription
+engine was used. Windows NTFS ACL behavior and owner review of model relevance
+against a private vault remain human-only boundaries.
