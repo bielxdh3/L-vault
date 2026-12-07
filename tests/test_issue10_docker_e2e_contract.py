@@ -148,12 +148,18 @@ def test_issue10_substitution_copy_uses_a_fresh_synthetic_path(tmp_path):
     spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    source = tmp_path / "existing-object.bin"
+    original_parent = tmp_path / "source-root"
+    replacement_parent = tmp_path / "other-source-root"
+    original_parent.mkdir()
+    replacement_parent.mkdir()
+    original_path = original_parent / "original-object.bin"
+    source = replacement_parent / "existing-object.bin"
     source.write_bytes(b"another synthetic object")
 
-    substitute = module.prepare_substitution_copy(source, tmp_path / "vault", 7)
+    substitute = module.prepare_substitution_copy(source, original_path, 7)
 
     assert substitute != source
+    assert substitute.parent == original_parent
     assert substitute.is_file()
     assert substitute.read_bytes() == source.read_bytes()
 
