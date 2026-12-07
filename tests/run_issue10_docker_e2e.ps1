@@ -58,6 +58,9 @@ $remainingVolumes = @()
 $captureOutput = @()
 $verifyOutput = @()
 $runFailure = $null
+$runnerOwner = $null
+$bindMountOwnershipExit = 0
+$runnerOwnershipRestoreExit = 0
 
 function Get-PhaseSummary($lines, $phaseName) {
     foreach ($candidate in $lines) {
@@ -72,14 +75,31 @@ function Get-PhaseSummary($lines, $phaseName) {
 $previousErrorActionPreference = $ErrorActionPreference
 try {
     $ErrorActionPreference = 'Continue'
-    $captureOutput = @(& docker compose --project-name $projectName --file $composeFile run --build --rm capture 2>&1)
-    $captureExit = $LASTEXITCODE
-    if ($captureExit -ne 0) {
-        $runFailure = 'capture_failed'
-    } else {
-        $verifyOutput = @(& docker compose --project-name $projectName --file $composeFile run --rm verify 2>&1)
-        $verifyExit = $LASTEXITCODE
-        if ($verifyExit -ne 0) { $runFailure = 'verification_failed' }
+    if (-not $isWindowsHost) {
+        $runnerUid = (& id -u).Trim()
+        $runnerUidExit = $LASTEXITCODE
+        $runnerGid = (& id -g).Trim()
+        $runnerGidExit = $LASTEXITCODE
+        if ($runnerUidExit -ne 0 -or $runnerGidExit -ne 0 -or $runnerUid -notmatch '^\d+$' -or $runnerGid -notmatch '^\d+$') {
+            $runFailure = 'runner_identity_unavailable'
+            $bindMountOwnershipExit = 1
+        } else {
+            $runnerOwner = '{0}:{1}' -f $runnerUid, $runnerGid
+            & sudo chown -R '10001:10001' -- $evidenceRoot $controlRoot $custodyRoot
+            $bindMountOwnershipExit = $LASTEXITCODE
+            if ($bindMountOwnershipExit -ne 0) { $runFailure = 'bind_mount_ownership_failed' }
+        }
+    }
+    if ($null -eq $runFailure) {
+        $captureOutput = @(& docker compose --project-name $projectName --file $composeFile run --build --rm capture 2>&1)
+        $captureExit = $LASTEXITCODE
+        if ($captureExit -ne 0) {
+            $runFailure = 'capture_failed'
+        } else {
+            $verifyOutput = @(& docker compose --project-name $projectName --file $composeFile run --rm verify 2>&1)
+            $verifyExit = $LASTEXITCODE
+            if ($verifyExit -ne 0) { $runFailure = 'verification_failed' }
+        }
     }
 } catch {
     $runFailure = 'compose_invocation_failed'
@@ -103,12 +123,21 @@ try {
     } catch {
         $volumeCheckExit = 1
     }
+    if ($null -ne $runnerOwner) {
+        try {
+            & sudo chown -R $runnerOwner -- $evidenceRoot $controlRoot $custodyRoot
+            $runnerOwnershipRestoreExit = $LASTEXITCODE
+        } catch {
+            $runnerOwnershipRestoreExit = 1
+        }
+        if ($runnerOwnershipRestoreExit -ne 0 -and $null -eq $runFailure) { $runFailure = 'runner_ownership_restore_failed' }
+    }
     $ErrorActionPreference = $previousErrorActionPreference
     Remove-Item Env:\ISSUE10_JOB_DIR, Env:\ISSUE10_IMAGE_NAME, Env:\ISSUE10_HEAD_SHA, Env:\ISSUE10_RUN_COMMAND, Env:\ISSUE10_PROJECT_NAME -ErrorAction SilentlyContinue
 }
 
 $teardownVerified = $cleanupExit -eq 0 -and $containerCheckExit -eq 0 -and $volumeCheckExit -eq 0 -and $remainingContainers.Count -eq 0 -and $remainingVolumes.Count -eq 0
-$runPassed = $null -eq $runFailure -and $captureExit -eq 0 -and $verifyExit -eq 0
+$runPassed = $null -eq $runFailure -and $captureExit -eq 0 -and $verifyExit -eq 0 -and $bindMountOwnershipExit -eq 0 -and $runnerOwnershipRestoreExit -eq 0
 $overallPassed = $runPassed -and $teardownVerified
 $runExit = if ($overallPassed) { 0 } else { 1 }
 $summary = [ordered]@{
@@ -121,6 +150,8 @@ $summary = [ordered]@{
     capture_output = Get-PhaseSummary $captureOutput 'capture'
     verify_exit_code = $verifyExit
     verify_output = Get-PhaseSummary $verifyOutput 'verify'
+    bind_mount_ownership_exit_code = $bindMountOwnershipExit
+    runner_ownership_restore_exit_code = $runnerOwnershipRestoreExit
     run_failure = $runFailure
     e2e_status = if ($runPassed) { 'passed' } else { 'incomplete' }
     run_status = if ($overallPassed) { 'passed' } else { 'incomplete' }

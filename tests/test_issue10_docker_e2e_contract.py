@@ -161,6 +161,14 @@ def test_issue10_launcher_supports_hosted_non_windows_temp_storage():
     assert "$isWindowsHost =" in launcher
 
 
+def test_issue10_launcher_transfers_only_its_bind_mounts_to_container_user():
+    launcher = (ROOT / "tests" / "run_issue10_docker_e2e.ps1").read_text(encoding="utf-8")
+
+    assert "& sudo chown -R '10001:10001' -- $evidenceRoot $controlRoot $custodyRoot" in launcher
+    assert "& sudo chown -R $runnerOwner -- $evidenceRoot $controlRoot $custodyRoot" in launcher
+    assert launcher.index("chown -R $runnerOwner") > launcher.index("down --remove-orphans --volumes")
+
+
 def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
