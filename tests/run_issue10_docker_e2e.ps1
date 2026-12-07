@@ -3,9 +3,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$isWindows = $env:OS -eq 'Windows_NT'
+$isWindowsHost = $env:OS -eq 'Windows_NT'
 if ([string]::IsNullOrWhiteSpace($DataRoot)) {
-    if ($isWindows) {
+    if ($isWindowsHost) {
         $DataRoot = 'E:\L-vault-issue10-docker-e2e'
     } else {
         $DataRoot = Join-Path ([System.IO.Path]::GetTempPath()) 'L-vault-issue10-docker-e2e'
@@ -14,7 +14,7 @@ if ([string]::IsNullOrWhiteSpace($DataRoot)) {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repoDrive = [System.IO.Path]::GetPathRoot($repoRoot)
 $dataRootPath = [System.IO.Path]::GetFullPath($DataRoot)
-if ($isWindows -and ($repoDrive -ne 'E:\' -or [System.IO.Path]::GetPathRoot($dataRootPath) -ne 'E:\')) {
+if ($isWindowsHost -and ($repoDrive -ne 'E:\' -or [System.IO.Path]::GetPathRoot($dataRootPath) -ne 'E:\')) {
     throw 'The repository and Issue #10 output root must both be on E:.'
 }
 

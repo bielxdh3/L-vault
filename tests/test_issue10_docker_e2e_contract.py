@@ -157,6 +157,7 @@ def test_issue10_launcher_supports_hosted_non_windows_temp_storage():
 
     assert "GetTempPath()" in launcher
     assert "$env:OS -eq 'Windows_NT'" in launcher
+    assert "$isWindowsHost =" in launcher
 
 
 def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():
