@@ -93,4 +93,3 @@ def test_documentation_explains_linux_acl_boundary_and_captures_run_results():
     assert "linux" in docs and "windows" in docs and "acl" in docs
     assert "archived" in docs and "sha-256" in docs
     assert "docker compose" in docs and "actual docker result" in docs
-
