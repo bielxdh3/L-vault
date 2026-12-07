@@ -38,9 +38,9 @@ def test_compose_is_offline_and_uses_only_scoped_bind_mounts():
     assert service.get("privileged", False) is False
     assert service.get("cap_drop") == ["ALL"]
     assert "no-new-privileges:true" in service["security_opt"]
-    assert compose["volumes"] == {"semantic-data": {}}
-    data_volume = next(mount for mount in service["volumes"] if mount["target"] == "/run-data")
-    assert data_volume == {"type": "volume", "source": "semantic-data", "target": "/run-data"}
+    assert "/run-data:rw,noexec,nosuid,size=256m" in service["tmpfs"]
+    assert all(mount.get("target") != "/run-data" for mount in service["volumes"])
+    assert not compose.get("volumes")
     model_mount = next(mount for mount in service["volumes"] if mount["target"] == "/models")
     assert model_mount["type"] == "bind" and model_mount["read_only"] is True
     host_path = (ROOT / model_mount["source"]).resolve()
