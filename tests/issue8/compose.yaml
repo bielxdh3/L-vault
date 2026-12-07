@@ -1,0 +1,34 @@
+services:
+  semantic-e2e:
+    image: lvault-issue8-e2e:python312-model8b3219
+    build:
+      context: .
+      dockerfile: tests/issue8/Dockerfile
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+      OMP_NUM_THREADS: "1"
+    volumes:
+      - type: bind
+        source: tests/issue8/.runtime/model
+        target: /models
+        read_only: true
+      - type: volume
+        source: semantic-data
+        target: /run-data
+
+volumes:
+  semantic-data: {}

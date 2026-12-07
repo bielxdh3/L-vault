@@ -1,0 +1,8 @@
+**
+!pyproject.toml
+!src/
+!src/**
+!tests/
+!tests/issue8/
+!tests/issue8/*.py
+!tests/issue8/*.json

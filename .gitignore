@@ -30,6 +30,9 @@ build/
 dist/
 *.egg-info/
 
+# Public model cache and disposable issue #8 Docker run evidence
+tests/issue8/.runtime/
+
 # OS/editor
 .DS_Store
 Thumbs.db
