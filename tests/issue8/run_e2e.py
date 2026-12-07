@@ -11,8 +11,9 @@ import sys
 
 from localvault import db
 from localvault.config import default_config
-from localvault.semantic_archive import _verify_private_storage
+from localvault.semantic_archive import ArchiveChunk, SemanticArchive, _verify_private_storage
 from localvault.semantic_catalog import rebuild_catalog_index, search_semantic_indexes
+from localvault.semantic_media import MediaProcessingConfig, MediaSource, process_media
 
 
 RUN = Path("/run-data")
@@ -195,6 +196,218 @@ def _search_all(options: dict[str, object], *, only_first: bool = False) -> list
     return evidence
 
 
+def _exercise_rebuild_acceptance(index_dir: Path) -> dict[str, object]:
+    index_dir.mkdir(parents=True, exist_ok=True)
+
+    scale_path = index_dir / "scale.sqlite"
+    scale_archive = SemanticArchive(scale_path)
+    scan_calls = 0
+    clear_unused_dimension = SemanticArchive._clear_unused_dimension
+
+    def count_staging_scans(connection, *, staging: bool = False) -> None:
+        nonlocal scan_calls
+        scan_calls += 1
+        clear_unused_dimension(connection, staging=staging)
+
+    SemanticArchive._clear_unused_dimension = staticmethod(count_staging_scans)
+    try:
+        scale_chunks = [
+            *[ArchiveChunk(f"scale:plain:{number}", "chunk:1", f"ordinary archive record {number}")
+              for number in range(256)],
+            ArchiveChunk("scale:vector", "chunk:1", "single vector record", embedding=[1.0, 0.0]),
+            *[ArchiveChunk(f"scale:tail:{number}", "chunk:1", f"later archive record {number}")
+              for number in range(256)],
+        ]
+        scale_archive.rebuild(scale_chunks)
+    finally:
+        SemanticArchive._clear_unused_dimension = staticmethod(clear_unused_dimension)
+
+    with sqlite3.connect(scale_path) as connection:
+        scale_rows = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        vector_dimension = connection.execute(
+            "SELECT value FROM archive_state WHERE key='vector_dimension'"
+        ).fetchone()[0]
+    if scale_rows != 513 or scan_calls != 0 or vector_dimension != "2":
+        raise RuntimeError("513-row rebuild exceeded its vectorless staging-scan bound")
+
+    resume_path = index_dir / "resume.sqlite"
+    resume_archive = SemanticArchive(resume_path)
+    resume_archive.upsert(ArchiveChunk("existing:1", "chunk:1", "previous complete archive marker"))
+    resume_chunks = [
+        ArchiveChunk(f"resume:{number}", "chunk:1", f"resumable synthetic record {number}")
+        for number in range(513)
+    ]
+
+    def interrupted_input():
+        yield from resume_chunks[:257]
+        raise RuntimeError("synthetic interruption after one full rebuild batch")
+
+    try:
+        resume_archive.rebuild(interrupted_input())
+    except RuntimeError as exc:
+        if str(exc) != "synthetic interruption after one full rebuild batch":
+            raise
+    else:
+        raise RuntimeError("synthetic rebuild input did not interrupt")
+
+    with sqlite3.connect(resume_path) as connection:
+        checkpoint_rows = connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone()[0]
+    previous_preserved = [item.source_ref for item in resume_archive.search("previous complete archive marker")] == ["existing:1"]
+    if checkpoint_rows != 256 or not previous_preserved:
+        raise RuntimeError("interrupted rebuild did not retain one bounded checkpoint and the prior index")
+
+    SemanticArchive(resume_path).rebuild(resume_chunks)
+    with sqlite3.connect(resume_path) as connection:
+        published_rows = connection.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        staging_rows = connection.execute("SELECT COUNT(*) FROM rebuild_chunks").fetchone()[0]
+    if published_rows != 513 or staging_rows != 0:
+        raise RuntimeError("resumable rebuild did not publish its complete input")
+
+    return {
+        "scale": {
+            "rows": scale_rows,
+            "vectorless_staging_scan_calls": scan_calls,
+            "vector_dimension": int(vector_dimension),
+        },
+        "resume": {
+            "input_rows": len(resume_chunks),
+            "checkpoint_rows_after_interruption": checkpoint_rows,
+            "existing_index_preserved_after_interruption": previous_preserved,
+            "published_rows_after_resume": published_rows,
+            "staging_rows_after_resume": staging_rows,
+        },
+    }
+
+
+def _exercise_media_controls(
+    vault_root: Path,
+    index_dir: Path,
+    embedding_executable: Path | None = None,
+    embedding_model: Path | None = None,
+) -> dict[str, object]:
+    media_dir = vault_root / "vault" / "acceptance-media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    index_dir.mkdir(parents=True, exist_ok=True)
+    ocr_engine = index_dir / "synthetic-ocr-engine"
+    transcription_engine = index_dir / "synthetic-transcription-engine"
+    transcription_model = index_dir / "synthetic-transcription-model"
+    for path in (ocr_engine, transcription_engine, transcription_model):
+        path.write_bytes(b"synthetic issue-8 acceptance fixture\n")
+
+    def source(name: str, source_ref: str, content: bytes) -> MediaSource:
+        path = media_dir / name
+        path.write_bytes(content)
+        os.chmod(path, 0o600)
+        return MediaSource(
+            source_ref,
+            path,
+            "synthetic",
+            expected_sha256=hashlib.sha256(content).hexdigest(),
+        )
+
+    photo = source("synthetic-photo.jpg", "synthetic:photo:1", b"synthetic photo fixture\n")
+    audio = source("synthetic-audio.wav", "synthetic:audio:1", b"synthetic audio fixture\n")
+    unsupported = source("synthetic-unknown.bin", "synthetic:unknown:1", b"unsupported fixture\n")
+    runner_calls = 0
+
+    def synthetic_engine(arguments, **options):
+        nonlocal runner_calls
+        runner_calls += 1
+        if Path(arguments[0]) == ocr_engine:
+            options["stdout"].write(b"fictional cold storage label text\n")
+        elif Path(arguments[0]) == transcription_engine:
+            output_dir = Path(arguments[arguments.index("--output_dir") + 1])
+            (output_dir / "media.txt").write_text("fictional spoken recovery note\n", encoding="utf-8")
+        else:
+            raise RuntimeError("unexpected synthetic media engine")
+        return subprocess.CompletedProcess(arguments, 0)
+
+    unsupported_before = runner_calls
+    unsupported_result = process_media(
+        unsupported,
+        vault_root=vault_root,
+        config=MediaProcessingConfig(index_dir=index_dir, ocr_enabled=True, transcription_enabled=True),
+        temporary_root=index_dir,
+        runner=synthetic_engine,
+    )
+    unsupported_engine_invoked = runner_calls != unsupported_before
+    if unsupported_result.status != "unsupported" or unsupported_engine_invoked:
+        raise RuntimeError("unsupported media was not rejected before invoking a processor")
+
+    ocr_config = MediaProcessingConfig(
+        index_dir=index_dir,
+        semantic_enabled=False,
+        ocr_enabled=True,
+        ocr_executable=ocr_engine,
+        transcription_enabled=False,
+    )
+    ocr_result = process_media(
+        photo, vault_root=vault_root, config=ocr_config, temporary_root=index_dir, runner=synthetic_engine
+    )
+    transcription_disabled = process_media(
+        audio, vault_root=vault_root, config=ocr_config, temporary_root=index_dir, runner=synthetic_engine
+    )
+
+    semantic_enabled = embedding_executable is not None and embedding_model is not None
+    transcription_config = MediaProcessingConfig(
+        index_dir=index_dir,
+        semantic_enabled=semantic_enabled,
+        embedding_executable=embedding_executable,
+        embedding_model=embedding_model,
+        ocr_enabled=False,
+        transcription_enabled=True,
+        transcription_executable=transcription_engine,
+        transcription_model=transcription_model,
+    )
+    transcription_result = process_media(
+        audio, vault_root=vault_root, config=transcription_config,
+        temporary_root=index_dir, runner=synthetic_engine,
+    )
+    ocr_disabled = process_media(
+        photo, vault_root=vault_root, config=transcription_config,
+        temporary_root=index_dir, runner=synthetic_engine,
+    )
+    all_disabled = MediaProcessingConfig(index_dir=index_dir)
+    disabled_ocr = process_media(
+        photo, vault_root=vault_root, config=all_disabled, temporary_root=index_dir, runner=synthetic_engine
+    )
+    disabled_transcription = process_media(
+        audio, vault_root=vault_root, config=all_disabled, temporary_root=index_dir, runner=synthetic_engine
+    )
+    if any(item.status != "indexed" for item in (ocr_result, transcription_result)):
+        raise RuntimeError("enabled synthetic processor did not produce an indexed result")
+    if any(item.status != "disabled" for item in (
+        transcription_disabled, ocr_disabled, disabled_ocr, disabled_transcription
+    )):
+        raise RuntimeError("disabled processor ran instead of returning its disabled state")
+    if transcription_result.chunk is None or ocr_result.chunk is None:
+        raise RuntimeError("enabled processor omitted its derived chunk")
+    if semantic_enabled != (transcription_result.chunk.embedding is not None):
+        raise RuntimeError("semantic processing did not follow its independent setting")
+    if ocr_result.chunk.embedding is not None:
+        raise RuntimeError("OCR unexpectedly invoked semantic embedding while semantic processing was disabled")
+
+    return {
+        "ocr_only": {
+            "status": ocr_result.status,
+            "embedding_present": ocr_result.chunk.embedding is not None,
+            "transcription_disabled": transcription_disabled.status,
+        },
+        "transcription_only": {
+            "status": transcription_result.status,
+            "embedding_present": transcription_result.chunk.embedding is not None,
+            "semantic_enabled": semantic_enabled,
+            "ocr_disabled": ocr_disabled.status,
+        },
+        "disabled": {"ocr": disabled_ocr.status, "transcription": disabled_transcription.status},
+        "unsupported": {
+            "status": unsupported_result.status,
+            "reason": unsupported_result.reason,
+            "engine_invoked": unsupported_engine_invoked,
+        },
+    }
+
+
 def _derived_paths() -> list[Path]:
     return [INDEX_PATH, *(Path(f"{INDEX_PATH}{suffix}") for suffix in SIDECARS)]
 
@@ -313,6 +526,10 @@ def _worker() -> int:
     final_queries = _search_all(options)
     after_deletion = _assert_unchanged(baseline, "rebuild after disposable-index deletion")
 
+    rebuild_acceptance = _exercise_rebuild_acceptance(INDEX_DIR)
+    media_acceptance = _exercise_media_controls(ROOT, INDEX_DIR, EMBEDDER, MODEL_PATH)
+    after_acceptance = _assert_unchanged(baseline, "resume, scale, and processor acceptance")
+
     held = sqlite3.connect(INDEX_PATH, timeout=5.0)
     held.execute("PRAGMA journal_mode=WAL")
     held.execute("BEGIN IMMEDIATE")
@@ -333,6 +550,8 @@ def _worker() -> int:
     after_permissions = _assert_unchanged(baseline, "permission probes")
     result = {
         "initial_queries": initial_queries,
+        "rebuild_acceptance": rebuild_acceptance,
+        "media_acceptance": media_acceptance,
         "corruption": {"sha256": corrupt_digest, "removed_derived_paths": removed_corrupt,
                        "rebuild_published": recovered.published, "query_after_rebuild": recovered_query},
         "deletion": {"removed_derived_paths": removed_deleted, "rebuild_published": deleted_rebuild.published},
@@ -346,12 +565,14 @@ def _worker() -> int:
                 "after_initial_indexing": after_initial["backup_validation"],
                 "after_corruption_recovery": after_corruption["backup_validation"],
                 "after_deletion_recovery": after_deletion["backup_validation"],
+                "after_resume_scale_processor_acceptance": after_acceptance["backup_validation"],
                 "after_permission_probes": after_permissions["backup_validation"],
             },
             "backup_bytes_and_metadata_unchanged": baseline["backup"] == after_permissions["backup"],
             "catalog_rows_unchanged": baseline["catalog"] == after_permissions["catalog"],
             "verified_checkpoints": ["before indexing", "after initial indexing", "after corruption recovery",
-                                     "after deletion recovery", "after permission probes"],
+                                     "after deletion recovery", "after resume/scale/processor acceptance",
+                                     "after permission probes"],
         },
     }
     print(json.dumps({"event": "scenario-result", "result": result}, separators=(",", ":")), flush=True)

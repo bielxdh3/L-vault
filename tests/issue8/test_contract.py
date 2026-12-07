@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import runpy
 
 import yaml
 
@@ -93,3 +94,46 @@ def test_documentation_explains_linux_acl_boundary_and_captures_run_results():
     assert "linux" in docs and "windows" in docs and "acl" in docs
     assert "archived" in docs and "sha-256" in docs
     assert "docker compose" in docs and "actual docker result" in docs
+
+
+def test_runtime_acceptance_proves_resume_scale_and_independent_media_controls(tmp_path, monkeypatch):
+    from localvault import semantic_archive
+
+    monkeypatch.setattr(semantic_archive, "_verify_private_storage", lambda path, create=False: None)
+    runner = runpy.run_path(str(HERE / "run_e2e.py"))
+    rebuild = runner.get("_exercise_rebuild_acceptance")
+    media = runner.get("_exercise_media_controls")
+    assert callable(rebuild), "Docker scenario must execute rebuild acceptance"
+    assert callable(media), "Docker scenario must execute media-control acceptance"
+
+    index_dir = tmp_path / "index"
+    index_dir.mkdir()
+    rebuild_result = rebuild(index_dir)
+    assert rebuild_result["scale"] == {
+        "rows": 513,
+        "vectorless_staging_scan_calls": 0,
+        "vector_dimension": 2,
+    }
+    assert rebuild_result["resume"] == {
+        "input_rows": 513,
+        "checkpoint_rows_after_interruption": 256,
+        "existing_index_preserved_after_interruption": True,
+        "published_rows_after_resume": 513,
+        "staging_rows_after_resume": 0,
+    }
+
+    vault_root = tmp_path / "vaultroot"
+    (vault_root / "vault").mkdir(parents=True)
+    media_result = media(vault_root, index_dir)
+    assert media_result["ocr_only"]["status"] == "indexed"
+    assert media_result["ocr_only"]["embedding_present"] is False
+    assert media_result["ocr_only"]["transcription_disabled"] == "disabled"
+    assert media_result["transcription_only"]["status"] == "indexed"
+    assert media_result["transcription_only"]["embedding_present"] is False
+    assert media_result["transcription_only"]["ocr_disabled"] == "disabled"
+    assert media_result["disabled"] == {"ocr": "disabled", "transcription": "disabled"}
+    assert media_result["unsupported"] == {
+        "status": "unsupported",
+        "reason": "unsupported_media_type",
+        "engine_invoked": False,
+    }
