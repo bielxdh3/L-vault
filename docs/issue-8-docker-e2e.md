@@ -136,3 +136,15 @@ project volumes. No owner vault, private data, credentials, real OCR engine, or
 transcription engine was used. Docker acceptance of the 8,192-row scale/resume,
 independent processor controls, and unsupported-media cases remains pending;
 private-vault relevance and Windows NTFS ACL review remain owner-only checks.
+
+## Independent verifier run after runtime I/O isolation (2026-12-07)
+
+The one follow-up run used the working tree based on `fb914d58b29614f7117c4c98b4909281c8ec48b8` (main after PRs #82 and #84). Its tracked change was committed unchanged immediately afterward as `37e27d88d13bb6d3273282a06cb9fe7ee7ae830c`; the runner summary therefore records the base SHA. The command was `& .\tests\issue8\run-e2e.ps1`, using Docker Client/Server 29.9.2 and Compose 5.6.1.
+
+Before the Docker run, `python -m pytest tests/issue8/test_contract.py -q` with `PYTHONPATH=src` passed all 8 contract tests, and `git diff --check` passed.
+
+All four assets from the pinned public model revision matched their manifest SHA-256 values, so the existing cache was used without another Hugging Face fetch. The run used generated synthetic fixtures only, with offline inference, a read-only model bind, and the new bounded `/run-data` tmpfs; it used no owner vault, credentials, ports, or production resources.
+
+The image build and scenario both exited 0. The four concept/hybrid queries returned their expected source sets; corruption and deletion recovery succeeded. The 8,192-row rebuild and resume passed with a 64-row maximum batch, a 64-row interruption checkpoint, preservation of the previous index, and no remaining staging rows. Independent OCR/transcription controls and unsupported-media handling passed. The 12 synthetic backup files, metadata, and catalog rows remained unchanged, and the Linux permission probe denied UID 10002 access to the index paths.
+
+Scoped teardown exited 0 and verified zero project containers and volumes. The run summary and streamed output remain in the ignored `tests/issue8/.runtime/runs/c83bee767eaa48ba8d7d7393b0cb4bdb/` directory. Private-vault relevance and Windows NTFS ACL behavior remain owner-only checks; this Docker run does not close issue #8.
