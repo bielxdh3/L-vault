@@ -89,6 +89,10 @@ def run_cli(label: str, args: list[str], *, expected_exit: int, json_output: boo
         "exit_code": completed.returncode,
         "sanitized_output": sanitized_cli_result(completed.returncode, payload) if json_output else sanitized_text_output(completed.stdout),
     }
+    if label == "daily-backup" and completed.returncode != expected_exit:
+        report_errors = daily_backup_report_errors()
+        if report_errors:
+            summary["report_errors"] = report_errors
     sanitized_stderr = sanitized_error_text(completed.stderr)
     if sanitized_stderr is not None:
         summary["sanitized_stderr"] = sanitized_stderr
@@ -152,6 +156,28 @@ def sanitized_error_text(output: str) -> str | None:
         useful,
     )
     return re.sub(r"\s+", " ", useful)[:240]
+
+
+def daily_backup_report_errors() -> list[str]:
+    report_paths = sorted((VAULT / "reports").glob("*_localvault_daily_backup.json"), reverse=True)
+    for report_path in report_paths[:1]:
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        errors = report.get("errors") if isinstance(report, dict) else None
+        if not isinstance(errors, list):
+            continue
+        sanitized = [
+            message
+            for item in errors[:5]
+            if isinstance(item, dict)
+            and isinstance(item.get("error"), str)
+            and (message := sanitized_error_text(item["error"])) is not None
+        ]
+        if sanitized:
+            return sanitized
+    return []
 
 
 def create_corpus() -> Path:

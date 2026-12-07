@@ -72,8 +72,8 @@ The path-free report is saved as
 `<job>\evidence\issue10-docker-e2e.json`; it contains the exact
 relative launcher command, tested Git head, CLI command labels with expected
 and actual exit codes, allowlisted output fields, object IDs and mismatch
-reasons, and no raw command arguments, command output, object names, or host
-paths.
+reasons. A failed daily-backup also records only sanitized report error text;
+item paths and raw command output are omitted.
 `execution.json` records the
 Compose phase exit codes and the post-teardown container and volume checks.
 

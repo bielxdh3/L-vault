@@ -167,3 +167,20 @@ def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():
     assert "runs-on: ubuntu-latest" in workflow
     assert "timeout-minutes: 20" in workflow
     assert './tests/run_issue10_docker_e2e.ps1 -DataRoot "$env:RUNNER_TEMP/lvault-issue10"' in workflow
+
+
+def test_issue10_daily_backup_failure_report_keeps_only_sanitized_errors(tmp_path):
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.VAULT = tmp_path
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "run_localvault_daily_backup.json").write_text(
+        '{"errors":[{"item_path":"/data/vault/private.zip",'
+        '"error":"RuntimeError: failed at /data/vault/private.zip for owner@example.invalid token=abc123"}]}'
+    )
+
+    assert module.daily_backup_report_errors() == [
+        "RuntimeError: failed at <path> for <email> token=<redacted>"
+    ]
