@@ -17,7 +17,7 @@ permissions:
 jobs:
   issue10-docker-e2e:
     name: Issue #10 Docker E2E
-    if: github.event_name == 'push' || github.event.pull_request.head.ref == 'codex/issue10-docker-e2e-20261206'
+    if: github.event_name == 'push' || github.event.pull_request.head.ref == 'codex/issue10-docker-e2e-20261206' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'codex/issue10-docker-followup-20261207')
     runs-on: ubuntu-latest
     timeout-minutes: 20
 

@@ -324,6 +324,19 @@ def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():
     assert './tests/run_issue10_docker_e2e.ps1 -DataRoot "$env:RUNNER_TEMP/lvault-issue10"' in workflow
 
 
+def test_issue10_docker_e2e_branch_gate_requires_same_repo():
+    workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+
+    assert workflow["jobs"]["issue10-docker-e2e"]["if"] == (
+        "github.event_name == 'push' || "
+        "github.event.pull_request.head.ref == 'codex/issue10-docker-e2e-20261206' || "
+        "(github.event.pull_request.head.repo.full_name == github.repository && "
+        "github.event.pull_request.head.ref == 'codex/issue10-docker-followup-20261207')"
+    )
+
+
 def test_issue10_daily_backup_failure_report_keeps_only_sanitized_errors(tmp_path):
     spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
