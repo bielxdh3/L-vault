@@ -110,6 +110,18 @@ project teardown completed and confirmed no remaining containers or volumes.
 This records command provenance and cleanup only; it does not prove any of the
 acceptance scenarios above.
 
+## Post-merge follow-up attempt (2026-12-07)
+
+The follow-up image avoids building the local project wheel because a retained
+BuildKit log stopped at the setuptools wheel-build step. One bounded run at
+commit `3fa7596f3acedc603237d76e69454e5ea6e98c60` was interrupted after ten
+minutes before capture; the launcher did not write its execution summary, so
+the requested scenarios remain unproven. The sanitized run record and retained
+prior Docker output are in
+[`issue-10-docker-followup-evidence.json`](issue-10-docker-followup-evidence.json).
+Issue #10 remains open; the independent custody pin and real-vault owner
+confirmation remain separate.
+
 Review the retained capture and verification records together. The independent
 pin itself is not copied into repository evidence. The repository acceptance
 record is a concrete synthetic run and does not satisfy the separate owner
