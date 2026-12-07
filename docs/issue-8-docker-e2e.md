@@ -108,3 +108,29 @@ The default Windows host-bind runner was executed on commit `7f38c6a37be7d6575c8
 - Scoped teardown exited 0 and verified zero project containers and volumes. The run used the checked-in read-only host bind for the public model cache.
 
 The later commit `346d0a9a7e5130031745a1ca2a16a1a9be2fcbe7` only removed an extra trailing blank line from `tests/issue8/test_contract.py`; no Docker harness or scenario source changed after the run. The run summary and logs remain in the ignored issue-specific runtime directory on the test machine.
+
+## Owner follow-up after PR #79 (2026-12-07)
+
+The follow-up command was `& .\tests\issue8\run-e2e.ps1` at main
+`46bad47790d0e739ed830c0a897b88f59f9d8ee6`. The runner now streams Docker
+output to the console and appends it to the build/scenario log as each line is
+received, so a later Buildx wait can be located without waiting for process
+exit. The inspected but unmerged `eb80b8f80f6e041dafbb94d11304c8e03eea0ace`
+`COPY --chmod=0555` change was not needed for the failure observed here: this
+attempt stopped before Docker was invoked.
+
+The checked-in model manifest pins
+`sentence-transformers/all-MiniLM-L6-v2` revision
+`8b3219a92973c328a8e22fadcfa821b5dc75636a`. The downloaded `model.onnx` and
+`tokenizer.json` matched their manifest SHA-256 values. The subsequent request
+for `tokenizer_config.json` returned `Internal Error - We're working hard to
+fix this as soon as possible!`; the runner exited before Docker version
+collection, image build, or scenario execution. No Buildx or 8,192-row resume
+result was produced by this attempt.
+
+The failed fetch created no Compose resources. A query scoped to run
+`f92d00175a8a4631b89de7c86f965892` verified zero project containers and zero
+project volumes. No owner vault, private data, credentials, real OCR engine, or
+transcription engine was used. Docker acceptance of the 8,192-row scale/resume,
+independent processor controls, and unsupported-media cases remains pending;
+private-vault relevance and Windows NTFS ACL review remain owner-only checks.
