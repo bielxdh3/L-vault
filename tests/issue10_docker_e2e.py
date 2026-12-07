@@ -321,6 +321,13 @@ def assert_mismatch(result: dict[str, Any], object_id: int, reason: str) -> None
     assert {"id": object_id, "reason": reason} in result.get("mismatches", [])
 
 
+def mutate_object_without_changing_size(path: Path) -> None:
+    original = path.read_bytes()
+    if not original:
+        raise AssertionError("cannot tamper with an empty synthetic object")
+    path.write_bytes(bytes((original[0] ^ 1,)) + original[1:])
+
+
 def verify_and_exercise() -> dict[str, Any]:
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     capture = json.loads((EVIDENCE_DIR / "capture.json").read_text(encoding="utf-8"))
@@ -371,7 +378,7 @@ def verify_and_exercise() -> dict[str, Any]:
 
     reset_vault()
     target = Path(first_path)
-    target.write_bytes(target.read_bytes() + b"\nsynthetic modification\n")
+    mutate_object_without_changing_size(target)
     modified = run_pinned_verification("object_modified", pin, 1)
     assert_mismatch(modified, first_id, "sha256_mismatch")
 

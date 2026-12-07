@@ -117,6 +117,21 @@ def test_issue10_failure_output_redacts_paths_addresses_and_secrets():
     assert result == "RuntimeError: backup failed at <path> for <email> token=<redacted>"
 
 
+def test_issue10_object_mutation_preserves_size_to_exercise_hash_mismatch(tmp_path):
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    target = tmp_path / "synthetic-object.bin"
+    original = b"synthetic object for same-size tampering"
+    target.write_bytes(original)
+
+    module.mutate_object_without_changing_size(target)
+
+    mutated = target.read_bytes()
+    assert len(mutated) == len(original)
+    assert mutated != original
+
+
 def test_issue10_failed_cli_summary_keeps_expected_exit_and_sanitized_error():
     spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
