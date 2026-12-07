@@ -207,6 +207,29 @@ def test_issue10_failed_cli_summary_keeps_expected_exit_and_sanitized_error():
     }]
 
 
+def test_issue10_cli_text_result_returns_its_sanitized_output():
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.COMMANDS.clear()
+    completed = subprocess.CompletedProcess(
+        args=["python", "-m", "localvault"],
+        returncode=0,
+        stdout="Status: warning\nFailed: 1\n",
+        stderr="",
+    )
+
+    with patch.object(module.subprocess, "run", return_value=completed):
+        result = module.run_cli(
+            "incomplete-daily-backup",
+            ["daily-backup", "--root", "/data/vault"],
+            expected_exit=0,
+            json_output=False,
+        )
+
+    assert result["sanitized_output"] == {"status": "warning", "failed": 1}
+
+
 def test_issue10_launcher_removes_and_checks_only_its_compose_project():
     launcher = (ROOT / "tests" / "run_issue10_docker_e2e.ps1").read_text(encoding="utf-8")
 
