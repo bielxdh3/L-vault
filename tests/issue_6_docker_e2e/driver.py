@@ -259,7 +259,7 @@ def main() -> None:
                     "status": drill["status"],
                     "run_id": drill["evidence"]["run_id"],
                     "persisted": True,
-                    "backup_manifest": "verified",
+                    "backup_manifest": drill["evidence"]["backup_manifest"]["status"],
                     "selected_count": selected_count,
                     "copied_count": copied_count,
                     "verified_count": verified_count,

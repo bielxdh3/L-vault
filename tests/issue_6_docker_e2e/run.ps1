@@ -8,7 +8,11 @@ function Invoke-CapturedNative {
     $priorPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $capturedOutput = @(& $Command 2>&1 | ForEach-Object { [string]$_ })
+        $capturedOutput = @(& $Command 2>&1 | ForEach-Object {
+            $line = [string]$_
+            Write-Host $line
+            $line
+        })
         $capturedExitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $priorPreference
@@ -44,7 +48,7 @@ foreach ($name in @('LV6_E2E_CONTEXT', 'LV6_E2E_SOURCE', 'LV6_E2E_IMAGE', 'LOCAL
 }
 $commands = [ordered]@{
     host = '.\tests\issue_6_docker_e2e\run.ps1'
-    build = "docker compose --project-name $project --file compose.yaml build --quiet"
+    build = "docker compose --progress plain --project-name $project --file compose.yaml build"
     run = "docker compose --project-name $project --file compose.yaml run --rm --no-deps issue6-e2e"
     down = "docker compose --project-name $project --file compose.yaml down --remove-orphans --rmi local --volumes"
     inspect_containers = "docker ps --quiet --all --filter label=com.docker.compose.project=$project"
@@ -109,7 +113,7 @@ try {
 
     Push-Location $testRoot
     try {
-        $buildResult = Invoke-CapturedNative { & docker compose --project-name $project --file compose.yaml build --quiet }
+        $buildResult = Invoke-CapturedNative { & docker compose --progress plain --project-name $project --file compose.yaml build }
         $buildOutput = @($buildResult.Output)
         $buildExit = $buildResult.ExitCode
         if ($buildExit -ne 0) { throw 'Docker Compose image build failed.' }
