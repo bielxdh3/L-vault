@@ -128,7 +128,7 @@ try {
         $createdVolumeResult = Invoke-CapturedNative { & docker volume ls --quiet --filter "label=com.docker.compose.project=$project" }
         $createdVolumes = @($createdVolumeResult.Output | Where-Object { [string]$_ -match '\S' })
         $createdVolumeInspectExit = $createdVolumeResult.ExitCode
-        if ($createdVolumeInspectExit -ne 0 -or $createdVolumes.Count -ne 1) { throw 'Expected one disposable volume in the isolated Compose project.' }
+        if ($createdVolumeInspectExit -ne 0 -or $createdVolumes.Count -ne 0) { throw 'Expected no Docker volumes for the bounded tmpfs workspace.' }
 
         $afterFingerprintResult = Invoke-CapturedNative { & python $fixtureHelper --fingerprint $sourceRoot }
         $afterFingerprint = ($afterFingerprintResult.Output -join "`n").Trim()
