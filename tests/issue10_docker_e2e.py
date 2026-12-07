@@ -23,6 +23,8 @@ import yaml
 EVIDENCE_DIR = Path("/evidence")
 VAULT = Path("/data/vault")
 GOLDEN = Path("/control/pristine-vault")
+REPLICA = Path("/data/replica")
+INCOMPLETE_REPLICA = Path("/data/replica-incomplete")
 CUSTODY_PIN = Path("/custody/issue10-independent-pin.json")
 PIN_FIELDS = ("run_id", "schema_version", "sha256")
 HEAD_SHA = os.environ.get("ISSUE10_HEAD_SHA", "")
@@ -64,7 +66,30 @@ def sanitized_cli_result(exit_code: int, payload: dict[str, Any]) -> dict[str, A
             for failure in payload["failures"]
             if isinstance(failure, dict)
         ]
+    replica_freshness = sanitized_replica_freshness(payload)
+    if replica_freshness is not None:
+        result["replica_freshness"] = replica_freshness
     return result
+
+
+def sanitized_replica_freshness(payload: dict[str, Any]) -> dict[str, Any] | None:
+    metrics = payload.get("metrics")
+    freshness = metrics.get("recovery_freshness") if isinstance(metrics, dict) else None
+    sources = freshness.get("sources") if isinstance(freshness, dict) else None
+    source = sources.get("replica") if isinstance(sources, dict) else None
+    if not isinstance(source, dict):
+        return None
+    evidence = source.get("evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    verification = evidence.get("manifest_verification")
+    verification = verification if isinstance(verification, dict) else {}
+    return {
+        "status": source.get("status"),
+        "reason": source.get("reason"),
+        "manifest_sha256": evidence.get("manifest_sha256"),
+        "verification_status": verification.get("status"),
+        "verified_manifest_sha256": verification.get("manifest_sha256"),
+    }
 
 
 def run_cli(label: str, args: list[str], *, expected_exit: int, json_output: bool) -> dict[str, Any]:
@@ -180,6 +205,80 @@ def daily_backup_report_errors() -> list[str]:
     return []
 
 
+def daily_backup_report_summary() -> dict[str, Any]:
+    report_paths = sorted((VAULT / "reports").glob("*_localvault_daily_backup.json"), reverse=True)
+    for report_path in report_paths:
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(report, dict):
+            continue
+        evidence = report.get("manifest_evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        return {
+            "status": report.get("status"),
+            "run_id": report.get("run_id"),
+            "manifest_evidence": {
+                key: evidence[key]
+                for key in ("status", "schema_version", "manifest_sha256", "checked_count")
+                if key in evidence
+            },
+        }
+    raise HarnessFailure("daily backup report is missing")
+
+
+def backup_manifest_count() -> int:
+    with sqlite3.connect(VAULT / "db" / "localvault.sqlite") as connection:
+        return int(connection.execute("SELECT COUNT(*) FROM backup_manifests").fetchone()[0])
+
+
+def create_legacy_replica_manifest() -> int:
+    with sqlite3.connect(VAULT / "db" / "localvault.sqlite") as connection:
+        rows = connection.execute("SELECT path,size,sha256 FROM files ORDER BY id").fetchall()
+    items = [
+        {
+            "path": Path(str(raw_path)).relative_to(VAULT).as_posix(),
+            "size": int(size),
+            "sha256": str(digest),
+        }
+        for raw_path, size, digest in rows
+    ]
+    pointer = {
+        "schema": 1,
+        "status": "completed",
+        "source": "vault",
+        "stale": False,
+        "incomplete": False,
+        "items": items,
+        "errors": [],
+        "manifest": ".localvault_replica_manifest.json",
+    }
+    (VAULT / ".localvault_replica_manifest.json").write_text(
+        json.dumps(pointer, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    return len(items)
+
+
+def latest_import_manifest_summary() -> dict[str, Any]:
+    with sqlite3.connect(VAULT / "db" / "localvault.sqlite") as connection:
+        row = connection.execute(
+            "SELECT payload FROM import_manifests ORDER BY run_id DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        raise HarnessFailure("incomplete import manifest is missing")
+    payload = json.loads(str(row[0]))
+    counts = payload.get("counts") if isinstance(payload, dict) else None
+    counts = counts if isinstance(counts, dict) else {}
+    return {
+        "status": payload.get("status"),
+        "run_status": payload.get("run_status"),
+        "captured_objects": counts.get("captured_objects"),
+        "failed_items": counts.get("failed_items"),
+    }
+
+
 def create_corpus() -> Path:
     takeout = VAULT / "inbox" / "google_takeout" / "synthetic-takeout.zip"
     takeout.parent.mkdir(parents=True, exist_ok=True)
@@ -268,6 +367,79 @@ def initialize_and_capture() -> dict[str, Any]:
         object_count = connection.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     assert object_count >= 3
 
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    replica_options = config.setdefault("replica", {})
+    replica_options.pop("destination", None)
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    replica = run_cli(
+        "create-replica-v2",
+        ["replica", "--root", str(VAULT), "--destination", str(REPLICA)],
+        expected_exit=0,
+        json_output=True,
+    )
+    replica_manifest = replica.get("manifest")
+    assert replica.get("status") == "completed"
+    assert isinstance(replica_manifest, dict) and replica_manifest.get("schema_version") == 2
+    replica_digest = replica_manifest.get("sha256")
+    assert isinstance(replica_digest, str) and len(replica_digest) == 64
+
+    replica_options["destination"] = str(REPLICA)
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    before_verification = run_cli(
+        "replica-freshness-before-verification",
+        ["health-check", "--root", str(VAULT), "--json"],
+        expected_exit=0,
+        json_output=True,
+    )
+    before_freshness = sanitized_replica_freshness(before_verification)
+    assert before_freshness is not None
+    assert before_freshness["status"] == "unknown"
+    assert before_freshness["reason"] == "replica_manifest_verification_missing"
+    assert before_freshness["manifest_sha256"] == replica_digest
+
+    run_cli(
+        "verify-replica-manifest",
+        ["verify", "--root", str(VAULT)],
+        expected_exit=0,
+        json_output=False,
+    )
+    after_verification = run_cli(
+        "replica-freshness-after-verification",
+        ["health-check", "--root", str(VAULT), "--json"],
+        expected_exit=0,
+        json_output=True,
+    )
+    after_freshness = sanitized_replica_freshness(after_verification)
+    assert after_freshness is not None
+    assert after_freshness["status"] == "current"
+    assert after_freshness["verification_status"] == "verified"
+    assert after_freshness["manifest_sha256"] == replica_digest
+    assert after_freshness["verified_manifest_sha256"] == replica_digest
+
+    legacy_object_count = create_legacy_replica_manifest()
+    manifest_count_before = backup_manifest_count()
+    run_cli(
+        "daily-backup-with-legacy-replica",
+        ["daily-backup", "--root", str(VAULT)],
+        expected_exit=0,
+        json_output=False,
+    )
+    daily_report = daily_backup_report_summary()
+    assert daily_report["status"] == "ok"
+    legacy_evidence = daily_report["manifest_evidence"]
+    assert legacy_evidence["status"] == "verified"
+    assert legacy_evidence["schema_version"] == 1
+    assert legacy_evidence["checked_count"] == legacy_object_count
+    assert backup_manifest_count() == manifest_count_before + 1
+    latest_backup = run_cli(
+        "verify-backup-manifest-with-legacy-replica",
+        ["verify-backup-manifest", "--root", str(VAULT), str(daily_report["run_id"])],
+        expected_exit=0,
+        json_output=True,
+    )
+    assert latest_backup.get("status") == "ok"
+    identity = {key: latest_backup[key] for key in PIN_FIELDS}
+
     CUSTODY_PIN.parent.mkdir(parents=True, exist_ok=True)
     CUSTODY_PIN.write_text(
         json.dumps({"provenance": "generated synthetic fixture", **identity}, sort_keys=True, separators=(",", ":")) + "\n",
@@ -282,13 +454,24 @@ def initialize_and_capture() -> dict[str, Any]:
         "compose_project": PROJECT_NAME,
         "objects_generated": object_count,
         "independent_pin": identity,
+        "legacy_replica": legacy_evidence,
+        "daily_backup_with_legacy_replica": {
+            "status": daily_report["status"],
+            "run_id": daily_report["run_id"],
+            "manifest_count_before": manifest_count_before,
+            "manifest_count_after": backup_manifest_count(),
+        },
+        "replica_freshness": {
+            "before_verification": before_freshness,
+            "after_verification": after_freshness,
+        },
         "commands": COMMANDS,
     }
     (EVIDENCE_DIR / "capture.json").write_text(
         json.dumps(capture, sort_keys=True, separators=(",", ":")) + "\n",
         encoding="utf-8",
     )
-    print(json.dumps({"phase": "capture", "status": "prepared", "objects_generated": object_count, "head_sha": HEAD_SHA, "compose_project": PROJECT_NAME, **identity}, sort_keys=True, separators=(",", ":")))
+    print(json.dumps({"phase": "capture", "status": "prepared", "objects_generated": object_count, "head_sha": HEAD_SHA, "compose_project": PROJECT_NAME, "legacy_replica_schema": legacy_evidence["schema_version"], "replica_freshness_before": before_freshness["status"], "replica_freshness_after": after_freshness["status"], **identity}, sort_keys=True, separators=(",", ":")))
     return capture
 
 
@@ -359,6 +542,63 @@ def verify_and_exercise() -> dict[str, Any]:
 
     if not GOLDEN.is_dir():
         raise HarnessFailure("capture baseline is missing")
+
+    reset_vault()
+    incomplete_backup_count_before = backup_manifest_count()
+    with sqlite3.connect(VAULT / "db" / "localvault.sqlite") as connection:
+        row = connection.execute("SELECT id FROM files ORDER BY id LIMIT 1").fetchone()
+        if row is None:
+            raise HarnessFailure("synthetic catalog is empty")
+        connection.execute("UPDATE files SET sha256=? WHERE id=?", ("0" * 64, int(row[0])))
+    incomplete_backup = run_cli(
+        "incomplete-daily-backup",
+        ["daily-backup", "--root", str(VAULT)],
+        expected_exit=0,
+        json_output=False,
+    )
+    incomplete_backup_count_after = backup_manifest_count()
+    assert incomplete_backup["sanitized_output"].get("status", "").lower() == "warning"
+    if incomplete_backup_count_after != incomplete_backup_count_before:
+        raise HarnessFailure("daily backup incomplete operation created a manifest")
+    incomplete_backup_evidence = {
+        "status": incomplete_backup["sanitized_output"].get("status"),
+        "manifest_count_before": incomplete_backup_count_before,
+        "manifest_count_after": incomplete_backup_count_after,
+    }
+
+    reset_vault()
+    malformed_takeout = VAULT / "inbox" / "google_takeout" / "incomplete-synthetic.zip"
+    malformed_takeout.parent.mkdir(parents=True, exist_ok=True)
+    malformed_takeout.write_bytes(b"synthetic incomplete import fixture")
+    run_cli(
+        "incomplete-import",
+        ["ingest-takeout", "--root", str(VAULT)],
+        expected_exit=0,
+        json_output=False,
+    )
+    incomplete_import_evidence = latest_import_manifest_summary()
+    assert incomplete_import_evidence["status"] == "incomplete"
+    assert incomplete_import_evidence["run_status"] == "warning"
+    assert incomplete_import_evidence["failed_items"] > 0
+
+    reset_vault()
+    config_path = VAULT / "config" / "config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config.setdefault("safety", {})["minimum_free_gb"] = 1_000_000_000
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    incomplete_replica = run_cli(
+        "incomplete-replica",
+        ["replica", "--root", str(VAULT), "--destination", str(INCOMPLETE_REPLICA)],
+        expected_exit=1,
+        json_output=True,
+    )
+    assert incomplete_replica.get("status") == "low_space"
+    assert not (INCOMPLETE_REPLICA / ".localvault_replica_manifest.json").exists()
+    incomplete_replica_evidence = {
+        "status": incomplete_replica["status"],
+        "manifest_published": (INCOMPLETE_REPLICA / ".localvault_replica_manifest.json").exists(),
+    }
+
     reset_vault()
     good = run_pinned_verification("baseline-manifest-verification", pin, 0)
     assert pin_identity(good) == identity
@@ -468,6 +708,14 @@ def verify_and_exercise() -> dict[str, Any]:
             {"scenario": "manifest_and_digest_rewritten_unpinned", **sanitized_cli_result(0, rewritten_unpinned)},
             {"scenario": "manifest_and_digest_rewritten", **sanitized_cli_result(1, rewritten_pinned)},
         ],
+        "legacy_replica": capture["legacy_replica"],
+        "daily_backup_with_legacy_replica": capture["daily_backup_with_legacy_replica"],
+        "replica_freshness": capture["replica_freshness"],
+        "incomplete_operations": {
+            "daily_backup": incomplete_backup_evidence,
+            "import": incomplete_import_evidence,
+            "replica": incomplete_replica_evidence,
+        },
         "commands": capture["commands"] + COMMANDS,
     }
     output = EVIDENCE_DIR / "issue10-docker-e2e.json"
