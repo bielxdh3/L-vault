@@ -52,6 +52,7 @@ def test_issue10_offline_fixture_stubs_only_the_gmail_api_adapter():
     runner = RUNNER_PATH.read_text(encoding="utf-8")
 
     assert "COPY issue10_docker_e2e_sitecustomize.py /app/sitecustomize.py" in dockerfile
+    assert "PYTHONPATH=/app" in dockerfile
     assert compose["services"]["capture"]["environment"]["ISSUE10_E2E_STUB_GMAIL_API"] == "1"
     assert 'os.environ.get("ISSUE10_E2E_STUB_GMAIL_API") == "1"' in stub
     assert "gmail_api._service = _synthetic_gmail_api_service" in stub
