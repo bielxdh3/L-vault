@@ -78,3 +78,6 @@ If the drill or any digest comparison fails, leave the owner gate pending and
 investigate the specific mismatch before another acceptance attempt. A
 successful synthetic fixture run is regression evidence only; it is not proof
 that the owner's vault, access controls, backup, or independent custody passed.
+
+The isolated synthetic Docker reproduction and sanitized evidence are described
+in [Issue #10 Docker E2E](issue-10-docker-e2e.md).
