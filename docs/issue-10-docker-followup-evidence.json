@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "issue": 10,
+  "tested_commit": "3fa7596f3acedc603237d76e69454e5ea6e98c60",
+  "command": ".\\tests\\run_issue10_docker_e2e.ps1",
+  "data_provenance": "Synthetic-only harness; capture did not start, and no owner vault or production data was accessed.",
+  "environment": {
+    "docker_client": "29.9.2",
+    "docker_server": "29.9.2",
+    "docker_compose": "5.6.1"
+  },
+  "targeted_correction": "Install runtime dependencies directly from pyproject.toml and import the source tree from /app/src, avoiding the local package wheel build that stalled in a retained prior BuildKit log.",
+  "validation": {
+    "time_limit_minutes": 10,
+    "result": "interrupted_before_capture",
+    "shell_exit_code": 1,
+    "image_produced": false,
+    "capture_started": false,
+    "verification_started": false,
+    "runner_summary_written": false,
+    "current_attempt_build_step": "not captured; the launcher buffers Compose output and Ctrl+C ended it before execution.json was written"
+  },
+  "instrumented_retry": {
+    "source_head_sha": "6ef7998a216cc1412f5687dd27e980b33b4033cb",
+    "launcher_change_under_test": "Compose output streamed line by line to the console and per-run capture/verify logs; BuildKit progress set to plain.",
+    "launcher_source_state": "working-tree change under test; not included in source_head_sha",
+    "time_limit_minutes": 10,
+    "result": "interrupted_at_ten_minute_cap_before_compose_output",
+    "compose_output_lines_received": 0,
+    "capture_log_bytes": 0,
+    "image_produced": "unconfirmed",
+    "capture_started": "Compose capture command invoked; container start unconfirmed",
+    "verification_started": false,
+    "runner_summary_written": false,
+    "root_cause": "unconfirmed",
+    "acceptance_scenarios": "not_run",
+    "teardown": {
+      "compose_down_invoked": true,
+      "compose_down_exit_code": "unconfirmed; scoped command remained blocked and was stopped",
+      "containers_remaining": 0,
+      "container_check": "separate query scoped to the unique Compose project returned no containers",
+      "volumes_remaining": "unconfirmed",
+      "volume_check": "scoped query remained blocked and was stopped",
+      "verified": false
+    }
+  },
+  "prior_build_diagnostics": [
+    {
+      "commit": "df298cf767b11739cdb1d9276bc524254a3e121f",
+      "result": "build_did_not_complete",
+      "duration_minutes": 10,
+      "output": "Buildx remained idle without producing the image; fixture capture and verification did not start.",
+      "root_cause": "unconfirmed"
+    },
+    {
+      "tested_commit": "not recorded in retained local run metadata",
+      "result": "build_stalled_before_capture",
+      "buildkit_output_excerpt": [
+        "#10 215.0 Building wheels for collected packages: localvault-backup-manager",
+        "#10 215.0   Building wheel for localvault-backup-manager (pyproject.toml): started"
+      ],
+      "last_observed_boundary": "RUN python -m pip install --no-cache-dir .; no wheel completion line was retained"
+    }
+  ],
+  "acceptance_scenarios": {
+    "legacy_replica_schema": "not_run",
+    "daily_sealing_with_replica_evidence": "not_run",
+    "freshness_after_matching_digest_verification": "not_run",
+    "incomplete_daily_backup": "not_run",
+    "incomplete_import": "not_run",
+    "incomplete_replica": "not_run"
+  },
+  "teardown": {
+    "compose_down_invoked": false,
+    "containers_from_attempt": 0,
+    "volumes_from_attempt": 0,
+    "post_stop_container_check": "No lvault-issue10 container remained.",
+    "post_stop_volume_check": "No volume was created by this attempt; older Issue #10 volumes were preserved.",
+    "resource_check_passed": true
+  },
+  "independent_custody": "The custody pin was not copied into this report or the repository.",
+  "acceptance_status": "incomplete; Issue #10 remains open, and independent custody plus real-vault owner confirmation remain separate"
+}

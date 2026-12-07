@@ -126,7 +126,7 @@ def run_cli(label: str, args: list[str], *, expected_exit: int, json_output: boo
         raise HarnessFailure(f"{label} returned an unexpected exit code")
     if json_output and not payload:
         raise HarnessFailure(f"{label} did not return a JSON object")
-    return payload
+    return payload if json_output else {"sanitized_output": summary["sanitized_output"]}
 
 
 def sanitized_text_output(output: str) -> dict[str, Any]:

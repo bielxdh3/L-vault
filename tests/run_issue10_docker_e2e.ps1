@@ -28,6 +28,7 @@ $jobRoot = Join-Path $dataRootPath $runName
 $evidenceRoot = Join-Path $jobRoot 'evidence'
 $controlRoot = Join-Path $jobRoot 'control'
 $custodyRoot = Join-Path $jobRoot 'custody'
+$composeLogRoot = Join-Path $jobRoot 'host-logs'
 $buildRoot = Join-Path $jobRoot 'build-context'
 $composeFile = Join-Path $PSScriptRoot 'issue10_docker_e2e.compose.yaml'
 $projectName = 'lvault-issue10-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -36,7 +37,7 @@ $imageName = $projectName + ':e2e'
 if (Test-Path -LiteralPath $jobRoot) {
     throw 'The generated run directory already exists; refusing to reuse it.'
 }
-New-Item -ItemType Directory -Path $evidenceRoot, $controlRoot, $custodyRoot, $buildRoot | Out-Null
+New-Item -ItemType Directory -Path $evidenceRoot, $controlRoot, $custodyRoot, $buildRoot, $composeLogRoot | Out-Null
 Copy-Item -LiteralPath (Join-Path $repoRoot 'pyproject.toml') -Destination $buildRoot
 Copy-Item -LiteralPath (Join-Path $repoRoot 'src') -Destination $buildRoot -Recurse
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'issue10_docker_e2e.Dockerfile') -Destination (Join-Path $buildRoot 'Dockerfile')
@@ -61,6 +62,28 @@ $runFailure = $null
 $runnerOwner = $null
 $bindMountOwnershipExit = 0
 $runnerOwnershipRestoreExit = 0
+
+function Invoke-StreamingDockerCommand {
+    param(
+        [string[]]$Arguments,
+        [string]$LogPath
+    )
+    $savedErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        [System.IO.File]::WriteAllText($LogPath, '')
+        $output = @(& docker @Arguments 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            Write-Host $line
+            [System.IO.File]::AppendAllText($LogPath, $line + [Environment]::NewLine)
+            $line
+        })
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $savedErrorActionPreference
+    }
+    [pscustomobject]@{ Output = @($output); ExitCode = $exitCode }
+}
 
 function Get-PhaseSummary($lines, $phaseName) {
     foreach ($candidate in $lines) {
@@ -91,13 +114,27 @@ try {
         }
     }
     if ($null -eq $runFailure) {
-        $captureOutput = @(& docker compose --project-name $projectName --file $composeFile run --build --rm capture 2>&1)
-        $captureExit = $LASTEXITCODE
+        $captureLogPath = Join-Path $composeLogRoot 'compose-capture.log'
+        Write-Host '[issue10-docker] phase=capture status=started'
+        $captureResult = Invoke-StreamingDockerCommand -Arguments @(
+            'compose', '--progress', 'plain', '--project-name', $projectName, '--file', $composeFile,
+            'run', '--build', '--rm', 'capture'
+        ) -LogPath $captureLogPath
+        $captureOutput = @($captureResult.Output)
+        $captureExit = $captureResult.ExitCode
+        Write-Host ("[issue10-docker] phase=capture status=completed exit_code={0}" -f $captureExit)
         if ($captureExit -ne 0) {
             $runFailure = 'capture_failed'
         } else {
-            $verifyOutput = @(& docker compose --project-name $projectName --file $composeFile run --rm verify 2>&1)
-            $verifyExit = $LASTEXITCODE
+            $verifyLogPath = Join-Path $composeLogRoot 'compose-verify.log'
+            Write-Host '[issue10-docker] phase=verify status=started'
+            $verifyResult = Invoke-StreamingDockerCommand -Arguments @(
+                'compose', '--progress', 'plain', '--project-name', $projectName, '--file', $composeFile,
+                'run', '--rm', 'verify'
+            ) -LogPath $verifyLogPath
+            $verifyOutput = @($verifyResult.Output)
+            $verifyExit = $verifyResult.ExitCode
+            Write-Host ("[issue10-docker] phase=verify status=completed exit_code={0}" -f $verifyExit)
             if ($verifyExit -ne 0) { $runFailure = 'verification_failed' }
         }
     }

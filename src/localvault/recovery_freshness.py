@@ -131,12 +131,21 @@ def _replica(replica: Mapping[str, Any] | None, now: datetime) -> dict[str, Any]
     if status != "completed":
         return _result("replica", "unknown", evidence_source, None, "replica_status_unrecognized", evidence)
     if replica.get("schema_version") == 2:
+        digest = replica.get("manifest_sha256")
+        if (
+            isinstance(digest, str)
+            and len(digest) == 64
+            and all(character in "0123456789abcdef" for character in digest)
+        ):
+            evidence["manifest_sha256"] = digest
         verification = replica.get("manifest_verification")
-        if verification is None:
+        if verification is None or (
+            isinstance(verification, Mapping)
+            and verification.get("status") == "missing"
+        ):
             return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_missing", evidence)
         if not isinstance(verification, Mapping) or verification.get("status") != "verified":
             return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_invalid", evidence)
-        digest = replica.get("manifest_sha256")
         if not isinstance(digest, str) or not digest or verification.get("manifest_sha256") != digest:
             return _result("replica", "unknown", evidence_source, None, "replica_manifest_verification_invalid", evidence)
         evidence["manifest_sha256"] = digest

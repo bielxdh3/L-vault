@@ -271,6 +271,30 @@ def test_replica_v2_timestamp_without_manifest_verification_remains_unknown():
     assert result["healthy"] is False
 
 
+def test_replica_v2_missing_verification_record_remains_missing():
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    digest = "a" * 64
+    result = recovery_freshness_snapshot(
+        daily_backup=None,
+        daily_backup_capture="missing",
+        full_verification=None,
+        replica={
+            "status": "completed",
+            "schema_version": 2,
+            "manifest_sha256": digest,
+            "manifest": {"operation": {"completed_at": now.isoformat()}},
+            "manifest_verification": {"status": "missing"},
+        },
+        now=now,
+    )
+
+    replica = result["sources"]["replica"]
+    assert replica["status"] == "unknown"
+    assert replica["reason"] == "replica_manifest_verification_missing"
+    assert replica["evidence"]["manifest_sha256"] == digest
+    assert result["healthy"] is False
+
+
 def test_verified_replica_v2_freshness_requires_matching_manifest_digest():
     now = datetime(2026, 12, 1, tzinfo=timezone.utc)
     digest = "a" * 64

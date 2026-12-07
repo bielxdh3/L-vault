@@ -1,8 +1,14 @@
 import importlib.util
+import os
+import queue
+import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 
@@ -42,6 +48,14 @@ def test_issue10_image_mountpoint_is_writable_by_the_unprivileged_user():
 
     assert "RUN mkdir -p /data && chown 10001:10001 /data" in dockerfile
     assert dockerfile.index("RUN mkdir -p /data && chown 10001:10001 /data") < dockerfile.index("USER 10001:10001")
+
+
+def test_issue10_image_installs_runtime_dependencies_without_building_project_wheel():
+    dockerfile = DOCKERFILE_PATH.read_text(encoding="utf-8")
+
+    assert "PYTHONPATH=/app/src:/app" in dockerfile
+    assert "tomllib" in dockerfile
+    assert "pip install --no-cache-dir ." not in dockerfile
 
 
 def test_issue10_offline_fixture_stubs_only_the_gmail_api_adapter():
@@ -193,6 +207,29 @@ def test_issue10_failed_cli_summary_keeps_expected_exit_and_sanitized_error():
     }]
 
 
+def test_issue10_cli_text_result_returns_its_sanitized_output():
+    spec = importlib.util.spec_from_file_location("issue10_docker_e2e", RUNNER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.COMMANDS.clear()
+    completed = subprocess.CompletedProcess(
+        args=["python", "-m", "localvault"],
+        returncode=0,
+        stdout="Status: warning\nFailed: 1\n",
+        stderr="",
+    )
+
+    with patch.object(module.subprocess, "run", return_value=completed):
+        result = module.run_cli(
+            "incomplete-daily-backup",
+            ["daily-backup", "--root", "/data/vault"],
+            expected_exit=0,
+            json_output=False,
+        )
+
+    assert result["sanitized_output"] == {"status": "warning", "failed": 1}
+
+
 def test_issue10_launcher_removes_and_checks_only_its_compose_project():
     launcher = (ROOT / "tests" / "run_issue10_docker_e2e.ps1").read_text(encoding="utf-8")
 
@@ -216,6 +253,100 @@ def test_issue10_launcher_transfers_only_its_bind_mounts_to_container_user():
     assert launcher.index("chown -R $runnerOwner") > launcher.index("down --remove-orphans --volumes")
 
 
+def test_issue10_launcher_keeps_host_compose_logs_outside_container_bind_mounts():
+    launcher = (ROOT / "tests" / "run_issue10_docker_e2e.ps1").read_text(encoding="utf-8")
+
+    assert "$composeLogRoot = Join-Path $jobRoot 'host-logs'" in launcher
+    assert "New-Item -ItemType Directory -Path $evidenceRoot, $controlRoot, $custodyRoot, $buildRoot, $composeLogRoot" in launcher
+    assert "Join-Path $composeLogRoot 'compose-capture.log'" in launcher
+    assert "Join-Path $composeLogRoot 'compose-verify.log'" in launcher
+
+
+def test_issue10_launcher_streams_compose_output_before_command_exit(tmp_path):
+    powershell = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
+    if not powershell:
+        pytest.skip("PowerShell is required to exercise the Docker launcher")
+
+    bootstrap = tmp_path / "exercise-launcher.ps1"
+    bootstrap.write_text(
+        """function id {
+    if ($args[0] -eq '-u') { Write-Output '1000' } else { Write-Output '1000' }
+    $global:LASTEXITCODE = 0
+}
+function sudo { $global:LASTEXITCODE = 0 }
+function docker {
+    $global:LASTEXITCODE = 0
+    if ($args -contains 'run') {
+        $phase = [string]$args[-1]
+        if ($phase -eq 'capture') {
+            [System.IO.File]::WriteAllText($env:ISSUE10_TEST_MARKER, 'started')
+        }
+        Write-Output ('[buildkit] phase=' + $phase)
+        Start-Sleep -Milliseconds 2000
+        Write-Output ('{"phase":"' + $phase + '","status":"passed"}')
+    }
+}
+$env:OS = 'Linux'
+& $env:ISSUE10_TEST_RUNNER -DataRoot $env:ISSUE10_TEST_DATA
+""",
+        encoding="utf-8",
+    )
+    child_env = os.environ.copy()
+    child_env.update(
+        {
+            "OS": "Linux",
+            "ISSUE10_TEST_RUNNER": str(ROOT / "tests" / "run_issue10_docker_e2e.ps1"),
+            "ISSUE10_TEST_DATA": str(tmp_path / "data"),
+            "ISSUE10_TEST_MARKER": str(tmp_path / "docker-started"),
+        }
+    )
+    process = subprocess.Popen(
+        [powershell, "-NoLogo", "-NoProfile", "-File", str(bootstrap)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=child_env,
+    )
+    observed = queue.Queue()
+    lines = []
+
+    def read_output():
+        for line in process.stdout:
+            line = line.rstrip()
+            if line:
+                lines.append(line)
+                if line.startswith("[buildkit] phase=capture"):
+                    observed.put(line)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    try:
+        marker_path = tmp_path / "docker-started"
+        marker_deadline = time.monotonic() + 10
+        while not marker_path.exists() and process.poll() is None and time.monotonic() < marker_deadline:
+            time.sleep(0.05)
+        assert marker_path.exists(), "The launcher did not invoke the fake Compose command."
+        first_build_line = observed.get(timeout=0.75)
+        assert first_build_line == "[buildkit] phase=capture"
+        exit_code = process.wait(timeout=20)
+    except (queue.Empty, subprocess.TimeoutExpired):
+        process.kill()
+        process.wait(timeout=5)
+        pytest.fail("The launcher did not stream the fake BuildKit line before the command exited.")
+    finally:
+        reader.join(timeout=5)
+
+    output = "\n".join(lines)
+    assert exit_code == 0, output
+    assert "[buildkit] phase=verify" in output
+    capture_logs = list((tmp_path / "data").glob("run-*/host-logs/compose-capture.log"))
+    verify_logs = list((tmp_path / "data").glob("run-*/host-logs/compose-verify.log"))
+    assert len(capture_logs) == len(verify_logs) == 1
+    assert "[buildkit] phase=capture" in capture_logs[0].read_text(encoding="utf-8")
+    assert "[buildkit] phase=verify" in verify_logs[0].read_text(encoding="utf-8")
+
+
 def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
@@ -223,6 +354,19 @@ def test_issue10_docker_e2e_runs_on_a_bounded_hosted_ubuntu_job():
     assert "runs-on: ubuntu-latest" in workflow
     assert "timeout-minutes: 20" in workflow
     assert './tests/run_issue10_docker_e2e.ps1 -DataRoot "$env:RUNNER_TEMP/lvault-issue10"' in workflow
+
+
+def test_issue10_docker_e2e_branch_gate_requires_same_repo():
+    workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+
+    assert workflow["jobs"]["issue10-docker-e2e"]["if"] == (
+        "github.event_name == 'push' || "
+        "github.event.pull_request.head.ref == 'codex/issue10-docker-e2e-20261206' || "
+        "(github.event.pull_request.head.repo.full_name == github.repository && "
+        "github.event.pull_request.head.ref == 'codex/issue10-docker-followup-20261207')"
+    )
 
 
 def test_issue10_daily_backup_failure_report_keeps_only_sanitized_errors(tmp_path):
