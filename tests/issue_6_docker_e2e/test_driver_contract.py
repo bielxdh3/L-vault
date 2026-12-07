@@ -16,3 +16,14 @@ def test_docker_runner_streams_plain_build_progress():
 
     assert 'docker compose --progress plain --project-name $project --file compose.yaml build' in source
     assert 'Write-Host $line' in source
+
+
+def test_driver_reports_failure_reproducibility_and_configured_limit_evidence():
+    source = DRIVER.read_text(encoding="utf-8")
+    runner = RUNNER.read_text(encoding="utf-8")
+
+    assert '"failure_diagnostics":' in source
+    assert '"sample_reproducibility":' in source
+    assert '"configured_limits":' in source
+    assert '"frequency_gate":' in source
+    assert "$baseCommit = '0cb3a29a6e170250a8d0fc55b3125cf6df19e97a'" in runner

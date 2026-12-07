@@ -206,6 +206,93 @@ def main() -> None:
         assert item["sha256"] == row["sha256"] == hashlib.sha256(restored_bytes).hexdigest()
         assert item["size"] == row["size"] == len(restored_bytes)
 
+    bounded_sample_size = 3
+    bounded_max_bytes = 64 * 1024 * 1024
+    bounded_runs = [
+        recovery.run_restore_drill(
+            vault_root,
+            sample_size=bounded_sample_size,
+            max_bytes=bounded_max_bytes,
+            synthetic=True,
+        )
+        for _ in range(2)
+    ]
+    assert all(result["status"] == "passed" for result in bounded_runs)
+    first_bounded_sample = bounded_runs[0]["selected_sample"]
+    second_bounded_sample = bounded_runs[1]["selected_sample"]
+    assert first_bounded_sample["limit"] == bounded_sample_size
+    assert first_bounded_sample["max_bytes"] == bounded_max_bytes
+    assert first_bounded_sample["count"] == bounded_sample_size
+    assert first_bounded_sample["total_bytes"] <= bounded_max_bytes
+    assert first_bounded_sample["order"] == "vault index id ascending"
+    assert first_bounded_sample["items"] == second_bounded_sample["items"]
+
+    byte_limit_result = recovery.run_restore_drill(
+        vault_root,
+        sample_size=bounded_sample_size,
+        max_bytes=1,
+        synthetic=True,
+    )
+    byte_limit_failure = next(
+        failure for failure in byte_limit_result["failures"] if failure["stage"] == "preflight"
+    )
+    assert byte_limit_result["status"] == "failed"
+    assert byte_limit_result["stages"]["preflight"]["status"] == "failed"
+    assert byte_limit_result["stages"]["restore"]["status"] == "not_run"
+    assert byte_limit_result["stages"]["cleanup"] == {"status": "passed", "temporary_data_removed": True}
+    assert byte_limit_result["restore"]["copied"] == 0
+    assert byte_limit_failure["file_class"]
+    assert byte_limit_result["evidence"]["persisted"] is True
+    assert byte_limit_result["fixture"]["synthetic"] is True
+
+    frequency_result = recovery.run_restore_drill(
+        vault_root,
+        sample_size=bounded_sample_size,
+        frequency="weekly",
+        max_bytes=bounded_max_bytes,
+        synthetic=True,
+    )
+    assert frequency_result["status"] == "not_due"
+    assert frequency_result["frequency_policy"]["frequency"] == "weekly"
+    assert frequency_result["frequency_policy"]["not_due"] is True
+    assert frequency_result["fixture"]["synthetic"] is True
+    assert frequency_result["fixture"]["real_backup"] is False
+    assert frequency_result["evidence"]["persisted"] is False
+
+    original_execute_restore = recovery.execute_restore
+
+    def report_synthetic_partial_restore(p, plan):
+        result = original_execute_restore(p, plan)
+        plan.items[0].status = "error"
+        plan.items[0].error = "synthetic Docker fault injection after copy"
+        result.status = "partial"
+        return result
+
+    recovery.execute_restore = report_synthetic_partial_restore
+    try:
+        partial_failure_result = recovery.run_restore_drill(
+            vault_root,
+            sample_size=bounded_sample_size,
+            max_bytes=bounded_max_bytes,
+            synthetic=True,
+        )
+    finally:
+        recovery.execute_restore = original_execute_restore
+    partial_failure = next(
+        failure for failure in partial_failure_result["failures"] if failure["stage"] == "restore"
+    )
+    assert partial_failure_result["status"] == "failed"
+    assert partial_failure_result["stages"]["restore"]["status"] == "failed"
+    assert partial_failure_result["restore"]["copied"] > 0
+    assert partial_failure_result["restore"]["copied"] < partial_failure_result["restore"]["selected"]
+    assert partial_failure_result["restore"]["errors"] > 0
+    assert partial_failure_result["stages"]["verification"]["status"] == "not_run"
+    assert partial_failure_result["stages"]["cleanup"] == {"status": "passed", "temporary_data_removed": True}
+    assert partial_failure["file_class"]
+    assert partial_failure_result["evidence"]["persisted"] is True
+    assert partial_failure_result["fixture"]["synthetic"] is True
+    assert partial_failure_result["fixture"]["real_backup"] is False
+
     source_after = fingerprint(source_root)
     assert source_after == source_before, "protected generated source changed during backup or restore"
     source_backup_after = fingerprint(vault_root / "vault")
@@ -237,6 +324,19 @@ def main() -> None:
                         f"max_bytes={64 * 1024 * 1024}, synthetic=True, "
                         f"backup_run_id={run_id if manifest is not None else 'None'})"
                     ),
+                    "bounded_sample": (
+                        f"localvault.recovery.run_restore_drill(root=<generated-vault>, sample_size={bounded_sample_size}, "
+                        f"max_bytes={bounded_max_bytes}, synthetic=True), repeated twice"
+                    ),
+                    "byte_limit_failure": (
+                        f"localvault.recovery.run_restore_drill(root=<generated-vault>, sample_size={bounded_sample_size}, "
+                        "max_bytes=1, synthetic=True)"
+                    ),
+                    "frequency_gate": (
+                        f"localvault.recovery.run_restore_drill(root=<generated-vault>, sample_size={bounded_sample_size}, "
+                        f"frequency='weekly', max_bytes={bounded_max_bytes}, synthetic=True)"
+                    ),
+                    "partial_failure": "synthetic restore item fault injected after actual temporary copies",
                 },
                 "exit_statuses": {
                     "init": initialized.returncode,
@@ -274,6 +374,49 @@ def main() -> None:
                     "returned_stage_statuses": {
                         name: stage["status"] for name, stage in drill["stages"].items()
                     },
+                },
+                "failure_diagnostics": {
+                    "status": partial_failure_result["status"],
+                    "stage": partial_failure["stage"],
+                    "file_class": partial_failure["file_class"],
+                    "selected_count": partial_failure_result["restore"]["selected"],
+                    "copied_count": partial_failure_result["restore"]["copied"],
+                    "error_count": partial_failure_result["restore"]["errors"],
+                    "cleanup": partial_failure_result["stages"]["cleanup"]["status"],
+                    "persisted": partial_failure_result["evidence"]["persisted"],
+                    "synthetic": partial_failure_result["fixture"]["synthetic"],
+                    "real_backup": partial_failure_result["fixture"]["real_backup"],
+                    "path_and_raw_error_omitted": True,
+                },
+                "sample_reproducibility": {
+                    "status": "passed",
+                    "repeated_runs": len(bounded_runs),
+                    "identical_selected_items": True,
+                    "selection_order": first_bounded_sample["order"],
+                    "selected_count": first_bounded_sample["count"],
+                    "synthetic": bounded_runs[0]["fixture"]["synthetic"],
+                    "real_backup": bounded_runs[0]["fixture"]["real_backup"],
+                },
+                "configured_limits": {
+                    "sample_size": bounded_sample_size,
+                    "selected_count": first_bounded_sample["count"],
+                    "selected_bytes": first_bounded_sample["total_bytes"],
+                    "max_bytes": bounded_max_bytes,
+                    "byte_limit_rejection": {
+                        "status": byte_limit_result["status"],
+                        "stage": byte_limit_failure["stage"],
+                        "file_class": byte_limit_failure["file_class"],
+                        "max_bytes": byte_limit_result["selected_sample"]["max_bytes"],
+                        "restore_status": byte_limit_result["stages"]["restore"]["status"],
+                    },
+                },
+                "frequency_gate": {
+                    "frequency": frequency_result["frequency_policy"]["frequency"],
+                    "status": frequency_result["status"],
+                    "not_due": frequency_result["frequency_policy"]["not_due"],
+                    "synthetic": frequency_result["fixture"]["synthetic"],
+                    "real_backup": frequency_result["fixture"]["real_backup"],
+                    "evidence_persisted": frequency_result["evidence"]["persisted"],
                 },
                 "source_fingerprint_sha256": _digest(source_before),
                 "source_backup_fingerprint_sha256": _digest(source_backup_before),

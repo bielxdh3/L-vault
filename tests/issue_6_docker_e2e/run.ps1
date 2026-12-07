@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $testRoot = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $testRoot '..\..'))
-$baseCommit = '068dc5b4d718b3807ead97488fb566524dc215df'
+$baseCommit = '0cb3a29a6e170250a8d0fc55b3125cf6df19e97a'
 
 function Invoke-CapturedNative {
     param([scriptblock]$Command)
