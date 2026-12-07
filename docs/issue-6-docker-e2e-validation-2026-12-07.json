@@ -1,0 +1,54 @@
+{
+  "provenance": "generated synthetic fixtures only; no owner data, credentials, Docker socket, or production services",
+  "base_commit": "0cb3a29a6e170250a8d0fc55b3125cf6df19e97a",
+  "worktree_head_before_run": "0cb3a29a6e170250a8d0fc55b3125cf6df19e97a",
+  "tested_changes_committed": false,
+  "docker": {
+    "client_server_version": "29.9.2 / 29.9.2",
+    "compose_version": "Docker Compose version v5.6.1"
+  },
+  "compose_project": "lv6-e2e-77b37b4aa333496ab24203821ce4deb9",
+  "image_tag": "localvault-issue6-e2e:77b37b4aa333496ab24203821ce4deb9",
+  "commands": {
+    "host": ".\\tests\\issue_6_docker_e2e\\run.ps1",
+    "build": "docker compose --progress plain --project-name lv6-e2e-77b37b4aa333496ab24203821ce4deb9 --file compose.yaml build",
+    "run": "docker compose --project-name lv6-e2e-77b37b4aa333496ab24203821ce4deb9 --file compose.yaml run --rm --no-deps issue6-e2e",
+    "down": "docker compose --project-name lv6-e2e-77b37b4aa333496ab24203821ce4deb9 --file compose.yaml down --remove-orphans --rmi local --volumes",
+    "inspect_containers": "docker ps --quiet --all --filter label=com.docker.compose.project=lv6-e2e-77b37b4aa333496ab24203821ce4deb9",
+    "inspect_networks": "docker network ls --quiet --filter label=com.docker.compose.project=lv6-e2e-77b37b4aa333496ab24203821ce4deb9",
+    "inspect_volumes": "docker volume ls --quiet --filter label=com.docker.compose.project=lv6-e2e-77b37b4aa333496ab24203821ce4deb9"
+  },
+  "exit_codes": {
+    "fixture_create": 0,
+    "build": 0,
+    "integration": null,
+    "runner_interrupted": 1,
+    "scoped_down": 0,
+    "inspect_containers": 0,
+    "inspect_networks": 0,
+    "inspect_volumes": 0
+  },
+  "host_validation": {
+    "command": "PYTHONPATH=src python -m pytest tests/test_recovery.py tests/test_scheduler.py -q",
+    "exit_code": 0,
+    "passed": 56,
+    "skipped": 1
+  },
+  "integration": {
+    "outcome": "incomplete",
+    "observed": "The isolated container remained active with its LocalVault process in disk sleep; no driver JSON result was produced.",
+    "acceptance_assertions_completed": false,
+    "diagnostics_reproducibility_and_limits": "not proven by this attempt",
+    "real_backup_acceptance": "human-only and not run"
+  },
+  "cleanup": {
+    "scoped_down_exit_code": 0,
+    "remaining_project_containers": 0,
+    "remaining_project_networks": 0,
+    "remaining_project_volumes": 0,
+    "verified": true,
+    "generated_run_directory_removed": false
+  },
+  "outcome": "incomplete",
+  "failure": "Local Docker volume I/O stalled the generated integration run; the container, image, and volume were removed with the exact project scope."
+}
