@@ -16,7 +16,7 @@ services:
       - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m,mode=1777
-      - /run-data:rw,noexec,nosuid,size=256m
+      - /run-data:rw,noexec,nosuid,size=256m,mode=0755
     environment:
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
