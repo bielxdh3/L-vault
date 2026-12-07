@@ -16,6 +16,7 @@ unschedule_tasks.ps1
 list_scheduled_tasks.ps1
 *.sqlite
 *.sqlite-*
+tests/issue_6_docker_e2e/.runs/
 
 # Python/tooling caches
 __pycache__/
