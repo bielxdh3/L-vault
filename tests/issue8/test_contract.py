@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -38,7 +39,7 @@ def test_compose_is_offline_and_uses_only_scoped_bind_mounts():
     assert service.get("privileged", False) is False
     assert service.get("cap_drop") == ["ALL"]
     assert "no-new-privileges:true" in service["security_opt"]
-    assert "/run-data:rw,noexec,nosuid,size=256m" in service["tmpfs"]
+    assert "/run-data:rw,noexec,nosuid,size=256m,mode=0711" in service["tmpfs"]
     assert all(mount.get("target") != "/run-data" for mount in service["volumes"])
     assert not compose.get("volumes")
     model_mount = next(mount for mount in service["volumes"] if mount["target"] == "/models")
@@ -46,6 +47,22 @@ def test_compose_is_offline_and_uses_only_scoped_bind_mounts():
     host_path = (ROOT / model_mount["source"]).resolve()
     assert host_path.is_relative_to(HERE.resolve())
     assert not any("docker.sock" in str(mount).casefold() for mount in service["volumes"])
+
+
+def test_unprivileged_probe_checks_tmpfs_root_listing_and_creation(monkeypatch, capsys):
+    runner = runpy.run_path(str(HERE / "run_e2e.py"))
+    run_data = runner["RUN"]
+
+    monkeypatch.setattr(os, "geteuid", lambda: 10002, raising=False)
+    monkeypatch.setattr(os, "scandir", lambda path: (_ for _ in ()).throw(PermissionError()))
+    monkeypatch.setattr(os, "open", lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError()))
+
+    assert runner["_probe"]([str(run_data)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "uid": 10002,
+        "denied": {"tmpfs_root_list": True, "tmpfs_root_create": True},
+    }
 
 
 def test_runner_removes_and_verifies_only_its_compose_resources():

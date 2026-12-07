@@ -483,6 +483,22 @@ def _prepare_fixtures() -> None:
 
 
 def _permission_facts() -> dict[str, object]:
+    root_info = RUN.stat(follow_symlinks=False)
+    root_mode = stat.S_IMODE(root_info.st_mode)
+    if root_info.st_uid != 0 or root_mode != 0o711:
+        raise RuntimeError(f"unexpected tmpfs root owner/mode: {root_info.st_uid}/{root_mode:04o}")
+    root_access = {
+        "uid": root_info.st_uid,
+        "mode": f"{root_mode:04o}",
+        "intended_uid": OWNER_UID,
+        "intended_uid_traverse": os.access(RUN, os.X_OK),
+        "intended_uid_list": os.access(RUN, os.R_OK),
+        "intended_uid_create": os.access(RUN, os.W_OK),
+    }
+    if (not root_access["intended_uid_traverse"] or root_access["intended_uid_list"]
+            or root_access["intended_uid_create"]):
+        raise RuntimeError("intended UID does not have the expected tmpfs root access")
+
     _verify_private_storage(INDEX_PATH)
     paths = [INDEX_DIR, INDEX_PATH, *(path for path in _derived_paths()[1:] if path.exists())]
     facts: list[dict[str, object]] = []
@@ -500,7 +516,7 @@ def _permission_facts() -> dict[str, object]:
             with path.open("rb") as handle:
                 handle.read(1)
         facts.append({"name": path.name, "uid": info.st_uid, "mode": f"{mode:04o}", "owner_access": True})
-    return {"uid": os.geteuid(), "paths": facts}
+    return {"tmpfs_root": root_access, "uid": os.geteuid(), "paths": facts}
 
 
 def _worker() -> int:
@@ -603,6 +619,22 @@ def _probe(paths: list[str]) -> int:
     failures: dict[str, bool] = {}
     for raw in paths:
         path = Path(raw)
+        if path == RUN:
+            try:
+                with os.scandir(path) as entries:
+                    next(entries, None)
+                failures["tmpfs_root_list"] = False
+            except PermissionError:
+                failures["tmpfs_root_list"] = True
+            probe_path = path / ".uid10002-create-probe"
+            try:
+                descriptor = os.open(probe_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(descriptor)
+                probe_path.unlink()
+                failures["tmpfs_root_create"] = False
+            except PermissionError:
+                failures["tmpfs_root_create"] = True
+            continue
         try:
             if path.is_dir():
                 with os.scandir(path) as entries:
@@ -633,15 +665,19 @@ def _supervise() -> int:
         if ready.get("event") != "permissions-ready" or ready.get("facts", {}).get("uid") != OWNER_UID:
             raise RuntimeError("intended-user permission facts were not emitted")
         sidecars = list(ready["sidecars"])
-        denied_paths = [str(INDEX_DIR), str(INDEX_PATH), *sidecars]
+        denied_paths = [str(RUN), str(INDEX_DIR), str(INDEX_PATH), *sidecars]
         denied = _run_as(DENIED_UID, [sys.executable, __file__, "--probe", *denied_paths],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = denied.communicate(timeout=15)
         if denied.returncode != 0:
             raise RuntimeError(f"unprivileged access probe failed: {stderr.strip()} {stdout.strip()}")
         probe = json.loads(stdout)
-        if probe.get("uid") != DENIED_UID or not probe.get("denied") or not all(probe["denied"].values()):
-            raise RuntimeError("distinct unprivileged user was not denied on every index path")
+        expected_denials = {"tmpfs_root_list", "tmpfs_root_create", INDEX_DIR.name, INDEX_PATH.name}
+        expected_denials.update(Path(path).name for path in sidecars)
+        denials = probe.get("denied", {})
+        if (probe.get("uid") != DENIED_UID or set(denials) != expected_denials
+                or not all(denials.values())):
+            raise RuntimeError("distinct unprivileged user accessed the tmpfs root or an index path")
         if not process.stdin:
             raise RuntimeError("scenario child input was not available")
         process.stdin.write("release\n")
