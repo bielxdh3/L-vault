@@ -28,6 +28,7 @@ $jobRoot = Join-Path $dataRootPath $runName
 $evidenceRoot = Join-Path $jobRoot 'evidence'
 $controlRoot = Join-Path $jobRoot 'control'
 $custodyRoot = Join-Path $jobRoot 'custody'
+$composeLogRoot = Join-Path $jobRoot 'host-logs'
 $buildRoot = Join-Path $jobRoot 'build-context'
 $composeFile = Join-Path $PSScriptRoot 'issue10_docker_e2e.compose.yaml'
 $projectName = 'lvault-issue10-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -36,7 +37,7 @@ $imageName = $projectName + ':e2e'
 if (Test-Path -LiteralPath $jobRoot) {
     throw 'The generated run directory already exists; refusing to reuse it.'
 }
-New-Item -ItemType Directory -Path $evidenceRoot, $controlRoot, $custodyRoot, $buildRoot | Out-Null
+New-Item -ItemType Directory -Path $evidenceRoot, $controlRoot, $custodyRoot, $buildRoot, $composeLogRoot | Out-Null
 Copy-Item -LiteralPath (Join-Path $repoRoot 'pyproject.toml') -Destination $buildRoot
 Copy-Item -LiteralPath (Join-Path $repoRoot 'src') -Destination $buildRoot -Recurse
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'issue10_docker_e2e.Dockerfile') -Destination (Join-Path $buildRoot 'Dockerfile')
@@ -113,7 +114,7 @@ try {
         }
     }
     if ($null -eq $runFailure) {
-        $captureLogPath = Join-Path $evidenceRoot 'compose-capture.log'
+        $captureLogPath = Join-Path $composeLogRoot 'compose-capture.log'
         Write-Host '[issue10-docker] phase=capture status=started'
         $captureResult = Invoke-StreamingDockerCommand -Arguments @(
             'compose', '--progress', 'plain', '--project-name', $projectName, '--file', $composeFile,
@@ -125,7 +126,7 @@ try {
         if ($captureExit -ne 0) {
             $runFailure = 'capture_failed'
         } else {
-            $verifyLogPath = Join-Path $evidenceRoot 'compose-verify.log'
+            $verifyLogPath = Join-Path $composeLogRoot 'compose-verify.log'
             Write-Host '[issue10-docker] phase=verify status=started'
             $verifyResult = Invoke-StreamingDockerCommand -Arguments @(
                 'compose', '--progress', 'plain', '--project-name', $projectName, '--file', $composeFile,

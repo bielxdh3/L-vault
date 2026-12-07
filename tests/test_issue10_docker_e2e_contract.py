@@ -230,6 +230,15 @@ def test_issue10_launcher_transfers_only_its_bind_mounts_to_container_user():
     assert launcher.index("chown -R $runnerOwner") > launcher.index("down --remove-orphans --volumes")
 
 
+def test_issue10_launcher_keeps_host_compose_logs_outside_container_bind_mounts():
+    launcher = (ROOT / "tests" / "run_issue10_docker_e2e.ps1").read_text(encoding="utf-8")
+
+    assert "$composeLogRoot = Join-Path $jobRoot 'host-logs'" in launcher
+    assert "New-Item -ItemType Directory -Path $evidenceRoot, $controlRoot, $custodyRoot, $buildRoot, $composeLogRoot" in launcher
+    assert "Join-Path $composeLogRoot 'compose-capture.log'" in launcher
+    assert "Join-Path $composeLogRoot 'compose-verify.log'" in launcher
+
+
 def test_issue10_launcher_streams_compose_output_before_command_exit(tmp_path):
     powershell = shutil.which("pwsh") or shutil.which("powershell") or shutil.which("powershell.exe")
     if not powershell:
@@ -308,8 +317,8 @@ $env:OS = 'Linux'
     output = "\n".join(lines)
     assert exit_code == 0, output
     assert "[buildkit] phase=verify" in output
-    capture_logs = list((tmp_path / "data").glob("run-*/evidence/compose-capture.log"))
-    verify_logs = list((tmp_path / "data").glob("run-*/evidence/compose-verify.log"))
+    capture_logs = list((tmp_path / "data").glob("run-*/host-logs/compose-capture.log"))
+    verify_logs = list((tmp_path / "data").glob("run-*/host-logs/compose-verify.log"))
     assert len(capture_logs) == len(verify_logs) == 1
     assert "[buildkit] phase=capture" in capture_logs[0].read_text(encoding="utf-8")
     assert "[buildkit] phase=verify" in verify_logs[0].read_text(encoding="utf-8")
