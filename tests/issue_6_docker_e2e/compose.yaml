@@ -16,6 +16,7 @@ services:
     cpus: 1.0
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
+      - /e2e/workspace:rw,noexec,nosuid,size=256m
     environment:
       LOCALVAULT_ROOT: /e2e/workspace/vault
       PYTHONDONTWRITEBYTECODE: "1"
@@ -26,12 +27,6 @@ services:
         source: ${LV6_E2E_SOURCE:?run.ps1 must create the generated source tree}
         target: /e2e/source
         read_only: true
-      - type: volume
-        source: workspace
-        target: /e2e/workspace
     labels:
       localvault.issue: "6"
       localvault.fixture-provenance: "generated-synthetic"
-
-volumes:
-  workspace:

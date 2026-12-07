@@ -13,8 +13,15 @@ from zipfile import ZipFile
 from fixture_data import FIXTURE_LABEL, fingerprint
 
 
-def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["localvault", *args], capture_output=True, text=True, check=False)
+def _progress(stage: str, status: str) -> None:
+    print(f"[issue6-e2e] stage={stage} status={status}", file=sys.stderr, flush=True)
+
+
+def _run_cli(stage: str, *args: str) -> subprocess.CompletedProcess[str]:
+    _progress(stage, "started")
+    result = subprocess.run(["localvault", stage, *args], capture_output=True, text=True, check=False)
+    _progress(stage, f"completed exit_code={result.returncode}")
+    return result
 
 
 def _safe_output(result: subprocess.CompletedProcess[str], vault_root: Path, source_root: Path) -> str:
@@ -164,6 +171,7 @@ def main() -> None:
     catalog_before = [
         (int(row["id"]), str(row["path"]), str(row["sha256"]), int(row["size"])) for row in catalog
     ]
+    _progress("restore_drill", "started")
     drill_result = recovery.run_restore_drill(
         vault_root,
         sample_size=100,
@@ -176,6 +184,7 @@ def main() -> None:
             str(vault_root), "<generated-vault>"
         )
         raise AssertionError(f"generated backup restore drill failed: {details}")
+    _progress("restore_drill", "completed")
     drill = recovery.latest_restore_drill(vault_root)
     assert drill is not None and drill["status"] == "passed", "restore drill result was not durably recorded"
     assert drill["evidence"]["run_id"] == drill_result["evidence"]["run_id"]
@@ -208,6 +217,7 @@ def main() -> None:
 
     bounded_sample_size = 3
     bounded_max_bytes = 64 * 1024 * 1024
+    _progress("sample_reproducibility", "started")
     bounded_runs = [
         recovery.run_restore_drill(
             vault_root,
@@ -217,6 +227,7 @@ def main() -> None:
         )
         for _ in range(2)
     ]
+    _progress("sample_reproducibility", "completed")
     assert all(result["status"] == "passed" for result in bounded_runs)
     first_bounded_sample = bounded_runs[0]["selected_sample"]
     second_bounded_sample = bounded_runs[1]["selected_sample"]
@@ -227,12 +238,14 @@ def main() -> None:
     assert first_bounded_sample["order"] == "vault index id ascending"
     assert first_bounded_sample["items"] == second_bounded_sample["items"]
 
+    _progress("byte_limit_rejection", "started")
     byte_limit_result = recovery.run_restore_drill(
         vault_root,
         sample_size=bounded_sample_size,
         max_bytes=1,
         synthetic=True,
     )
+    _progress("byte_limit_rejection", "completed")
     byte_limit_failure = next(
         failure for failure in byte_limit_result["failures"] if failure["stage"] == "preflight"
     )
@@ -245,6 +258,7 @@ def main() -> None:
     assert byte_limit_result["evidence"]["persisted"] is True
     assert byte_limit_result["fixture"]["synthetic"] is True
 
+    _progress("frequency_gate", "started")
     frequency_result = recovery.run_restore_drill(
         vault_root,
         sample_size=bounded_sample_size,
@@ -252,6 +266,7 @@ def main() -> None:
         max_bytes=bounded_max_bytes,
         synthetic=True,
     )
+    _progress("frequency_gate", "completed")
     assert frequency_result["status"] == "not_due"
     assert frequency_result["frequency_policy"]["frequency"] == "weekly"
     assert frequency_result["frequency_policy"]["not_due"] is True
@@ -270,12 +285,14 @@ def main() -> None:
 
     recovery.execute_restore = report_synthetic_partial_restore
     try:
+        _progress("partial_restore_diagnostics", "started")
         partial_failure_result = recovery.run_restore_drill(
             vault_root,
             sample_size=bounded_sample_size,
             max_bytes=bounded_max_bytes,
             synthetic=True,
         )
+        _progress("partial_restore_diagnostics", "completed")
     finally:
         recovery.execute_restore = original_execute_restore
     partial_failure = next(
@@ -293,6 +310,7 @@ def main() -> None:
     assert partial_failure_result["fixture"]["synthetic"] is True
     assert partial_failure_result["fixture"]["real_backup"] is False
 
+    _progress("final_integrity", "started")
     source_after = fingerprint(source_root)
     assert source_after == source_before, "protected generated source changed during backup or restore"
     source_backup_after = fingerprint(vault_root / "vault")
@@ -312,6 +330,7 @@ def main() -> None:
     assert backup_after is not None and tuple(backup_after) == (
         run_id, backup_status, backup_imported, backup_failed, backup_run["warnings"]
     )
+    _progress("final_integrity", "completed")
 
     print(
         json.dumps(
