@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -60,3 +62,70 @@ def test_ingest_photos_takeout_dry_run_counts_media_inside_zip_without_extractin
     assert not any(p.photos.rglob("*"))
     with db.connect(p.db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM photo_items").fetchone()[0] == 0
+
+
+def test_ingest_matches_duplicate_index_sidecar_without_mutating_sources(tmp_path: Path):
+    from PIL import Image
+
+    root = tmp_path / "vault"
+    p = ensure_directories(root)
+    db.init_db(p.db)
+    takeout_dir = p.google_takeout_inbox / "Takeout" / "Photos"
+    takeout_dir.mkdir(parents=True)
+    media = takeout_dir / "2025-04-28(3516).jpg"
+    sidecar = takeout_dir / "2025-04-28.jpg.supplemental-metadata(3516).json"
+    image = Image.new("RGB", (8, 6), "blue")
+    image.save(media)
+    sidecar.write_text(json.dumps({
+        "title": media.name,
+        "photoTakenTime": {"timestamp": "1600000000"},
+        "creationTime": {"timestamp": "1700000000"},
+    }), encoding="utf-8")
+    source_fingerprints = {
+        path: (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+        for path in (media, sidecar)
+    }
+
+    report = ingest_photos_takeout(p, RunReport(source="test", mode="takeout"))
+
+    assert report.imported_count == 1
+    assert all((path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()) == (mtime, digest)
+               for path, (digest, mtime) in source_fingerprints.items())
+    with db.connect(p.db) as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(photo_items)")}
+        assert "capture_time" in columns
+        row = conn.execute("SELECT * FROM photo_items").fetchone()
+    assert row["capture_time"] == "2020-09-13T12:26:40+00:00"
+    assert row["capture_time_source"] == "takeout_photo_taken_time"
+    assert row["takeout_creation_time"] == "2023-11-14T22:13:20+00:00"
+    assert row["imported_at"] != row["capture_time"]
+    assert row["sidecar_path"]
+    assert (hashlib.sha256(Path(row["path"]).read_bytes()).hexdigest(),
+            Path(row["path"]).stat().st_mtime_ns) == source_fingerprints[media]
+    assert (hashlib.sha256(Path(row["sidecar_path"]).read_bytes()).hexdigest(),
+            Path(row["sidecar_path"]).stat().st_mtime_ns) == source_fingerprints[sidecar]
+
+
+def test_ingest_reports_ambiguous_sidecars_without_applying_either(tmp_path: Path):
+    import json
+
+    from PIL import Image
+
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    takeout_dir = p.google_takeout_inbox / "Takeout" / "Photos"
+    takeout_dir.mkdir(parents=True)
+    media = takeout_dir / "photo.jpg"
+    Image.new("RGB", (8, 6), "green").save(media)
+    payload = json.dumps({"title": media.name, "photoTakenTime": {"timestamp": "1600000000"}})
+    (takeout_dir / "photo.jpg.json").write_text(payload, encoding="utf-8")
+    (takeout_dir / "photo.jpg.supplemental-metadata.json").write_text(payload, encoding="utf-8")
+
+    report = ingest_photos_takeout(p, RunReport(source="test", mode="takeout"))
+
+    with db.connect(p.db) as conn:
+        row = conn.execute("SELECT sidecar_path, google_metadata_date FROM photo_items").fetchone()
+    assert report.imported_count == 1
+    assert any("Ambiguous Takeout metadata sidecar" in message for message in report.warnings)
+    assert row["sidecar_path"] is None
+    assert row["google_metadata_date"] is None

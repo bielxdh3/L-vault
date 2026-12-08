@@ -166,6 +166,7 @@ def test_timeline_rejects_reversed_date_range(tmp_path: Path):
 
 def test_timeline_location_filter_is_available_only_when_catalog_has_location_metadata(tmp_path: Path):
     client, p = _client(tmp_path)
+    assert client.get("/timeline?location=Rome", follow_redirects=False).status_code == 303
     client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
 
     default_view = client.get("/timeline")
@@ -176,7 +177,6 @@ def test_timeline_location_filter_is_available_only_when_catalog_has_location_me
     assert unsupported.status_code == 422
 
     with db.connect(p.db) as conn:
-        conn.execute("ALTER TABLE photo_items ADD COLUMN location TEXT")
         conn.execute(
             """INSERT INTO photo_items
                (filename, path, media_type, google_metadata_date, location)
