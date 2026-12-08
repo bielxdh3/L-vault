@@ -1,5 +1,7 @@
 # Issue 18 gallery and indexing evaluation
 
+> **Historical research snapshot (2026-12-04).** This report describes L-vault `main` at `10c61d3`; the capability gaps and recommendations below apply to that historical tree, not current `main`. At this PR's base (`main` at `8e5ba36`), L-vault already has generated previews ([`previews.py`](https://github.com/bielxdh3/L-vault/blob/8e5ba3657b8d76ffc523a4f659557c50224f8490/src/localvault/previews.py)), a `/timeline` route ([`viewer.py`](https://github.com/bielxdh3/L-vault/blob/8e5ba3657b8d76ffc523a4f659557c50224f8490/src/localvault/viewer.py#L796)), and camera/location catalog fields ([`db.py`](https://github.com/bielxdh3/L-vault/blob/8e5ba3657b8d76ffc523a4f659557c50224f8490/src/localvault/db.py#L63)). See the [related Issue 18 media-indexing research](https://github.com/bielxdh3/L-vault/blob/8e5ba3657b8d76ffc523a4f659557c50224f8490/docs/research/issue-18-media-indexing.md) for its separately pinned snapshot; recheck source before using either report to plan implementation.
+
 - Research snapshot: 2026-12-04
 - Issue: [#18: evaluate Immich as a gallery and indexing reference](https://github.com/bielxdh3/L-vault/issues/18)
 - Published L-vault base: `main` at `10c61d334827e4909ed23dfce6b000e2d75728b8` (verified with `git ls-remote origin refs/heads/main`).
@@ -19,7 +21,7 @@ These are repository-source observations, not claims of browser acceptance. The 
 
 ## Captured synthetic benchmark
 
-The prior synthetic run at L-vault `10c61d334827e4909ed23dfce6b000e2d75728b8` reported:
+The following values are retained from the research snapshot at L-vault `10c61d334827e4909ed23dfce6b000e2d75728b8`:
 
 | Measurement | Captured result | Scope |
 | --- | ---: | --- |
@@ -27,7 +29,7 @@ The prior synthetic run at L-vault `10c61d334827e4909ed23dfce6b000e2d75728b8` re
 | In-process route p95 | Up to 74 ms | Same synthetic benchmark; not a browser timing |
 | Aggregate original-media response bodies for all 80 items | 118.5 MiB | Same fixture; originals, not thumbnail output |
 
-**Evidence boundary:** these values are retained as measurements from the prior synthetic benchmark identified in the task. This checkout contains no benchmark runner, raw output, or machine/runtime record for that run, so the exact measurements could not be independently reproduced here. Treat them as captured evidence at the pinned commit, not as a statistically characterized performance guarantee. The 8,000 catalog rows and generated media are synthetic; no user photos, videos, EXIF, GPS, Takeout exports, or production backups were used or inspected for these numbers.
+**Evidence boundary:** the benchmark runner, raw output, and machine/runtime record were not preserved with this report. The figures are an unverified historical record and cannot be independently reproduced from the repository. The original notes describe an 8,000-row synthetic fixture and say no personal media or production backups were used, but that characterization cannot be independently checked without the missing artifacts. These figures do not establish a statistically characterized performance guarantee.
 
 **Browser behavior is unmeasured.** The in-process p95 excludes browser rendering, image decode, layout/paint, JavaScript scheduling, user interaction, accessibility behavior, cache state, and end-to-end transport. The reported response-body total is not a measured browser transfer total and does not establish how many items a user actually opens. No claim is made about scrolling smoothness, time to first useful image, memory use, mobile behavior, or perceived responsiveness.
 
@@ -73,4 +75,4 @@ Tests should prove that reads remain within the configured vault root, protected
 
 ## Decision boundary
 
-Research only. No gallery implementation, real-data inspection, backup/configuration modification, Immich deployment, merge, or issue closure was performed. Before implementation, obtain explicit scope approval, agree on metadata/date semantics and browser acceptance criteria, and perform a focused dependency/license review. The documentation can be folded into a later maintenance PR; this worker is not opening a docs-only PR.
+Research only. No gallery implementation, real-data inspection, backup/configuration modification, Immich deployment, merge, or issue closure was performed. Before implementation, obtain explicit scope approval, agree on metadata/date semantics and browser acceptance criteria, and perform a focused dependency/license review.
