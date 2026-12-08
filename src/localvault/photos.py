@@ -61,13 +61,15 @@ def _dry_run_photos_zip(zip_path: Path, report: RunReport) -> None:
             report.storage_added += int(info.file_size or 0)
 
 
-def scan_existing_media(p: VaultPaths, report: RunReport, dry_run: bool = False) -> RunReport:
+def scan_existing_media(
+    p: VaultPaths, report: RunReport, dry_run: bool = False, missing_roots: tuple[Path, ...] = (),
+) -> RunReport:
     with db.connect(p.db) as conn:
         seen_media: set[Path] = set()
         digest_cache: dict[Path, str] = {}
         complete = True
         for root in (p.photos, p.videos):
-            if root.is_symlink() or root.is_junction() or not root.is_dir():
+            if root in missing_roots or root.is_symlink() or root.is_junction() or not root.is_dir():
                 report.error(root, "Media root is unavailable; missing-file reconciliation was skipped.")
                 complete = False
                 continue

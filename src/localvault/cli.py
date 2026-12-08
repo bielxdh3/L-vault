@@ -497,7 +497,11 @@ def open_inboxes(root: Path = root_option()):
 
 @app.command("scan-media")
 def scan_media(root: Path = root_option(), dry_run: bool = dry_option()):
-    finish_cli_command(run_with_report(root, "vault", "scan_media", scan_existing_media, dry_run=dry_run))
+    media_paths = paths(root)
+    missing_roots = tuple(path for path in (media_paths.photos, media_paths.videos) if not path.is_dir())
+    finish_cli_command(run_with_report(
+        root, "vault", "scan_media", scan_existing_media, dry_run=dry_run, missing_roots=missing_roots,
+    ))
 
 
 @app.command("semantic-index")

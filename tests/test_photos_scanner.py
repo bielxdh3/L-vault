@@ -196,6 +196,27 @@ def test_scan_media_command_updates_changed_missing_and_restored_media(tmp_path:
     assert restored["is_available"] == 1
 
 
+def test_scan_media_command_preserves_rows_when_media_root_was_missing(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    media = p.photos / "photo.jpg"
+    media.write_bytes(b"indexed before root loss")
+    runner = CliRunner()
+
+    def scan():
+        result = runner.invoke(app, ["scan-media", "--root", str(p.root)])
+        assert result.exit_code == 0, result.output
+
+    scan()
+    media.unlink()
+    p.photos.rmdir()
+
+    scan()
+
+    with db.connect(p.db) as conn:
+        row = conn.execute("SELECT is_available FROM photo_items WHERE path=?", (str(media),)).fetchone()
+    assert row["is_available"] == 1
+
+
 def test_scan_keeps_completed_file_work_when_another_file_fails_and_resumes(tmp_path: Path, monkeypatch):
     from localvault import photos
 
