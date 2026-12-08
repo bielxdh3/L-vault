@@ -70,6 +70,66 @@ def test_gallery_pages_are_stable_bounded_and_preserve_filters(tmp_path: Path):
     assert 'data-gallery-date-group=' not in alphabetic.text
 
 
+def test_gallery_camera_and_location_filters_preserve_state_across_pages(tmp_path: Path):
+    client, paths = _client(tmp_path)
+    with db.connect(paths.db) as conn:
+        for number in range(81):
+            conn.execute(
+                """INSERT INTO photo_items (filename, path, media_type, creation_date, album, camera, location)
+                   VALUES (?, ?, 'photo', '2024-05-01', 'Trip', 'Canon EOS R5', '37.421998,-122.084000')""",
+                (f"matching-{number:03}.jpg", str(tmp_path / f"matching-{number:03}.jpg")),
+            )
+        conn.executemany(
+            """INSERT INTO photo_items (filename, path, media_type, creation_date, album, camera, location)
+               VALUES (?, ?, 'photo', '2024-05-01', 'Trip', ?, ?)""",
+            [
+                ("other-camera.jpg", str(tmp_path / "other-camera.jpg"), "Nikon Z8", "37.421998,-122.084000"),
+                ("other-location.jpg", str(tmp_path / "other-location.jpg"), "Canon EOS R5", "48.858400,2.294500"),
+            ],
+        )
+
+    filters = {
+        "camera": "Canon EOS R5",
+        "location": "37.421998,-122.084000",
+        "album": "Trip",
+        "date_from": "2024-05-01",
+        "date_to": "2024-05-31",
+        "sort": "date_desc",
+        "layout": "three",
+    }
+    first = client.get("/fotos", params=filters)
+    first_ids = [int(value) for value in re.findall(r'id="item-(\d+)"', first.text)]
+
+    assert first.status_code == 200
+    assert len(first_ids) == 80
+    assert 'data-gallery-total="81"' in first.text
+    assert '<label class="sr-only" for="camera-filter">Câmera</label>' in first.text
+    assert '<label class="sr-only" for="location-filter">Localização</label>' in first.text
+    assert 'name="camera"' in first.text
+    assert 'value="Canon EOS R5" selected' in first.text
+    assert 'value="37.421998,-122.084000" selected' in first.text
+    next_href = re.search(r'<a[^>]*data-gallery-load-next[^>]*href="([^"]+)"', first.text)
+    assert next_href is not None
+    next_url = next_href.group(1).replace("&amp;", "&")
+    assert parse_qs(urlparse(next_url).query) == {
+        **{key: [value] for key, value in filters.items()},
+        "page": ["2"],
+    }
+
+    second = client.get(next_url)
+    second_ids = [int(value) for value in re.findall(r'id="item-(\d+)"', second.text)]
+    assert second.status_code == 200
+    assert len(second_ids) == 1
+    assert set(first_ids).isdisjoint(second_ids)
+    assert 'data-gallery-total="81"' in second.text
+    assert 'value="Canon EOS R5" selected' in second.text
+    assert 'value="37.421998,-122.084000" selected' in second.text
+
+    script = (Path(__file__).resolve().parents[1] / "src" / "localvault" / "static" / "media_viewer.js").read_text(encoding="utf-8")
+    assert "new URL(window.location.href)" in script
+    assert 'url.searchParams.set("page", String(page))' in script
+
+
 def test_gallery_groups_day_month_year_precision_without_changing_dates(tmp_path: Path):
     client, paths = _client(tmp_path)
     values = (
@@ -103,9 +163,13 @@ def test_gallery_window_and_viewer_keyboard_navigation_are_accessible():
     root = Path(__file__).resolve().parents[1]
     template = (root / "src" / "localvault" / "templates" / "fotos.html").read_text(encoding="utf-8")
     script = (root / "src" / "localvault" / "static" / "media_viewer.js").read_text(encoding="utf-8")
+    styles = (root / "src" / "localvault" / "static" / "styles.css").read_text(encoding="utf-8")
 
     assert 'data-media-viewer-previous' in template
     assert 'data-media-viewer-next' in template
+    assert 'label class="sr-only" for="camera-filter"' in template
+    assert 'label class="sr-only" for="location-filter"' in template
+    assert ".media-filters{grid-template-columns:2fr minmax(130px,.8fr) 1fr minmax(150px,.9fr) minmax(150px,1fr) repeat(2,minmax(145px,.8fr)) minmax(130px,.8fr) minmax(130px,.8fr) auto auto}" in styles
     assert 'aria-live="polite"' in template
     assert "IntersectionObserver" in script
     assert "MAX_RENDERED_PAGES = 3" in script

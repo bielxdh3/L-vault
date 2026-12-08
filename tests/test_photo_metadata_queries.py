@@ -1,10 +1,12 @@
 from pathlib import Path
 
+import sqlite3
+
 import pytest
 
 from localvault import db
 from localvault.config import ensure_directories
-from localvault.photo_metadata import photo_filter_options, query_photo_page
+from localvault.photo_metadata import photo_filter_clauses, photo_filter_options, query_photo_page
 
 
 def test_camera_and_location_filters_return_only_matching_catalog_rows(tmp_path: Path):
@@ -27,6 +29,8 @@ def test_camera_and_location_filters_return_only_matching_catalog_rows(tmp_path:
 
     assert options.cameras == ("Canon EOS R5", "Nikon Z8")
     assert options.locations == ("37.421998,-122.084000", "48.858400,2.294500")
+    assert options.camera_available
+    assert options.location_available
     assert camera_page.total == 2
     assert len(camera_page.items) == 1
     assert camera_page.items[0]["filename"] == "a.jpg"
@@ -56,3 +60,19 @@ def test_metadata_filter_page_validates_bounds_and_uses_stable_order(tmp_path: P
     assert page.items[0]["filename"] == "b.jpg"
     assert options.cameras == ()
     assert options.locations == ()
+    assert options.camera_available
+    assert options.location_available
+
+
+def test_metadata_filter_helpers_handle_catalogs_without_metadata_columns():
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute("CREATE TABLE photo_items (id INTEGER PRIMARY KEY, filename TEXT)")
+
+    options = photo_filter_options(connection)
+    assert not options.camera_available
+    assert not options.location_available
+    with pytest.raises(ValueError, match="camera filter is unavailable"):
+        photo_filter_clauses(connection, camera="Canon EOS R5")
+    with pytest.raises(ValueError, match="location filter is unavailable"):
+        query_photo_page(connection, location="37.421998,-122.084000")
