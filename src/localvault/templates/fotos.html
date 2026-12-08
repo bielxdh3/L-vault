@@ -57,12 +57,9 @@
         data-media-file="/file?path={{ item.path|urlencode }}"
         aria-label="Abrir {{ item.filename }}"
       >
-        {% if item.media_type=="photo" %}
-          <img src="/file?path={{ item.path|urlencode }}" alt="{{ item.filename }}" loading="lazy" decoding="async">
-        {% else %}
-          <video muted preload="metadata" playsinline><source src="/file?path={{ item.path|urlencode }}"></video>
-          <span>Vídeo</span>
-        {% endif %}
+        <img src="/preview/{{ item.id }}" alt="{{ item.filename }}" loading="lazy" decoding="async" data-preview-image>
+        {% if item.media_type=="video" %}<span>V&#237;deo</span>{% endif %}
+        <span class="preview-fallback" role="status" hidden>Pr&#233;via indispon&#237;vel</span>
       </a>
     {% else %}
       <div class="media-thumb missing-tile" aria-label="{{ item.filename }} ausente">Ausente</div>
@@ -114,5 +111,5 @@
   </div>
 </dialog>
 
-<script src="/static/media_viewer.js?v=20260916" defer></script>
+<script src="/static/media_viewer.js?v=20261208" defer></script>
 {% endblock %}

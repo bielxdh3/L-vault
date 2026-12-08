@@ -1,6 +1,18 @@
 (() => {
   "use strict";
 
+  function showPreviewFallback(image) {
+    if (!(image instanceof HTMLImageElement)) return;
+    image.hidden = true;
+    const fallback = image.parentElement?.querySelector(".preview-fallback");
+    if (fallback instanceof HTMLElement) fallback.hidden = false;
+  }
+
+  document.querySelectorAll("[data-preview-image]").forEach((image) => {
+    image.addEventListener("error", () => showPreviewFallback(image), { once: true });
+    if (image.complete && image.naturalWidth === 0) showPreviewFallback(image);
+  });
+
   const dialog = document.getElementById("media-viewer");
   if (!(dialog instanceof HTMLDialogElement)) return;
 
