@@ -43,6 +43,7 @@ html.media-viewer-open body {
 }
 
 .media-dialog-stage {
+  position: relative;
   display: grid;
   place-items: center;
   min-width: 0;
@@ -51,8 +52,17 @@ html.media-viewer-open body {
   overflow: hidden;
 }
 
-.media-dialog-stage img,
-.media-dialog-stage video {
+.media-dialog-content {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.media-dialog-content img,
+.media-dialog-content video {
   display: block;
   width: auto;
   height: auto;
@@ -62,6 +72,32 @@ html.media-viewer-open body {
   border-radius: 8px;
   box-shadow: var(--shadow-lg);
   background: #080b0a;
+}
+
+.media-viewer-nav {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 8px 12px;
+  color: #fff;
+  background: rgba(17, 23, 21, .82);
+  border-color: rgba(255, 255, 255, .45);
+  transform: translateY(-50%);
+}
+
+.media-viewer-nav:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.media-viewer-prev {
+  left: 12px;
+}
+
+.media-viewer-next {
+  right: 12px;
 }
 
 .media-dialog-info {
@@ -109,7 +145,52 @@ html.media-viewer-open body {
 .media-pagination {
   display: flex;
   justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   margin: 24px 0 0;
+}
+
+.gallery-browser {
+  display: grid;
+  gap: 12px;
+}
+
+.gallery-page-control {
+  display: flex;
+  justify-content: center;
+  min-height: 48px;
+  align-items: center;
+}
+
+.gallery-page-control[hidden] {
+  display: none;
+}
+
+.gallery-pages {
+  display: block;
+  min-height: 1px;
+}
+
+.gallery-page {
+  margin: 0 0 14px;
+}
+
+.gallery-spacer[hidden] {
+  display: none;
+}
+
+.media-date-heading {
+  grid-column: 1 / -1;
+  margin: 6px 0 0;
+  padding: 8px 0;
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
+}
+
+.gallery-status {
+  margin: 0;
+  text-align: center;
 }
 
 /* Make the gallery robust when explicit column presets meet narrow windows. */
@@ -160,8 +241,8 @@ html.media-viewer-open body {
 @media (prefers-reduced-motion: reduce) {
   .media-dialog,
   .media-dialog::backdrop,
-  .media-dialog-stage img,
-  .media-dialog-stage video {
+  .media-dialog-content img,
+  .media-dialog-content video {
     animation: none !important;
     transition: none !important;
   }
