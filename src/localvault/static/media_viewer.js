@@ -384,8 +384,8 @@
     mediaContent.querySelector("video")?.pause();
     mediaContent.replaceChildren();
     document.documentElement.classList.remove("media-viewer-open");
-    if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
-    else gallery?.focus({ preventScroll: true });
+    if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    else gallery?.focus();
     opener = null;
     activeTrigger = null;
   });

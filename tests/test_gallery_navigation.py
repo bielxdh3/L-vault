@@ -111,3 +111,12 @@ def test_gallery_window_and_viewer_keyboard_navigation_are_accessible():
     assert "MAX_RENDERED_PAGES = 3" in script
     assert "ArrowLeft" in script
     assert "ArrowRight" in script
+
+
+def test_gallery_viewer_restores_focus_with_scroll_for_offscreen_targets():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "src" / "localvault" / "static" / "media_viewer.js").read_text(encoding="utf-8")
+    close_handler = script.split('dialog.addEventListener("close", () => {', 1)[1].split("\n  });", 1)[0]
+
+    assert "opener.focus();" in close_handler
+    assert "gallery?.focus();" in close_handler
