@@ -58,7 +58,10 @@ CREATE TABLE IF NOT EXISTS photo_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT, path TEXT NOT NULL UNIQUE,
   sidecar_path TEXT, original_path TEXT, creation_date TEXT, exif_date TEXT,
   google_metadata_date TEXT, file_size INTEGER, mime_type TEXT, sha256 TEXT,
-  width INTEGER, height INTEGER, album TEXT, media_type TEXT, imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  width INTEGER, height INTEGER, album TEXT, media_type TEXT,
+  capture_time TEXT, capture_time_source TEXT, capture_time_conflict INTEGER,
+  takeout_creation_time TEXT, camera TEXT, location TEXT,
+  imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS import_errors (
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, source TEXT, item_path TEXT,
@@ -201,6 +204,15 @@ def init_db(db_path: Path) -> None:
         _migrate_import_run_objects(conn)
         _ensure_column(conn, "gmail_attachments", "content_id", "TEXT")
         _ensure_column(conn, "gmail_attachments", "is_inline", "INTEGER NOT NULL DEFAULT 0")
+        for column in {
+            "capture_time": "TEXT",
+            "capture_time_source": "TEXT",
+            "capture_time_conflict": "INTEGER",
+            "takeout_creation_time": "TEXT",
+            "camera": "TEXT",
+            "location": "TEXT",
+        }.items():
+            _ensure_column(conn, "photo_items", *column)
         for column, definition in {
             "source_label": "TEXT",
             "target_label": "TEXT",

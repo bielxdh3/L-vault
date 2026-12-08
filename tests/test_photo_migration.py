@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import yaml
@@ -66,3 +67,33 @@ def test_migration_preserves_same_size_files_with_different_content(tmp_path: Pa
     assert new_photo.read_bytes() == b"new!"
     assert preserved_old_photo.read_bytes() == b"old!"
     assert not old_photo.exists()
+
+
+def test_init_db_adds_photo_metadata_columns_without_rewriting_existing_rows(tmp_path: Path):
+    database = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(database) as conn:
+        conn.execute("""CREATE TABLE photo_items (
+            id INTEGER PRIMARY KEY, filename TEXT, path TEXT NOT NULL UNIQUE,
+            sidecar_path TEXT, original_path TEXT, creation_date TEXT, exif_date TEXT,
+            google_metadata_date TEXT, file_size INTEGER, mime_type TEXT, sha256 TEXT,
+            width INTEGER, height INTEGER, album TEXT, media_type TEXT,
+            imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        conn.execute(
+            """INSERT INTO photo_items
+               (filename,path,creation_date,exif_date,google_metadata_date,imported_at)
+               VALUES (?,?,?,?,?,?)""",
+            ("legacy.jpg", "vault/legacy.jpg", "legacy-capture", "legacy-exif", "legacy-takeout", "2020-01-02 03:04:05"),
+        )
+
+    db.init_db(database)
+
+    with db.connect(database) as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(photo_items)")}
+        assert {"capture_time", "capture_time_source", "capture_time_conflict", "takeout_creation_time", "camera", "location"} <= columns
+        row = conn.execute("SELECT * FROM photo_items WHERE filename='legacy.jpg'").fetchone()
+    assert row["creation_date"] == "legacy-capture"
+    assert row["exif_date"] == "legacy-exif"
+    assert row["google_metadata_date"] == "legacy-takeout"
+    assert row["imported_at"] == "2020-01-02 03:04:05"
+    assert row["capture_time"] is None

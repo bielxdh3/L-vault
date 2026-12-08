@@ -41,7 +41,10 @@ def timeline_filter_options(connection: sqlite3.Connection) -> TimelineFilterOpt
         sources.append("photos")
         media_types.extend(photo_media)
     columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(photo_items)").fetchall()}
-    return TimelineFilterOptions(tuple(sources), tuple(sorted(set(media_types))), "location" in columns)
+    location_available = "location" in columns and bool(connection.execute(
+        "SELECT 1 FROM photo_items WHERE location IS NOT NULL AND TRIM(location) != '' LIMIT 1"
+    ).fetchone())
+    return TimelineFilterOptions(tuple(sources), tuple(sorted(set(media_types))), location_available)
 
 
 def _normalize_exif_timestamp(value: str) -> str:
