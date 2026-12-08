@@ -187,16 +187,22 @@ def _valid_cached_preview(path: Path) -> bool:
 def _prune_cache(cache_root: Path) -> None:
     files: list[tuple[int, int, Path]] = []
     total_bytes = 0
-    for format_name in _PREVIEW_FORMATS.values():
-        cache_dir = cache_root / PREVIEW_VERSION / format_name
+    for version_dir in cache_root.glob("v*"):
         try:
-            entries = cache_dir.glob("*.jpg")
-            for path in entries:
-                if path.is_symlink() or not path.is_file():
+            if version_dir.is_symlink() or not version_dir.is_dir():
+                continue
+            for cache_dir in version_dir.iterdir():
+                if cache_dir.is_symlink() or not cache_dir.is_dir():
                     continue
-                info = path.stat()
-                files.append((info.st_atime_ns, info.st_size, path))
-                total_bytes += info.st_size
+                for path in cache_dir.glob("*.jpg"):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    try:
+                        info = path.stat()
+                    except OSError:
+                        continue
+                    files.append((info.st_atime_ns, info.st_size, path))
+                    total_bytes += info.st_size
         except OSError:
             continue
 

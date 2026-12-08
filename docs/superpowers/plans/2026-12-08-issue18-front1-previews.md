@@ -40,12 +40,12 @@
 - Cache key path includes `v1`, `photo-jpeg` or `video-jpeg`, and the actual lowercase SHA-256 digest.
 - Shared limits: maximum dimension 480 pixels; photo decode ceiling 20,000,000 pixels; 2 concurrent jobs; 256 MiB cache; 1 MiB hash chunks; FFmpeg timeout 8 seconds and 1 thread.
 
-- [ ] Write tests for generated photo JPEG dimensions, metadata removal, content-hash identity, cache reuse, and source byte/hash/mtime invariance.
-- [ ] Write tests that malformed and unsupported files return `None`; video tests capture fixed FFmpeg arguments and timeout through a controlled runner, and missing FFmpeg returns `None`.
-- [ ] Run `pytest tests/test_previews.py -q` and confirm failures are caused by the missing module/API.
-- [ ] Implement only the functions and cache behavior needed by those tests, including LRU pruning to 256 MiB and atomic output replacement.
-- [ ] Run `pytest tests/test_previews.py -q`; confirm photo generation and failure handling pass. Record that real FFmpeg decoding is not available if it remains absent.
-- [ ] Commit the preview module and tests after the test output is green.
+- [x] Write tests for generated photo JPEG dimensions, metadata removal, content-hash identity, cache reuse, and source byte/hash/mtime invariance.
+- [x] Write tests that malformed and unsupported files return `None`; video tests capture fixed FFmpeg arguments and timeout through a controlled runner, and missing FFmpeg returns `None`.
+- [x] Run `pytest tests/test_previews.py -q` and confirm failures are caused by the missing module/API.
+- [x] Implement only the functions and cache behavior needed by those tests, including LRU pruning to 256 MiB and atomic output replacement.
+- [x] Run `pytest tests/test_previews.py -q`; confirm photo generation and failure handling pass. Record that real FFmpeg decoding is not available if it remains absent.
+- [x] Commit the preview module and tests after the test output is green.
 
 ### Task 2: Authenticated route and minimal gallery wiring
 
@@ -61,10 +61,10 @@
 - Only serve previews for registered files that pass the existing canonical vault-path check; do not expose the cache via static mounting.
 - The gallery uses `/preview/{item_id}` for tile images, while `data-media-src`, `data-media-file`, details, and explicit open-file links continue using the original `/file` route.
 
-- [ ] Add tests for unauthenticated access, authenticated preview response, missing item/source, out-of-vault catalog path, grid preview URL, original viewer URL retention, and unavailable-image fallback.
-- [ ] Run `pytest tests/test_viewer_previews.py -q` and confirm failures before implementation.
-- [ ] Add the route and grid fallback without changing gallery filter or metadata-query logic.
-- [ ] Run `pytest tests/test_viewer_previews.py tests/test_previews.py tests/test_viewer_file_route.py tests/test_viewer_rich.py -q`; confirm all affected route, preview, and original-file checks pass.
-- [ ] Run a final bounded verification, inspect the diff and working tree, and confirm no shared Front 3 query/filter edits.
+- [x] Add tests for unauthenticated access, authenticated preview response, missing item/source, out-of-vault catalog path, grid preview URL, original viewer URL retention, and unavailable-image fallback.
+- [x] Run `pytest tests/test_viewer_previews.py -q` and confirm failures before implementation.
+- [x] Add the route and grid fallback without changing gallery filter or metadata-query logic.
+- [x] Run `pytest tests/test_viewer_previews.py tests/test_previews.py tests/test_viewer_file_route.py tests/test_viewer_rich.py -q`; confirm all affected route, preview, and original-file checks pass.
+- [x] Run a final bounded verification, inspect the diff and working tree, and confirm no shared Front 3 query/filter edits.
 - [ ] Commit and push the verified work; create the draft PR through the global wrapper and request `/orcauditor review` on that PR immediately.
 

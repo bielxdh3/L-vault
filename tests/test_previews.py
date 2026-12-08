@@ -102,6 +102,9 @@ def test_photo_pixel_ceiling_rejects_oversized_decode(tmp_path: Path, monkeypatc
 def test_video_preview_uses_fixed_local_ffmpeg_and_reencodes_without_metadata(tmp_path: Path, monkeypatch):
     source = tmp_path / "local-video.mp4"
     source.write_bytes(b"synthetic local video bytes")
+    original = source.read_bytes()
+    original_digest = hashlib.sha256(original).hexdigest()
+    original_mtime = source.stat().st_mtime_ns
     local_ffmpeg = tmp_path / "ffmpeg.exe"
     captured: dict[str, object] = {}
 
@@ -117,6 +120,8 @@ def test_video_preview_uses_fixed_local_ffmpeg_and_reencodes_without_metadata(tm
     preview = previews.generate_preview(source, tmp_path / "cache", "video")
 
     assert preview is not None
+    video_digest = hashlib.sha256(original).hexdigest()
+    assert preview.relative_to(tmp_path / "cache").as_posix() == f"v1/video-jpeg/{video_digest}.jpg"
     command = captured["command"]
     kwargs = captured["kwargs"]
     assert command[0] == str(local_ffmpeg)
@@ -131,6 +136,9 @@ def test_video_preview_uses_fixed_local_ffmpeg_and_reencodes_without_metadata(tm
     with Image.open(preview) as image:
         assert image.size == (480, 360)
         assert image.getexif() == {}
+    assert source.read_bytes() == original
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == original_digest
+    assert source.stat().st_mtime_ns == original_mtime
 
 
 def test_video_preview_falls_back_when_ffmpeg_is_missing_or_times_out(tmp_path: Path, monkeypatch):
@@ -161,7 +169,9 @@ def test_cache_pruning_removes_least_recently_used_files_to_byte_cap(tmp_path: P
     cache = tmp_path / "cache"
     cache_dir = cache / "v1" / "photo-jpeg"
     cache_dir.mkdir(parents=True)
-    files = [cache_dir / f"{index}.jpg" for index in range(3)]
+    old_cache_dir = cache / "v0" / "photo-jpeg"
+    old_cache_dir.mkdir(parents=True)
+    files = [old_cache_dir / "0.jpg", cache_dir / "1.jpg", cache_dir / "2.jpg"]
     for index, path in enumerate(files, start=1):
         path.write_bytes(bytes([index]) * 40)
         os.utime(path, ns=(index * 1_000_000_000, index * 1_000_000_000))
@@ -171,7 +181,7 @@ def test_cache_pruning_removes_least_recently_used_files_to_byte_cap(tmp_path: P
 
     assert not files[0].exists()
     assert files[1].exists() and files[2].exists()
-    assert sum(path.stat().st_size for path in cache_dir.glob("*.jpg")) <= 80
+    assert sum(path.stat().st_size for path in cache.rglob("*.jpg")) <= 80
 
 
 def test_video_decoder_work_never_exceeds_two_concurrent_jobs(tmp_path: Path, monkeypatch):

@@ -36,3 +36,11 @@ Add `/preview/{item_id}` behind the existing authentication middleware. It loads
 ## Verification
 
 Disposable tests cover photo output dimensions and metadata removal, hash/version cache identity, cache bounds, missing/corrupt/unsupported media, video subprocess arguments and time limits, authenticated access, vault path isolation, grid preview wiring, retained original URLs, and original byte/hash/timestamp invariance. Report synthetic transfer/time/resource evidence separately from real media measurements. Real FFmpeg video decoding and interactive Windows/browser checks are reported unavailable if the local binary or browser fixture is unavailable.
+
+## Verification record
+
+- Before implementation, `tests/test_previews.py` failed during collection because `localvault.previews` did not exist. Before the route/template/script patch, the gallery regressions had 5 failures and 1 pass, with the preview endpoint absent and no fallback wiring.
+- On Windows with Python 3.14.4, the focused affected suite passed: 30 tests across `test_viewer_previews.py`, `test_previews.py`, `test_viewer_file_route.py`, `test_viewer_rich.py`, and `test_media_viewer_contract.py`. After adding an additional video cache-key assertion, `test_previews.py` passed again (8 tests).
+- Synthetic measurement only: a generated 4,521,224-byte JPEG produced a 55,447-byte preview (98.8% smaller); local cold generation took 69.6 ms and a cached request took 5.8 ms. This is one disposable noise-image fixture, not representative real-media performance.
+- The tests confirm that source and sidecar bytes, catalog SHA-256, and modification timestamps remain unchanged, and cover auth, missing/out-of-vault paths, EXIF/GPS removal, the 20 MP image ceiling, the 256 MiB LRU cap, two concurrent decoder jobs, fixed FFmpeg arguments, and timeout/error fallback.
+- No real FFmpeg executable is on this machine, so video decoding was exercised only through a controlled local test runner. Automated tests ran on Windows, but no interactive browser session was performed.

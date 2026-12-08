@@ -32,6 +32,7 @@ from .control_panel import control_panel_data, start_background_command
 from .clone_roles import PROTECTED_ROLE, SOURCE_ROLE, TARGET_ROLE
 from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider, MODE_LABEL
 from .health import health_snapshot
+from .previews import generate_preview
 from .recovery import latest_restore_drill
 from .replica import replica_status
 from .scheduler import merge_automation_config
@@ -814,6 +815,34 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             runs = conn.execute("SELECT * FROM backup_runs ORDER BY id DESC LIMIT 50").fetchall()
             errors = conn.execute("SELECT * FROM import_errors ORDER BY id DESC LIMIT 100").fetchall()
         return templates.TemplateResponse(request, "reports.html", {"runs": runs, "errors": errors})
+
+    @app.get("/preview/{item_id}")
+    def photo_preview(item_id: int):
+        with db.connect(p.db) as conn:
+            row = conn.execute("SELECT path, media_type FROM photo_items WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise HTTPException(404)
+        media_type = str(row["media_type"] or "").strip().lower()
+        if media_type not in {"photo", "video"}:
+            raise HTTPException(415, "Preview is unavailable for this media type.")
+        try:
+            source = safe_vault_path(p.root, str(row["path"] or ""), require_vault=True)
+            source_value = os.path.abspath(os.path.realpath(os.fspath(source)))
+            vault_root = os.path.abspath(os.path.realpath(os.fspath(p.root / "vault")))
+            if not source_value.startswith(os.path.join(vault_root, "")):
+                raise ValueError("Path is outside the Vault storage folder.")
+        except ValueError:
+            raise HTTPException(403)
+        if not os.path.exists(source_value) or not os.path.isfile(source_value):
+            raise HTTPException(404)
+        preview = generate_preview(Path(source_value), p.root / "cache" / "previews", media_type)
+        if preview is None:
+            raise HTTPException(415, "Preview is unavailable for this file.")
+        return FileResponse(
+            preview,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
     @app.get("/file")
     def file(path: str = Query(...)):
