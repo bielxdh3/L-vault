@@ -7,7 +7,6 @@ on:
   pull_request:
     branches:
       - main
-      - bielxdh3/lv18-front3-metadata
       - gptop02/rust-integrity-foundation
       - gptop02/rust-catalog-projection
       - gptop02/rust-package-prototype
