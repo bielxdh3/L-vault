@@ -33,7 +33,7 @@ def test_manual_report_command_exits_one_when_report_failed(monkeypatch, tmp_pat
 
 
 def test_warning_report_still_exits_zero(monkeypatch, tmp_path):
-    def warn(_paths, report, dry_run=False):
+    def warn(_paths, report, dry_run=False, missing_roots=()):
         report.warn("minor issue")
 
     monkeypatch.setattr("localvault.cli.scan_existing_media", warn)

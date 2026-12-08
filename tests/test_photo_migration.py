@@ -90,10 +90,13 @@ def test_init_db_adds_photo_metadata_columns_without_rewriting_existing_rows(tmp
 
     with db.connect(database) as conn:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(photo_items)")}
-        assert {"capture_time", "capture_time_source", "capture_time_conflict", "takeout_creation_time", "camera", "location"} <= columns
+        assert {"capture_time", "capture_time_source", "capture_time_conflict", "takeout_creation_time", "camera", "location", "sidecar_sha256", "mtime_ns", "is_available"} <= columns
         row = conn.execute("SELECT * FROM photo_items WHERE filename='legacy.jpg'").fetchone()
     assert row["creation_date"] == "legacy-capture"
     assert row["exif_date"] == "legacy-exif"
     assert row["google_metadata_date"] == "legacy-takeout"
     assert row["imported_at"] == "2020-01-02 03:04:05"
     assert row["capture_time"] is None
+    assert row["sidecar_sha256"] is None
+    assert row["mtime_ns"] is None
+    assert row["is_available"] == 1

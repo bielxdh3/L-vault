@@ -20,6 +20,12 @@ Sidecar association accepts conventional adjacent JSON names, an exact JSON `tit
 
 These are internal SQLite helpers, not HTTP endpoints and not authorization checks. A later gallery route must call them only after the existing viewer authentication middleware has authorized the request. The existing timeline's location filter is also shown only when a non-empty location value exists. Gallery controls and preview wiring remain for a later coordinated increment.
 
+## Incremental media scan
+
+`scan-media` indexes every regular file under the existing photo and video vault roots in `files`; recognized image and video extensions also receive metadata rows in `photo_items`. Each pass verifies media and associated sidecar bytes with SHA-256, so a replacement that keeps the same path, size, and mtime is still detected. The scan hashes each path once per pass and skips metadata extraction and `photo_items` writes when media and sidecar content are unchanged. `mtime_ns` records the observed media modification time, `sidecar_sha256` records the matched sidecar content, and `is_available` records whether the media path was present in the last complete scan.
+
+Each file's catalog updates commit independently so a later scan can resume after an interrupted or unreadable file. Missing paths are marked unavailable only after both roots were traversed without errors; an incomplete scan does not infer removals. Restored files are marked available when scanned again. The scanner reads source files and sidecars without modifying their bytes or timestamps, does not follow symbolic links or junction directories, and preserves existing `files.source` and `files.original_path` provenance. `is_available` is an internal index signal; gallery projection remains in the separately coordinated viewer change.
+
 ## Validation evidence
 
 The automated tests use generated, disposable JPEG and JSON fixtures. They check offset/no-offset timestamps, conflicting sources, duplicate and ambiguous sidecars, exact camera/location filter results, additive migration, authenticated location-filter access, and source/copy SHA-256 plus source and sidecar timestamps. A synthetic matcher microbenchmark associated 1,000 media names with 1,000 sidecars in 0.008 seconds; this measures only in-memory name matching, not ingestion or browser performance. No physical photo archive or browser performance is represented.
