@@ -178,7 +178,7 @@ def _index_scanned_file(
         ))
 
     capture_time, capture_source, conflict, takeout_creation, exif_date, google_date, camera, location, width, height = values
-    creation_date = capture_time or modified
+    creation_date = (capture_time or modified) if content_changed else row["creation_date"]
     kind = "video" if path.suffix.lower() in VIDEO_EXTS else "photo"
     original_path = row["original_path"] if row is not None else str(path)
     album = row["album"] if row is not None else _album(path, root)

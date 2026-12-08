@@ -50,6 +50,30 @@ def test_scan_indexes_new_media_and_sidecar_without_mutating_source_files(tmp_pa
     assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in before} == before
 
 
+def test_scan_preserves_legacy_creation_date_when_media_is_unchanged(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    media = p.photos / "legacy.jpg"
+    media.write_bytes(b"legacy photo fixture")
+    scan_existing_media(p, RunReport(source="test", mode="scan_media"))
+
+    legacy_creation_date = "2005-01-02T03:04:05+00:00"
+    with db.connect(p.db) as conn:
+        conn.execute(
+            """UPDATE photo_items
+               SET creation_date=?, exif_date=?, capture_time=NULL, sidecar_sha256=NULL, mtime_ns=NULL
+               WHERE path=?""",
+            (legacy_creation_date, legacy_creation_date, str(media)),
+        )
+
+    scan_existing_media(p, RunReport(source="test", mode="scan_media"))
+
+    with db.connect(p.db) as conn:
+        row = conn.execute("SELECT creation_date,capture_time FROM photo_items WHERE path=?", (str(media),)).fetchone()
+    assert row["creation_date"] == legacy_creation_date
+    assert row["capture_time"] is None
+
+
 def test_scan_hashes_a_sidecar_only_once_per_pass(tmp_path: Path, monkeypatch):
     from localvault import photos
 
