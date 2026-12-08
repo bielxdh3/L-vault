@@ -60,8 +60,8 @@ def test_metadata_filter_page_validates_bounds_and_uses_stable_order(tmp_path: P
     assert page.items[0]["filename"] == "b.jpg"
     assert options.cameras == ()
     assert options.locations == ()
-    assert options.camera_available
-    assert options.location_available
+    assert not options.camera_available
+    assert not options.location_available
 
 
 def test_metadata_filter_helpers_handle_catalogs_without_metadata_columns():
@@ -76,3 +76,19 @@ def test_metadata_filter_helpers_handle_catalogs_without_metadata_columns():
         photo_filter_clauses(connection, camera="Canon EOS R5")
     with pytest.raises(ValueError, match="location filter is unavailable"):
         query_photo_page(connection, location="37.421998,-122.084000")
+
+
+def test_metadata_options_are_hidden_when_columns_have_only_blank_values(tmp_path: Path):
+    paths = ensure_directories(tmp_path / "vault")
+    db.init_db(paths.db)
+    with db.connect(paths.db) as conn:
+        conn.execute(
+            "INSERT INTO photo_items (filename, path, camera, location) VALUES (?, ?, ?, ?)",
+            ("empty.jpg", "private/empty.jpg", "   ", ""),
+        )
+        options = photo_filter_options(conn)
+
+    assert options.cameras == ()
+    assert options.locations == ()
+    assert not options.camera_available
+    assert not options.location_available

@@ -177,11 +177,13 @@ def extract_photo_metadata(media_path: Path, sidecar_path: Path | None) -> Photo
 
 def photo_filter_options(connection: sqlite3.Connection) -> PhotoFilterOptions:
     columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(photo_items)")}
+    cameras = _distinct_values(connection, "camera") if "camera" in columns else ()
+    locations = _distinct_values(connection, "location") if "location" in columns else ()
     return PhotoFilterOptions(
-        cameras=_distinct_values(connection, "camera") if "camera" in columns else (),
-        locations=_distinct_values(connection, "location") if "location" in columns else (),
-        camera_available="camera" in columns,
-        location_available="location" in columns,
+        cameras=cameras,
+        locations=locations,
+        camera_available=bool(cameras),
+        location_available=bool(locations),
     )
 
 

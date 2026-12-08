@@ -124,10 +124,31 @@ def test_gallery_camera_and_location_filters_preserve_state_across_pages(tmp_pat
     assert 'data-gallery-total="81"' in second.text
     assert 'value="Canon EOS R5" selected' in second.text
     assert 'value="37.421998,-122.084000" selected' in second.text
-
     script = (Path(__file__).resolve().parents[1] / "src" / "localvault" / "static" / "media_viewer.js").read_text(encoding="utf-8")
     assert "new URL(window.location.href)" in script
     assert 'url.searchParams.set("page", String(page))' in script
+
+
+def test_gallery_hides_metadata_filters_without_nonempty_values(tmp_path: Path):
+    client, paths = _client(tmp_path)
+    with db.connect(paths.db) as conn:
+        conn.execute(
+            "INSERT INTO photo_items (filename, path, media_type, camera, location) VALUES (?, ?, 'photo', ?, ?)",
+            ("empty-metadata.jpg", str(tmp_path / "empty-metadata.jpg"), "   ", ""),
+        )
+
+    response = client.get("/fotos")
+
+    assert response.status_code == 200
+    assert 'id="camera-filter"' not in response.text
+    assert 'id="location-filter"' not in response.text
+
+
+def test_gallery_filter_grid_wraps_to_available_width():
+    root = Path(__file__).resolve().parents[1]
+    styles = (root / "src" / "localvault" / "static" / "styles.css").read_text(encoding="utf-8")
+
+    assert ".media-filters{grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr))}" in styles
 
 
 def test_gallery_groups_day_month_year_precision_without_changing_dates(tmp_path: Path):
@@ -163,13 +184,11 @@ def test_gallery_window_and_viewer_keyboard_navigation_are_accessible():
     root = Path(__file__).resolve().parents[1]
     template = (root / "src" / "localvault" / "templates" / "fotos.html").read_text(encoding="utf-8")
     script = (root / "src" / "localvault" / "static" / "media_viewer.js").read_text(encoding="utf-8")
-    styles = (root / "src" / "localvault" / "static" / "styles.css").read_text(encoding="utf-8")
 
     assert 'data-media-viewer-previous' in template
     assert 'data-media-viewer-next' in template
     assert 'label class="sr-only" for="camera-filter"' in template
     assert 'label class="sr-only" for="location-filter"' in template
-    assert ".media-filters{grid-template-columns:2fr minmax(130px,.8fr) 1fr minmax(150px,.9fr) minmax(150px,1fr) repeat(2,minmax(145px,.8fr)) minmax(130px,.8fr) minmax(130px,.8fr) auto auto}" in styles
     assert 'aria-live="polite"' in template
     assert "IntersectionObserver" in script
     assert "MAX_RENDERED_PAGES = 3" in script
