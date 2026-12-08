@@ -63,14 +63,156 @@ def _dry_run_photos_zip(zip_path: Path, report: RunReport) -> None:
 
 def scan_existing_media(p: VaultPaths, report: RunReport, dry_run: bool = False) -> RunReport:
     with db.connect(p.db) as conn:
+        seen_media: set[Path] = set()
+        digest_cache: dict[Path, str] = {}
+        complete = True
         for root in (p.photos, p.videos):
-            for path in root.rglob("*"):
-                if path.is_file():
-                    digest = sha256_file(path)
-                    if not dry_run:
-                        db.upsert_file(conn, sha256=digest, path=path, media_type="media", mime_type=guess_mime(path), size=path.stat().st_size, source="scan-media")
-                    report.imported_count += 1
+            if root.is_symlink() or root.is_junction() or not root.is_dir():
+                report.error(root, "Media root is unavailable; missing-file reconciliation was skipped.")
+                complete = False
+                continue
+
+            def on_walk_error(error: OSError) -> None:
+                nonlocal complete
+                complete = False
+                report.error(error.filename or root, str(error))
+
+            for directory, directories, filenames in os.walk(root, onerror=on_walk_error):
+                directories[:] = [
+                    name for name in directories
+                    if not (Path(directory) / name).is_symlink() and not (Path(directory) / name).is_junction()
+                ]
+                directories.sort()
+                filenames.sort()
+                paths = []
+                for name in filenames:
+                    path = Path(directory) / name
+                    try:
+                        if path.is_symlink() or not path.is_file():
+                            continue
+                    except OSError as exc:
+                        report.error(path, str(exc))
+                        complete = False
+                        continue
+                    paths.append(path)
+
+                media_paths = [path for path in paths if path.suffix.lower() in PHOTO_EXTS | VIDEO_EXTS]
+                matches = match_takeout_sidecars(media_paths, [path for path in paths if path.suffix.lower() == ".json"])
+                for path in paths:
+                    if dry_run:
+                        report.imported_count += 1
+                        continue
+                    match = matches.get(path)
+                    try:
+                        if _index_scanned_file(conn, path, root, match, digest_cache):
+                            seen_media.add(path)
+                        conn.commit()
+                        report.imported_count += 1
+                        if match and match.ambiguous:
+                            report.warn(f"Ambiguous Takeout metadata sidecar for {path.name}; sidecar metadata was skipped.")
+                    except Exception as exc:
+                        conn.rollback()
+                        complete = False
+                        report.error(path, str(exc))
+
+        if complete and not dry_run:
+            _mark_missing_media_unavailable(conn, (p.photos, p.videos), seen_media)
+            conn.commit()
     return report
+
+
+def _index_scanned_file(
+    conn, path: Path, root: Path, sidecar_match: SidecarMatch | None, digest_cache: dict[Path, str],
+) -> bool:
+    stat = path.stat()
+    modified = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+    size = int(stat.st_size)
+    digest = digest_cache.get(path)
+    if digest is None:
+        digest = digest_cache[path] = sha256_file(path)
+    mime_type = guess_mime(path)
+    file_row = conn.execute("SELECT sha256,size,mime_type,modified_at FROM files WHERE path=?", (str(path),)).fetchone()
+    if file_row is None:
+        db.upsert_file(
+            conn, sha256=digest, path=path, media_type="media", mime_type=mime_type,
+            size=size, modified_at=modified, source="scan-media",
+        )
+    elif (file_row["sha256"], file_row["size"], file_row["mime_type"], file_row["modified_at"]) != (
+        digest, size, mime_type, modified,
+    ):
+        conn.execute(
+            """UPDATE files SET sha256=?,media_type=COALESCE(media_type,'media'),mime_type=?,size=?,modified_at=?
+               WHERE path=?""",
+            (digest, mime_type, size, modified, str(path)),
+        )
+
+    if path.suffix.lower() not in PHOTO_EXTS | VIDEO_EXTS:
+        return False
+
+    sidecar = sidecar_match.path if sidecar_match and not sidecar_match.ambiguous else None
+    sidecar_digest = digest_cache.get(sidecar) if sidecar else None
+    if sidecar and sidecar_digest is None:
+        sidecar_digest = digest_cache[sidecar] = sha256_file(sidecar)
+    row = conn.execute("SELECT * FROM photo_items WHERE path=?", (str(path),)).fetchone()
+    content_changed = row is None or row["sha256"] != digest or row["sidecar_sha256"] != sidecar_digest
+    mtime_ns = int(stat.st_mtime_ns)
+    association_changed = row is None or row["sidecar_path"] != (str(sidecar) if sidecar else None)
+    changed = (
+        content_changed or association_changed or row["mtime_ns"] != mtime_ns
+        or not row["is_available"]
+    ) if row is not None else True
+    if not changed:
+        return True
+
+    if content_changed:
+        metadata = extract_photo_metadata(path, sidecar)
+        values = (
+            metadata.capture_time, metadata.capture_time_source, int(metadata.capture_time_conflict),
+            metadata.takeout_creation_time, metadata.exif_date, metadata.google_metadata_date,
+            metadata.camera, metadata.location, metadata.width, metadata.height,
+        )
+    else:
+        values = tuple(row[key] for key in (
+            "capture_time", "capture_time_source", "capture_time_conflict", "takeout_creation_time",
+            "exif_date", "google_metadata_date", "camera", "location", "width", "height",
+        ))
+
+    capture_time, capture_source, conflict, takeout_creation, exif_date, google_date, camera, location, width, height = values
+    creation_date = capture_time or modified
+    kind = "video" if path.suffix.lower() in VIDEO_EXTS else "photo"
+    original_path = row["original_path"] if row is not None else str(path)
+    album = row["album"] if row is not None else _album(path, root)
+    conn.execute(
+        """INSERT INTO photo_items (
+            filename,path,sidecar_path,original_path,creation_date,exif_date,google_metadata_date,
+            file_size,mime_type,sha256,width,height,album,media_type,capture_time,capture_time_source,
+            capture_time_conflict,takeout_creation_time,camera,location,sidecar_sha256,mtime_ns,is_available
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+        ON CONFLICT(path) DO UPDATE SET
+            filename=excluded.filename,sidecar_path=excluded.sidecar_path,original_path=excluded.original_path,
+            creation_date=excluded.creation_date,exif_date=excluded.exif_date,
+            google_metadata_date=excluded.google_metadata_date,file_size=excluded.file_size,
+            mime_type=excluded.mime_type,sha256=excluded.sha256,width=excluded.width,height=excluded.height,
+            album=excluded.album,media_type=excluded.media_type,capture_time=excluded.capture_time,
+            capture_time_source=excluded.capture_time_source,capture_time_conflict=excluded.capture_time_conflict,
+            takeout_creation_time=excluded.takeout_creation_time,camera=excluded.camera,location=excluded.location,
+            sidecar_sha256=excluded.sidecar_sha256,mtime_ns=excluded.mtime_ns,is_available=1""",
+        (
+            path.name, str(path), str(sidecar) if sidecar else None, original_path, creation_date,
+            exif_date, google_date, size, mime_type, digest, width, height, album, kind,
+            capture_time, capture_source, conflict, takeout_creation, camera, location, sidecar_digest,
+            mtime_ns,
+        ),
+    )
+    return True
+
+
+def _mark_missing_media_unavailable(conn, roots: tuple[Path, ...], seen_media: set[Path]) -> None:
+    rows = conn.execute("SELECT path FROM photo_items WHERE is_available=1").fetchall()
+    for row in rows:
+        indexed_path = Path(row["path"])
+        if indexed_path not in seen_media and any(indexed_path.is_relative_to(root) for root in roots):
+            conn.execute("UPDATE photo_items SET is_available=0 WHERE path=?", (str(indexed_path),))
 
 
 def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunReport, dry_run: bool, source: str,

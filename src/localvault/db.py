@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS photo_items (
   width INTEGER, height INTEGER, album TEXT, media_type TEXT,
   capture_time TEXT, capture_time_source TEXT, capture_time_conflict INTEGER,
   takeout_creation_time TEXT, camera TEXT, location TEXT,
+  sidecar_sha256 TEXT, mtime_ns INTEGER, is_available INTEGER NOT NULL DEFAULT 1,
   imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS import_errors (
@@ -211,6 +212,9 @@ def init_db(db_path: Path) -> None:
             "takeout_creation_time": "TEXT",
             "camera": "TEXT",
             "location": "TEXT",
+            "sidecar_sha256": "TEXT",
+            "mtime_ns": "INTEGER",
+            "is_available": "INTEGER NOT NULL DEFAULT 1",
         }.items():
             _ensure_column(conn, "photo_items", *column)
         for column, definition in {
