@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Iterable
-
-from PIL import Image, ExifTags
 
 from . import db
 from .config import VaultPaths
 from .email_names import sanitize_filename_component
 from .extract import safe_extract_zip, safe_zip_infos, safe_zip_member_name
+from .photo_metadata import SidecarMatch, extract_photo_metadata, match_takeout_sidecar, match_takeout_sidecars
 from .reports import RunReport
 from .utils import copy_preserve, guess_mime, sha256_file, unique_path
 
@@ -35,10 +34,18 @@ def ingest_photos_takeout(p: VaultPaths, report: RunReport, dry_run: bool = Fals
     roots.extend([x for x in p.google_takeout_inbox.iterdir() if x.is_dir()])
     with db.connect(p.db) as conn:
         for root in roots:
-            for media in root.rglob("*"):
-                if media.is_file() and media.suffix.lower() in PHOTO_EXTS | VIDEO_EXTS:
+            for directory, directories, filenames in os.walk(root):
+                directories.sort()
+                files = sorted(Path(directory) / name for name in filenames)
+                media_paths = [path for path in files if path.suffix.lower() in PHOTO_EXTS | VIDEO_EXTS]
+                sidecars = [path for path in files if path.suffix.lower() == ".json"]
+                sidecar_matches = match_takeout_sidecars(media_paths, sidecars)
+                for media in media_paths:
                     try:
-                        _import_media(conn, p, media, root, report, dry_run, source="photos_takeout")
+                        _import_media(
+                            conn, p, media, root, report, dry_run, source="photos_takeout",
+                            sidecar_match=sidecar_matches[media],
+                        )
                     except Exception as exc:
                         report.error(media, str(exc))
     return report
@@ -66,17 +73,19 @@ def scan_existing_media(p: VaultPaths, report: RunReport, dry_run: bool = False)
     return report
 
 
-def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunReport, dry_run: bool, source: str, preserve_folders: bool = False) -> None:
+def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunReport, dry_run: bool, source: str,
+                  preserve_folders: bool = False, sidecar_match: SidecarMatch | None = None) -> None:
     digest = sha256_file(media)
     existing = conn.execute("SELECT path FROM photo_items WHERE sha256=? ORDER BY id LIMIT 1", (digest,)).fetchone()
     if existing:
         report.skipped_duplicates += 1
         return
-    sidecar = _sidecar(media)
-    meta = _read_json(sidecar)
-    gdate = _google_date(meta)
-    exif_date, width, height = _image_meta(media)
-    created = gdate or exif_date or datetime.fromtimestamp(media.stat().st_mtime, timezone.utc).isoformat()
+    sidecar_match = sidecar_match or match_takeout_sidecar(media)
+    if sidecar_match.ambiguous:
+        report.warn(f"Ambiguous Takeout metadata sidecar for {media.name}; sidecar metadata was skipped.")
+    sidecar = sidecar_match.path
+    metadata = extract_photo_metadata(media, sidecar)
+    created = metadata.capture_time or datetime.fromtimestamp(media.stat().st_mtime, timezone.utc).isoformat()
     year, month = _year_month(created)
     kind = "video" if media.suffix.lower() in VIDEO_EXTS else "photo"
     base = p.videos if kind == "video" else p.photos
@@ -95,46 +104,35 @@ def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunRepor
     if not dry_run:
         db.upsert_file(conn, sha256=digest, path=dest, original_path=media, media_type=kind, mime_type=guess_mime(dest), size=size, source=source, run_id=report.run_id)
         conn.execute("""INSERT OR IGNORE INTO photo_items
-        (filename,path,sidecar_path,original_path,creation_date,exif_date,google_metadata_date,file_size,mime_type,sha256,width,height,album,media_type)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (dest.name, str(dest), str(sidecar_dest) if sidecar_dest else None, str(media), created, exif_date, gdate, size, guess_mime(dest), digest, width, height, _album(media, root), kind))
+        (filename,path,sidecar_path,original_path,creation_date,exif_date,google_metadata_date,file_size,mime_type,sha256,width,height,album,media_type,
+        capture_time,capture_time_source,capture_time_conflict,takeout_creation_time,camera,location)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (dest.name, str(dest), str(sidecar_dest) if sidecar_dest else None, str(media), created,
+         metadata.exif_date, metadata.google_metadata_date, size, guess_mime(dest), digest,
+         metadata.width, metadata.height, _album(media, root), kind,
+         metadata.capture_time, metadata.capture_time_source, int(metadata.capture_time_conflict),
+         metadata.takeout_creation_time, metadata.camera, metadata.location))
     report.imported_count += 1
     report.storage_added += size
 
 
 def _sidecar(path: Path) -> Path | None:
-    for c in [path.with_name(path.name + ".json"), path.with_suffix(path.suffix + ".json"), path.with_suffix(".json")]:
-        if c.exists():
-            return c
-    return None
-
-
-def _read_json(path: Path | None) -> dict:
-    if not path:
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    return match_takeout_sidecar(path).path
 
 
 def _google_date(meta: dict) -> str | None:
-    for key in ("photoTakenTime", "creationTime"):
-        val = meta.get(key)
-        if isinstance(val, dict) and val.get("timestamp"):
-            return datetime.fromtimestamp(int(val["timestamp"]), timezone.utc).isoformat()
-    return None
+    val = meta.get("photoTakenTime")
+    if not isinstance(val, dict) or not val.get("timestamp"):
+        return None
+    try:
+        return datetime.fromtimestamp(float(val["timestamp"]), timezone.utc).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def _image_meta(path: Path) -> tuple[str | None, int | None, int | None]:
-    if path.suffix.lower() not in PHOTO_EXTS:
-        return None, None, None
-    try:
-        with Image.open(path) as img:
-            tags = {ExifTags.TAGS.get(k, k): v for k, v in img.getexif().items()}
-            return str(tags.get("DateTimeOriginal") or tags.get("DateTime")) if tags else None, img.size[0], img.size[1]
-    except Exception:
-        return None, None, None
+    metadata = extract_photo_metadata(path, None)
+    return metadata.exif_date, metadata.width, metadata.height
 
 
 def _year_month(text: str | None) -> tuple[str, str]:
