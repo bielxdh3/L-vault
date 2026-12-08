@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 
 from localvault import db
+from localvault.cli import app
 from localvault.config import ensure_directories
 from localvault.photos import scan_existing_media
 from localvault.reports import RunReport
+from typer.testing import CliRunner
 
 
 def test_scan_existing_media_dry_run_does_not_insert_files_row(tmp_path: Path):
@@ -137,6 +139,37 @@ def test_scan_marks_missing_and_restored_media_and_skips_unchanged_extraction(tm
     scan_existing_media(p, RunReport(source="test", mode="scan_media"))
     with db.connect(p.db) as conn:
         assert conn.execute("SELECT is_available FROM photo_items WHERE path=?", (str(media),)).fetchone()[0] == 1
+
+
+def test_scan_media_command_updates_changed_missing_and_restored_media(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    media = p.photos / "photo.jpg"
+    media.write_bytes(b"original fixture bytes")
+    runner = CliRunner()
+
+    def scan():
+        result = runner.invoke(app, ["scan-media", "--root", str(p.root)])
+        assert result.exit_code == 0, result.output
+
+    scan()
+    media.write_bytes(b"changed fixture bytes")
+    scan()
+    with db.connect(p.db) as conn:
+        changed = conn.execute("SELECT sha256,is_available FROM photo_items WHERE path=?", (str(media),)).fetchone()
+    assert changed["sha256"] == hashlib.sha256(b"changed fixture bytes").hexdigest()
+    assert changed["is_available"] == 1
+
+    media.unlink()
+    scan()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT is_available FROM photo_items WHERE path=?", (str(media),)).fetchone()[0] == 0
+
+    media.write_bytes(b"changed fixture bytes")
+    scan()
+    with db.connect(p.db) as conn:
+        restored = conn.execute("SELECT sha256,is_available FROM photo_items WHERE path=?", (str(media),)).fetchone()
+    assert restored["sha256"] == hashlib.sha256(b"changed fixture bytes").hexdigest()
+    assert restored["is_available"] == 1
 
 
 def test_scan_keeps_completed_file_work_when_another_file_fails_and_resumes(tmp_path: Path, monkeypatch):
