@@ -133,6 +133,24 @@ def _clone_source_encryption(value):
     return "unknown"
 
 
+def _gallery_date_group(value: Any) -> tuple[str, str, str]:
+    """Return a stable key, label, and precision for a stored media date."""
+    match = re.match(r"^(\d{4})(?:[-:](\d{2})(?:[-:](\d{2}))?)?(?:[T\s].*)?$", str(value or "").strip())
+    if not match:
+        return "unknown", "Data n\u00e3o identificada", "unknown"
+
+    year, month, day = match.groups()
+    if not month:
+        return year, year, "year"
+    try:
+        parsed = date(int(year), int(month), int(day or 1))
+    except ValueError:
+        return "unknown", "Data n\u00e3o identificada", "unknown"
+    if not day:
+        return parsed.strftime("%Y-%m"), parsed.strftime("%m/%Y"), "month"
+    return parsed.isoformat(), parsed.strftime("%d/%m/%Y"), "day"
+
+
 def _clone_status_for_owner(value):
     """Keep status responses to owner-facing summaries; never expose worker paths or disk selectors."""
     value = value if isinstance(value, dict) else {}
@@ -678,7 +696,7 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         date_to: str = "",
         sort: str = "date_desc",
         layout: str = "auto",
-        page: int = 1,
+        page: int = Query(1, ge=1),
     ):
         clauses, params = [], []
         if q:
@@ -704,14 +722,45 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             "size_desc": "file_size DESC",
             "size_asc": "file_size ASC",
         }.get(sort, "COALESCE(creation_date, google_metadata_date, exif_date, imported_at) DESC")
+        order_by += ", id ASC"
         layout = layout if layout in {"auto", "three", "four", "five", "compact"} else "auto"
+        page_size = 80
         with db.connect(p.db) as conn:
-            rows = conn.execute(f"SELECT * FROM photo_items {where} ORDER BY {order_by} LIMIT 80 OFFSET ?", (*params, max(0, page - 1) * 80)).fetchall()
+            total = int(conn.execute(f"SELECT COUNT(*) FROM photo_items {where}", params).fetchone()[0])
+            last_page = max(1, (total + page_size - 1) // page_size)
+            if page > last_page:
+                return RedirectResponse(
+                    f"/fotos?{urlencode({'q': q, 'media_type': media_type, 'album': album, 'date_from': date_from, 'date_to': date_to, 'sort': sort, 'layout': layout, 'page': last_page})}",
+                    status_code=303,
+                )
+            rows = conn.execute(
+                f"SELECT * FROM photo_items {where} ORDER BY {order_by} LIMIT ? OFFSET ?",
+                (*params, page_size, (page - 1) * page_size),
+            ).fetchall()
             albums = [
                 row["album"]
                 for row in conn.execute("SELECT DISTINCT album FROM photo_items WHERE album IS NOT NULL AND album != '' ORDER BY album LIMIT 80").fetchall()
             ]
-        items = [{**dict(row), "exists": bool(row["path"] and Path(row["path"]).exists())} for row in rows]
+        items = []
+        for row in rows:
+            item = {**dict(row), "exists": bool(row["path"] and Path(row["path"]).exists())}
+            date_value = next(
+                (item.get(key) for key in ("creation_date", "google_metadata_date", "exif_date", "imported_at") if item.get(key)),
+                None,
+            )
+            item["gallery_date_group"], item["gallery_date_label"], item["gallery_date_precision"] = _gallery_date_group(date_value)
+            items.append(item)
+        filters = {
+            "q": q,
+            "media_type": media_type,
+            "album": album,
+            "date_from": date_from,
+            "date_to": date_to,
+            "sort": sort,
+            "layout": layout,
+        }
+        previous_url = f"/fotos?{urlencode({**filters, 'page': page - 1})}" if page > 1 else None
+        next_url = f"/fotos?{urlencode({**filters, 'page': page + 1})}" if page < last_page else None
         return templates.TemplateResponse(
             request,
             "fotos.html",
@@ -724,8 +773,14 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 "date_from": date_from,
                 "date_to": date_to,
                 "sort": sort,
+                "group_by_date": sort in {"date_asc", "date_desc"},
                 "layout": layout,
                 "page": page,
+                "page_size": page_size,
+                "total": total,
+                "last_page": last_page,
+                "previous_url": previous_url,
+                "next_url": next_url,
             },
         )
 

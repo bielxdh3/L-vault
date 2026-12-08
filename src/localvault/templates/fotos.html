@@ -41,8 +41,19 @@
 <p class="empty-state">Nenhuma foto ou vídeo encontrado com esses filtros.</p>
 {% endif %}
 
-<section class="media-grid layout-{{ layout }}" aria-label="Galeria de mídia">
+<section class="gallery-browser" id="media-gallery" data-gallery-browser data-gallery-page="{{ page }}" data-gallery-page-size="{{ page_size }}" data-gallery-total="{{ total }}" aria-label="Galeria de mídia" tabindex="-1">
+  <div class="gallery-page-control" data-gallery-previous-wrap {% if not previous_url %}hidden{% endif %}>
+    <a class="soft-button" data-gallery-load-previous rel="prev" href="{{ previous_url or '#' }}">Carregar itens anteriores</a>
+  </div>
+  <div class="gallery-pages" data-gallery-pages>
+    <div class="gallery-spacer" data-gallery-spacer="before" aria-hidden="true" hidden></div>
+    <section class="media-grid layout-{{ layout }} gallery-page" data-gallery-page="{{ page }}" aria-label="Itens {{ (page - 1) * page_size + 1 if total else 0 }} a {{ [page * page_size, total]|min }}">
+  {% set active_group = namespace(value=none) %}
   {% for item in rows %}
+    {% if group_by_date and item.gallery_date_group != active_group.value %}
+      <h2 class="media-date-heading" data-gallery-date-group="{{ item.gallery_date_group }}" data-gallery-date-precision="{{ item.gallery_date_precision }}">{{ item.gallery_date_label }}</h2>
+      {% set active_group.value = item.gallery_date_group %}
+    {% endif %}
   <article class="media-tile" id="item-{{ item.id }}">
     {% if item.exists %}
       <a
@@ -50,9 +61,10 @@
         href="/fotos/{{ item.id }}"
         data-media-viewer-open
         data-media-type="{{ item.media_type }}"
+        data-gallery-index="{{ (page - 1) * page_size + loop.index0 }}"
         data-media-src="/file?path={{ item.path|urlencode }}"
         data-media-title="{{ item.filename }}"
-        data-media-date="{{ item.creation_date or item.imported_at or '' }}"
+        data-media-date="{{ item.creation_date or item.google_metadata_date or item.exif_date or item.imported_at or '' }}"
         data-media-details="/fotos/{{ item.id }}"
         data-media-file="/file?path={{ item.path|urlencode }}"
         aria-label="Abrir {{ item.filename }}"
@@ -67,7 +79,7 @@
 
     <div class="tile-meta">
       <strong title="{{ item.filename }}">{{ item.filename }}</strong>
-      <span>{{ item.creation_date or item.imported_at or "" }}</span>
+      <span>{{ item.creation_date or item.google_metadata_date or item.exif_date or item.imported_at or "" }}</span>
     </div>
 
     <details class="menu">
@@ -86,22 +98,36 @@
     </details>
   </article>
   {% endfor %}
+    </section>
+    <div class="gallery-spacer" data-gallery-spacer="after" aria-hidden="true" hidden></div>
+  </div>
+  <div class="gallery-page-control" data-gallery-next-wrap {% if not next_url %}hidden{% endif %}>
+    <a class="soft-button" data-gallery-load-next rel="next" href="{{ next_url or '#' }}">Carregar mais itens</a>
+  </div>
+  <p class="muted gallery-status" data-gallery-status aria-live="polite">Itens {{ (page - 1) * page_size + 1 if total else 0 }}-{{ [page * page_size, total]|min }} de {{ total }} · Página {{ page }} de {{ last_page }}</p>
 </section>
 
-<p class="media-pagination">
-  <a class="soft-button" href="?q={{ q|urlencode }}&media_type={{ media_type }}&album={{ album|urlencode }}&date_from={{ date_from }}&date_to={{ date_to }}&sort={{ sort }}&layout={{ layout }}&page={{ page + 1 }}">Próxima página</a>
-</p>
+<nav class="media-pagination" data-gallery-page-navigation aria-label="Navegação da galeria">
+  <span data-gallery-page-label aria-current="page">Página {{ page }} de {{ last_page }}</span>
+  <a class="soft-button" data-gallery-page-previous rel="prev" href="{{ previous_url or '#' }}" {% if not previous_url %}hidden{% endif %}>Página anterior</a>
+  <a class="soft-button" data-gallery-page-next rel="next" href="{{ next_url or '#' }}" {% if not next_url %}hidden{% endif %}>Próxima página</a>
+</nav>
 
 <dialog class="media-dialog" id="media-viewer" aria-modal="true" aria-labelledby="media-viewer-title">
   <div class="media-dialog-shell">
     <button class="media-dialog-close preview-back" type="button" data-media-viewer-close data-legacy-preview-id="preview-1" aria-label="Fechar visualizador">Fechar</button>
 
-    <div class="media-dialog-stage" data-media-viewer-stage aria-live="polite"></div>
+    <div class="media-dialog-stage" data-media-viewer-stage aria-live="polite">
+      <div class="media-dialog-content" data-media-viewer-content></div>
+      <button class="media-viewer-nav media-viewer-prev" type="button" data-media-viewer-previous aria-label="Mídia anterior" disabled>Anterior</button>
+      <button class="media-viewer-nav media-viewer-next" type="button" data-media-viewer-next aria-label="Próxima mídia" disabled>Próxima</button>
+    </div>
 
     <aside class="media-dialog-info">
       <span class="badge" data-media-viewer-kind></span>
       <h2 id="media-viewer-title" data-media-viewer-title></h2>
       <p class="muted" data-media-viewer-date></p>
+      <p class="muted" data-media-viewer-position aria-live="polite"></p>
       <div class="media-dialog-actions">
         <a class="soft-button" data-media-viewer-details href="#">Detalhes</a>
         <a class="soft-button" data-media-viewer-file href="#">Abrir arquivo</a>
