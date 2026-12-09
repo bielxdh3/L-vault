@@ -46,6 +46,8 @@ class PhotoMetadata:
 class PhotoFilterOptions:
     cameras: tuple[str, ...]
     locations: tuple[str, ...]
+    camera_available: bool
+    location_available: bool
 
 
 @dataclass(frozen=True)
@@ -175,10 +177,36 @@ def extract_photo_metadata(media_path: Path, sidecar_path: Path | None) -> Photo
 
 def photo_filter_options(connection: sqlite3.Connection) -> PhotoFilterOptions:
     columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(photo_items)")}
+    cameras = _distinct_values(connection, "camera") if "camera" in columns else ()
+    locations = _distinct_values(connection, "location") if "location" in columns else ()
     return PhotoFilterOptions(
-        cameras=_distinct_values(connection, "camera") if "camera" in columns else (),
-        locations=_distinct_values(connection, "location") if "location" in columns else (),
+        cameras=cameras,
+        locations=locations,
+        camera_available=bool(cameras),
+        location_available=bool(locations),
     )
+
+
+def photo_filter_clauses(
+    connection: sqlite3.Connection,
+    *,
+    camera: str | None = None,
+    location: str | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(photo_items)")}
+    filters: list[str] = []
+    params: list[str] = []
+    for column, value in (("camera", camera), ("location", location)):
+        value = value.strip() if isinstance(value, str) else value
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"{column} filter must be text")
+        if column not in columns:
+            raise ValueError(f"{column} filter is unavailable without catalog {column} metadata")
+        filters.append(f"{column} = ?")
+        params.append(value)
+    return tuple(filters), tuple(params)
 
 
 def query_photo_page(
@@ -194,20 +222,7 @@ def query_photo_page(
     if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 100:
         raise ValueError("page_size must be between 1 and 100")
 
-    columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(photo_items)")}
-    filters: list[str] = []
-    params: list[str] = []
-    for column, value in (("camera", camera), ("location", location)):
-        value = value.strip() if isinstance(value, str) else value
-        if value is None or value == "":
-            continue
-        if not isinstance(value, str):
-            raise ValueError(f"{column} filter must be text")
-        if column not in columns:
-            raise ValueError(f"{column} filter is unavailable without catalog {column} metadata")
-        filters.append(f"{column} = ?")
-        params.append(value)
-
+    filters, params = photo_filter_clauses(connection, camera=camera, location=location)
     where = f" WHERE {' AND '.join(filters)}" if filters else ""
     total = int(connection.execute(f"SELECT COUNT(*) FROM photo_items{where}", params).fetchone()[0])
     rows = connection.execute(

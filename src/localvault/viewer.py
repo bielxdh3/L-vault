@@ -32,6 +32,7 @@ from .control_panel import control_panel_data, start_background_command
 from .clone_roles import PROTECTED_ROLE, SOURCE_ROLE, TARGET_ROLE
 from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider, MODE_LABEL
 from .health import health_snapshot
+from .photo_metadata import photo_filter_clauses, photo_filter_options
 from .previews import generate_preview
 from .recovery import latest_restore_drill
 from .replica import replica_status
@@ -692,6 +693,8 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         q: str = "",
         media_type: str = "",
         album: str = "",
+        camera: str = Query("", alias="camera"),
+        location: str = Query("", alias="location"),
         date_from: str = "",
         date_to: str = "",
         sort: str = "date_desc",
@@ -699,6 +702,8 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         page: int = Query(1, ge=1),
     ):
         clauses, params = [], []
+        camera = camera.strip()
+        location = location.strip()
         if q:
             clauses.append("(filename LIKE ? OR album LIKE ? OR creation_date LIKE ? OR google_metadata_date LIKE ?)")
             params += [f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"]
@@ -714,7 +719,6 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         if date_to:
             clauses.append("COALESCE(creation_date, google_metadata_date, exif_date, imported_at) <= ?")
             params.append(date_to + " 23:59:59")
-        where = "WHERE " + " AND ".join(clauses) if clauses else ""
         order_by = {
             "date_asc": "COALESCE(creation_date, google_metadata_date, exif_date, imported_at) ASC",
             "name_asc": "filename ASC",
@@ -726,11 +730,23 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
         layout = layout if layout in {"auto", "three", "four", "five", "compact"} else "auto"
         page_size = 80
         with db.connect(p.db) as conn:
+            filter_options = photo_filter_options(conn)
+            try:
+                metadata_clauses, metadata_params = photo_filter_clauses(
+                    conn,
+                    camera=camera or None,
+                    location=location or None,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            clauses.extend(metadata_clauses)
+            params.extend(metadata_params)
+            where = "WHERE " + " AND ".join(clauses) if clauses else ""
             total = int(conn.execute(f"SELECT COUNT(*) FROM photo_items {where}", params).fetchone()[0])
             last_page = max(1, (total + page_size - 1) // page_size)
             if page > last_page:
                 return RedirectResponse(
-                    f"/fotos?{urlencode({'q': q, 'media_type': media_type, 'album': album, 'date_from': date_from, 'date_to': date_to, 'sort': sort, 'layout': layout, 'page': last_page})}",
+                    f"/fotos?{urlencode({'q': q, 'media_type': media_type, 'album': album, 'camera': camera, 'location': location, 'date_from': date_from, 'date_to': date_to, 'sort': sort, 'layout': layout, 'page': last_page})}",
                     status_code=303,
                 )
             rows = conn.execute(
@@ -754,6 +770,8 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             "q": q,
             "media_type": media_type,
             "album": album,
+            "camera": camera,
+            "location": location,
             "date_from": date_from,
             "date_to": date_to,
             "sort": sort,
@@ -770,6 +788,12 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
                 "media_type": media_type,
                 "album": album,
                 "albums": albums,
+                "camera": camera,
+                "location": location,
+                "cameras": filter_options.cameras,
+                "locations": filter_options.locations,
+                "camera_available": filter_options.camera_available,
+                "location_available": filter_options.location_available,
                 "date_from": date_from,
                 "date_to": date_to,
                 "sort": sort,

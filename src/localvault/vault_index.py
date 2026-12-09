@@ -140,7 +140,7 @@ def dashboard_data(p: VaultPaths) -> dict[str, Any]:
     return {"stats": stats, "recent_files": recent}
 
 
-def cleanup_missing_index_entries(p: VaultPaths) -> int:
+def cleanup_missing_index_entries(p: VaultPaths, *, preserve_photo_items: bool = False) -> int:
     removed = 0
     with db.connect(p.db) as conn:
         for row in conn.execute("SELECT id,path FROM files ORDER BY id").fetchall():
@@ -148,7 +148,7 @@ def cleanup_missing_index_entries(p: VaultPaths) -> int:
             path = _index_path(p.root, value)
             if path is None or path.exists():
                 continue
-            removed += _delete_index_for_path(conn, value)
+            removed += _delete_index_for_path(conn, value, preserve_photo_item=preserve_photo_items)
         for row in conn.execute("SELECT id,eml_path FROM gmail_messages WHERE eml_path IS NOT NULL AND eml_path != ''").fetchall():
             path = _index_path(p.root, row["eml_path"])
             if path is not None and not path.exists():
@@ -162,8 +162,11 @@ def cleanup_missing_index_entries(p: VaultPaths) -> int:
         for row in conn.execute("SELECT id,path FROM photo_items WHERE path IS NOT NULL AND path != ''").fetchall():
             path = _index_path(p.root, row["path"])
             if path is not None and not path.exists():
-                conn.execute("DELETE FROM photo_items WHERE id=?", (row["id"],))
-                removed += 1
+                if preserve_photo_items:
+                    conn.execute("UPDATE photo_items SET is_available=0 WHERE id=?", (row["id"],))
+                else:
+                    conn.execute("DELETE FROM photo_items WHERE id=?", (row["id"],))
+                    removed += 1
     return removed
 
 
@@ -183,11 +186,12 @@ def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     return removed
 
 
-def _delete_index_for_path(conn, path: str) -> int:
+def _delete_index_for_path(conn, path: str, *, preserve_photo_item: bool = False) -> int:
     removed = 0
     removed += conn.execute("DELETE FROM files WHERE path=?", (path,)).rowcount
     removed += conn.execute("DELETE FROM gmail_attachments WHERE path=?", (path,)).rowcount
-    removed += conn.execute("DELETE FROM photo_items WHERE path=?", (path,)).rowcount
+    if not preserve_photo_item:
+        removed += conn.execute("DELETE FROM photo_items WHERE path=?", (path,)).rowcount
     removed += conn.execute("DELETE FROM gmail_messages WHERE eml_path=?", (path,)).rowcount
     return removed
 

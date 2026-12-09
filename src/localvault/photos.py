@@ -12,6 +12,7 @@ from .extract import safe_extract_zip, safe_zip_infos, safe_zip_member_name
 from .photo_metadata import SidecarMatch, extract_photo_metadata, match_takeout_sidecar, match_takeout_sidecars
 from .reports import RunReport
 from .utils import copy_preserve, guess_mime, sha256_file, unique_path
+from .vault_index import safe_vault_path
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".tif", ".tiff", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp", ".m4v"}
@@ -220,10 +221,16 @@ def _mark_missing_media_unavailable(conn, roots: tuple[Path, ...], seen_media: s
 def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunReport, dry_run: bool, source: str,
                   preserve_folders: bool = False, sidecar_match: SidecarMatch | None = None) -> None:
     digest = sha256_file(media)
-    existing = conn.execute("SELECT path FROM photo_items WHERE sha256=? ORDER BY id LIMIT 1", (digest,)).fetchone()
-    if existing:
+    existing = conn.execute(
+        "SELECT id,path,is_available FROM photo_items WHERE sha256=? ORDER BY id", (digest,),
+    ).fetchall()
+    present = next((row for row in existing if Path(row["path"]).is_file()), None)
+    if present:
+        if not dry_run and not present["is_available"]:
+            conn.execute("UPDATE photo_items SET is_available=1 WHERE id=?", (present["id"],))
         report.skipped_duplicates += 1
         return
+    missing = next((row for row in existing if not Path(row["path"]).is_file()), None)
     sidecar_match = sidecar_match or match_takeout_sidecar(media)
     if sidecar_match.ambiguous:
         report.warn(f"Ambiguous Takeout metadata sidecar for {media.name}; sidecar metadata was skipped.")
@@ -237,6 +244,8 @@ def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunRepor
         for part in _folder_parts(media, root):
             base = base / part
     dest = unique_path(base / year / month / media.name)
+    if missing:
+        dest = safe_vault_path(p.root, str(missing["path"]), require_vault=True)
     size = copy_preserve(media, dest, dry_run=dry_run)
     if not dry_run and sha256_file(dest) != digest:
         dest.unlink(missing_ok=True)
@@ -247,15 +256,21 @@ def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunRepor
         copy_preserve(sidecar, sidecar_dest, dry_run=dry_run)
     if not dry_run:
         db.upsert_file(conn, sha256=digest, path=dest, original_path=media, media_type=kind, mime_type=guess_mime(dest), size=size, source=source, run_id=report.run_id)
-        conn.execute("""INSERT OR IGNORE INTO photo_items
-        (filename,path,sidecar_path,original_path,creation_date,exif_date,google_metadata_date,file_size,mime_type,sha256,width,height,album,media_type,
-        capture_time,capture_time_source,capture_time_conflict,takeout_creation_time,camera,location)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (dest.name, str(dest), str(sidecar_dest) if sidecar_dest else None, str(media), created,
-         metadata.exif_date, metadata.google_metadata_date, size, guess_mime(dest), digest,
-         metadata.width, metadata.height, _album(media, root), kind,
-         metadata.capture_time, metadata.capture_time_source, int(metadata.capture_time_conflict),
-         metadata.takeout_creation_time, metadata.camera, metadata.location))
+        if missing:
+            conn.execute(
+                "UPDATE photo_items SET is_available=1,sidecar_path=COALESCE(?,sidecar_path) WHERE id=?",
+                (str(sidecar_dest) if sidecar_dest else None, missing["id"]),
+            )
+        else:
+            conn.execute("""INSERT OR IGNORE INTO photo_items
+            (filename,path,sidecar_path,original_path,creation_date,exif_date,google_metadata_date,file_size,mime_type,sha256,width,height,album,media_type,
+            capture_time,capture_time_source,capture_time_conflict,takeout_creation_time,camera,location)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (dest.name, str(dest), str(sidecar_dest) if sidecar_dest else None, str(media), created,
+             metadata.exif_date, metadata.google_metadata_date, size, guess_mime(dest), digest,
+             metadata.width, metadata.height, _album(media, root), kind,
+             metadata.capture_time, metadata.capture_time_source, int(metadata.capture_time_conflict),
+             metadata.takeout_creation_time, metadata.camera, metadata.location))
     report.imported_count += 1
     report.storage_added += size
 

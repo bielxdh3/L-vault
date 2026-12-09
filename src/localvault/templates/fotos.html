@@ -16,6 +16,20 @@
   </select>
   <input name="album" value="{{ album }}" list="album-list" placeholder="Álbum/pasta" aria-label="Filtrar por álbum">
   <datalist id="album-list">{% for value in albums %}<option value="{{ value }}">{% endfor %}</datalist>
+  {% if camera_available %}
+  <label class="sr-only" for="camera-filter">Câmera</label>
+  <select id="camera-filter" name="camera">
+    <option value="">Todas as câmeras</option>
+    {% for value in cameras %}<option value="{{ value }}" {% if camera==value %}selected{% endif %}>{{ value }}</option>{% endfor %}
+  </select>
+  {% endif %}
+  {% if location_available %}
+  <label class="sr-only" for="location-filter">Localização</label>
+  <select id="location-filter" name="location">
+    <option value="">Todos os locais</option>
+    {% for value in locations %}<option value="{{ value }}" {% if location==value %}selected{% endif %}>{{ value }}</option>{% endfor %}
+  </select>
+  {% endif %}
   <input name="date_from" value="{{ date_from }}" type="date" aria-label="Data inicial">
   <input name="date_to" value="{{ date_to }}" type="date" aria-label="Data final">
   <select name="sort" aria-label="Ordenação">
