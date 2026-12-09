@@ -226,7 +226,7 @@ def _import_media(conn, p: VaultPaths, media: Path, root: Path, report: RunRepor
     ).fetchall()
     present = next((row for row in existing if Path(row["path"]).is_file()), None)
     if present:
-        if not present["is_available"]:
+        if not dry_run and not present["is_available"]:
             conn.execute("UPDATE photo_items SET is_available=1 WHERE id=?", (present["id"],))
         report.skipped_duplicates += 1
         return

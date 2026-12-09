@@ -51,6 +51,24 @@ def test_ingest_photos_takeout_skips_duplicates(tmp_path: Path):
     assert len(list(p.photos.rglob("photo.jpg"))) == 1
 
 
+def test_ingest_photos_takeout_dry_run_does_not_reactivate_duplicate(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    takeout_dir = p.google_takeout_inbox / "Takeout" / "Photos"
+    takeout_dir.mkdir(parents=True)
+    (takeout_dir / "photo.jpg").write_bytes(b"same")
+    ingest_photos_takeout(p, RunReport(source="test", mode="takeout"))
+    with db.connect(p.db) as conn:
+        conn.execute("UPDATE photo_items SET is_available=0")
+
+    report = ingest_photos_takeout(p, RunReport(source="test", mode="takeout"), dry_run=True)
+
+    assert report.skipped_duplicates == 1
+    with db.connect(p.db) as conn:
+        row = conn.execute("SELECT is_available FROM photo_items").fetchone()
+    assert row["is_available"] == 0
+
+
 def test_ingest_restores_missing_duplicate_and_preserves_gallery_metadata(tmp_path: Path):
     p = ensure_directories(tmp_path / "vault")
     db.init_db(p.db)
