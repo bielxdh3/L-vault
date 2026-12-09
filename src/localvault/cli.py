@@ -374,7 +374,7 @@ def backup_gmail_api(root: Path = root_option(), dry_run: bool = dry_option(), m
 @app.command("daily-backup")
 def daily_backup(root: Path = root_option(), dry_run: bool = dry_option()):
     def work(p, report):
-        removed = cleanup_missing_index_entries(p)
+        removed = cleanup_missing_index_entries(p, preserve_photo_items=True)
         if removed:
             report.warn(f"Cleaned {removed} missing index entries before backup.")
         run_gmail_api(p, report, dry_run=dry_run)

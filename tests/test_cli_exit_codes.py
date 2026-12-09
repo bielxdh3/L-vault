@@ -1,5 +1,6 @@
 from typer.testing import CliRunner
 
+from localvault import db
 from localvault.cli import app
 from localvault.config import ensure_directories
 from localvault.locks import BackupLock
@@ -42,6 +43,42 @@ def test_warning_report_still_exits_zero(monkeypatch, tmp_path):
 
     assert result.exit_code == 0
     assert "Status: warning" in result.output
+
+
+def test_daily_backup_preserves_missing_photo_index_for_restore(monkeypatch, tmp_path):
+    p = ensure_directories(tmp_path)
+    db.init_db(p.db)
+    media = p.photos / "missing.jpg"
+    media.write_bytes(b"photo fixture")
+    with db.connect(p.db) as conn:
+        conn.execute(
+            "INSERT INTO photo_items (filename,path,media_type,sha256) VALUES (?,?,?,?)",
+            (media.name, str(media), "photo", "fixture-sha"),
+        )
+        db.upsert_file(
+            conn, sha256="fixture-sha", path=media, media_type="photo",
+            mime_type="image/jpeg", size=13, source="scan-media",
+        )
+    media.unlink()
+
+    def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("localvault.cli.run_gmail_api", noop)
+    monkeypatch.setattr("localvault.cli.run_source_sync", noop)
+    monkeypatch.setattr("localvault.cli.ingest_photos_takeout", noop)
+    monkeypatch.setattr("localvault.cli.ingest_gmail_takeout", noop)
+    monkeypatch.setattr("localvault.cli.build_duplicate_report", noop)
+    monkeypatch.setattr("localvault.cli.verify_vault", noop)
+
+    result = runner.invoke(app, ["daily-backup", "--root", str(p.root)])
+
+    assert result.exit_code == 0, result.output
+    with db.connect(p.db) as conn:
+        photo = conn.execute("SELECT is_available FROM photo_items WHERE path=?", (str(media),)).fetchone()
+        file_count = conn.execute("SELECT COUNT(*) FROM files WHERE path=?", (str(media),)).fetchone()[0]
+    assert photo is not None and photo["is_available"] == 0
+    assert file_count == 0
 
 
 def test_daily_backup_calls_verify_once_with_full_check(monkeypatch, tmp_path):
