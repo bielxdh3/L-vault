@@ -3,10 +3,15 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+from fastapi.testclient import TestClient
+
 from localvault import db
+from localvault.auth import set_password
 from localvault.config import ensure_directories
 from localvault.photos import ingest_photos_takeout
 from localvault.reports import RunReport
+from localvault.vault_index import cleanup_missing_index_entries
+from localvault.viewer import create_app
 
 
 def test_ingest_photos_takeout_imports_media_to_fotos_vault(tmp_path: Path):
@@ -44,6 +49,53 @@ def test_ingest_photos_takeout_skips_duplicates(tmp_path: Path):
     assert first.imported_count == 1
     assert second.skipped_duplicates == 1
     assert len(list(p.photos.rglob("photo.jpg"))) == 1
+
+
+def test_ingest_restores_missing_duplicate_and_preserves_gallery_metadata(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    takeout_dir = p.google_takeout_inbox / "Takeout" / "Photos"
+    takeout_dir.mkdir(parents=True)
+    (takeout_dir / "photo.jpg").write_bytes(b"same photo")
+    first = ingest_photos_takeout(p, RunReport(source="test", mode="takeout"))
+    assert first.imported_count == 1
+
+    with db.connect(p.db) as conn:
+        row = conn.execute("SELECT id,path FROM photo_items").fetchone()
+        photo_id, missing_path = row["id"], Path(row["path"])
+        conn.execute(
+            "UPDATE photo_items SET camera=?,location=? WHERE id=?",
+            ("Synthetic Camera", "12.345000,67.890000", photo_id),
+        )
+    missing_path.unlink()
+    assert cleanup_missing_index_entries(p, preserve_photo_items=True) == 1
+
+    set_password(p.root, "test-password")
+    client = TestClient(create_app(p.root))
+    client.post("/login", data={"password": "test-password"})
+    missing_gallery = client.get("/fotos")
+    assert missing_gallery.status_code == 200
+    assert "Ausente" in missing_gallery.text
+    assert "Synthetic Camera" in missing_gallery.text
+
+    restored = ingest_photos_takeout(p, RunReport(source="test", mode="takeout"))
+
+    assert restored.imported_count == 1
+    assert restored.skipped_duplicates == 0
+    assert missing_path.is_file()
+    assert missing_path.read_bytes() == b"same photo"
+    with db.connect(p.db) as conn:
+        rows = conn.execute("SELECT id,path,is_available,camera,location FROM photo_items").fetchall()
+        file_count = conn.execute("SELECT COUNT(*) FROM files WHERE path=?", (str(missing_path),)).fetchone()[0]
+    assert len(rows) == 1
+    assert rows[0]["id"] == photo_id
+    assert rows[0]["path"] == str(missing_path)
+    assert rows[0]["is_available"] == 1
+    assert rows[0]["camera"] == "Synthetic Camera"
+    assert rows[0]["location"] == "12.345000,67.890000"
+    assert file_count == 1
+    restored_gallery = client.get("/fotos")
+    assert "Ausente" not in restored_gallery.text
 
 
 def test_ingest_photos_takeout_dry_run_counts_media_inside_zip_without_extracting(tmp_path: Path):
