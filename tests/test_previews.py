@@ -50,7 +50,7 @@ def test_photo_preview_is_small_metadata_free_and_keeps_original_unchanged(tmp_p
     preview = previews.generate_preview(source, cache, "photo")
 
     assert preview is not None
-    assert preview.relative_to(cache).as_posix() == f"v1/photo-jpeg/{source_digest}.jpg"
+    assert preview.relative_to(cache).as_posix() == f"v2/photo-jpeg/{source_digest}.jpg"
     with Image.open(preview) as image:
         assert image.format == "JPEG"
         assert image.width <= 480 and image.height <= 480
@@ -99,6 +99,15 @@ def test_photo_pixel_ceiling_rejects_oversized_decode(tmp_path: Path, monkeypatc
     assert not list((tmp_path / "cache").rglob("*.jpg"))
 
 
+def test_photo_decoded_memory_ceiling_rejects_oversized_decode(tmp_path: Path, monkeypatch):
+    source = tmp_path / "large-photo.jpg"
+    _make_photo(source, (20, 40, 60))
+    monkeypatch.setattr(previews, "MAX_DECODED_IMAGE_BYTES_PER_JOB", 4, raising=False)
+
+    assert previews.generate_preview(source, tmp_path / "cache", "photo") is None
+    assert not list((tmp_path / "cache").rglob("*.jpg"))
+
+
 def test_video_preview_uses_fixed_local_ffmpeg_and_reencodes_without_metadata(tmp_path: Path, monkeypatch):
     source = tmp_path / "local-video.mp4"
     source.write_bytes(b"synthetic local video bytes")
@@ -121,7 +130,7 @@ def test_video_preview_uses_fixed_local_ffmpeg_and_reencodes_without_metadata(tm
 
     assert preview is not None
     video_digest = hashlib.sha256(original).hexdigest()
-    assert preview.relative_to(tmp_path / "cache").as_posix() == f"v1/video-jpeg/{video_digest}.jpg"
+    assert preview.relative_to(tmp_path / "cache").as_posix() == f"v2/video-jpeg/{video_digest}.jpg"
     command = captured["command"]
     kwargs = captured["kwargs"]
     assert command[0] == str(local_ffmpeg)
@@ -215,3 +224,42 @@ def test_video_decoder_work_never_exceeds_two_concurrent_jobs(tmp_path: Path, mo
 
     assert all(results)
     assert max_active <= 2
+
+
+def test_generator_version_change_invalidates_cached_preview(tmp_path: Path, monkeypatch):
+    source = tmp_path / "photo.jpg"
+    cache = tmp_path / "cache"
+    _make_photo(source, (40, 80, 120))
+
+    monkeypatch.setattr(previews, "PREVIEW_VERSION", "v1")
+    version_one = previews.generate_preview(source, cache, "photo")
+    monkeypatch.setattr(previews, "PREVIEW_VERSION", "v2")
+    version_two = previews.generate_preview(source, cache, "photo")
+
+    assert version_one is not None and version_two is not None
+    assert version_one != version_two
+    assert version_one.relative_to(cache).as_posix().startswith("v1/photo-jpeg/")
+    assert version_two.relative_to(cache).as_posix().startswith("v2/photo-jpeg/")
+
+
+def test_oversized_input_is_rejected_before_decoding(tmp_path: Path, monkeypatch):
+    source = tmp_path / "oversized.jpg"
+    source.write_bytes(b"not an image")
+    monkeypatch.setattr(previews, "MAX_INPUT_BYTES", 8, raising=False)
+
+    def unexpected_decode(*_args):
+        pytest.fail("oversized input reached the image decoder")
+
+    monkeypatch.setattr(previews, "_encode_jpeg", unexpected_decode)
+
+    assert previews.generate_preview(source, tmp_path / "cache", "photo") is None
+    assert not list((tmp_path / "cache").rglob("*.jpg"))
+
+
+def test_oversized_preview_output_is_not_cached(tmp_path: Path, monkeypatch):
+    source = tmp_path / "photo.jpg"
+    _make_photo(source, (40, 80, 120))
+    monkeypatch.setattr(previews, "MAX_OUTPUT_BYTES", 1, raising=False)
+
+    assert previews.generate_preview(source, tmp_path / "cache", "photo") is None
+    assert not list((tmp_path / "cache").rglob("*.jpg"))

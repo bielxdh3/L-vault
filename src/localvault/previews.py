@@ -11,10 +11,14 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 
-PREVIEW_VERSION = "v1"
+PREVIEW_VERSION = "v2"
 MAX_DIMENSION = 480
-MAX_PHOTO_PIXELS = 20_000_000
-MAX_CONCURRENT_JOBS = 2
+MAX_DECODED_IMAGE_BYTES_PER_JOB = 80_000_000
+MAX_ACTIVE_DECODED_IMAGE_BYTES = 160_000_000
+MAX_CONCURRENT_JOBS = MAX_ACTIVE_DECODED_IMAGE_BYTES // MAX_DECODED_IMAGE_BYTES_PER_JOB
+MAX_PHOTO_PIXELS = min(20_000_000, MAX_DECODED_IMAGE_BYTES_PER_JOB // 4)
+MAX_INPUT_BYTES = 1024 * 1024 * 1024
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 MAX_CACHE_BYTES = 256 * 1024 * 1024
 HASH_CHUNK_SIZE = 1024 * 1024
 FFMPEG_TIMEOUT_SECONDS = 8
@@ -66,7 +70,7 @@ def generate_preview(source: Path, cache_root: Path, media_type: str) -> Path | 
 
                 if not _encode_jpeg(source_for_encoding, encoded_path):
                     return None
-                if encoded_path.stat().st_size > MAX_CACHE_BYTES:
+                if encoded_path.stat().st_size > MAX_OUTPUT_BYTES:
                     return None
                 # Both paths are under cache_root, so replacement is atomic on
                 # the cache filesystem and readers never see a partial JPEG.
@@ -84,8 +88,14 @@ def generate_preview(source: Path, cache_root: Path, media_type: str) -> Path | 
 def _sha256_file(source: Path) -> str | None:
     digest = hashlib.sha256()
     try:
+        if source.stat().st_size > MAX_INPUT_BYTES:
+            return None
+        bytes_read = 0
         with source.open("rb") as media:
             while chunk := media.read(HASH_CHUNK_SIZE):
+                bytes_read += len(chunk)
+                if bytes_read > MAX_INPUT_BYTES:
+                    return None
                 digest.update(chunk)
     except OSError:
         return None
@@ -96,8 +106,16 @@ def _encode_jpeg(source: Path, destination: Path) -> bool:
     try:
         with Image.open(source) as image:
             width, height = image.size
-            if width <= 0 or height <= 0 or width * height > MAX_PHOTO_PIXELS:
+            if (
+                width <= 0
+                or height <= 0
+                or width * height > MAX_PHOTO_PIXELS
+                or width * height * 4 > MAX_DECODED_IMAGE_BYTES_PER_JOB
+            ):
                 return False
+            # Resize before color conversion so large images use the bounded
+            # source decode buffer plus only small working copies.
+            image.thumbnail((MAX_DIMENSION, MAX_DIMENSION), Image.Resampling.LANCZOS)
             oriented = ImageOps.exif_transpose(image)
             oriented.load()
             if oriented.mode in {"RGBA", "LA"} or "transparency" in oriented.info:
@@ -106,7 +124,6 @@ def _encode_jpeg(source: Path, destination: Path) -> bool:
                 rgb.paste(rgba, mask=rgba.getchannel("A"))
             else:
                 rgb = oriented.convert("RGB")
-            rgb.thumbnail((MAX_DIMENSION, MAX_DIMENSION), Image.Resampling.LANCZOS)
             rgb.save(destination, format="JPEG", quality=JPEG_QUALITY, optimize=False)
         return True
     except (OSError, ValueError, Image.DecompressionBombError):
@@ -151,6 +168,8 @@ def _decode_video_frame(source: Path, destination: Path) -> bool:
         f"scale={MAX_DIMENSION}:{MAX_DIMENSION}:force_original_aspect_ratio=decrease",
         "-q:v",
         "5",
+        "-fs",
+        str(MAX_OUTPUT_BYTES),
         "-y",
         str(destination),
     ]
@@ -165,7 +184,11 @@ def _decode_video_frame(source: Path, destination: Path) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    return completed.returncode == 0 and destination.is_file() and destination.stat().st_size > 0
+    return (
+        completed.returncode == 0
+        and destination.is_file()
+        and 0 < destination.stat().st_size <= MAX_OUTPUT_BYTES
+    )
 
 
 def _valid_cached_preview(path: Path) -> bool:
