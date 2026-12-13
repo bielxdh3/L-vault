@@ -71,13 +71,25 @@ def match_takeout_sidecars(media_paths: Iterable[Path], candidates: Iterable[Pat
     """Match by adjacent names first and parse only unclaimed sidecars as fallback."""
     media_paths = tuple(media_paths)
     sidecars = tuple(path for path in candidates if path.suffix.casefold() == ".json")
-    names, asymmetric = _sidecar_index(sidecars)
-    matches = {media: _match_takeout_sidecar(media, names, asymmetric) for media in media_paths}
+    sidecars_by_parent: dict[Path, list[Path]] = {}
+    for sidecar in sidecars:
+        sidecars_by_parent.setdefault(sidecar.parent, []).append(sidecar)
+    indexes_by_parent = {
+        parent: _sidecar_index(tuple(paths)) for parent, paths in sidecars_by_parent.items()
+    }
+    matches = {
+        media: _match_takeout_sidecar(media, *indexes_by_parent.get(media.parent, ({}, {})))
+        for media in media_paths
+    }
     used = {match.path for match in matches.values() if match.path is not None}
-    titles = _sidecar_titles(tuple(path for path in sidecars if path not in used))
+    titles_by_parent = {
+        parent: _sidecar_titles(tuple(path for path in paths if path not in used))
+        for parent, paths in sidecars_by_parent.items()
+    }
     for media, match in matches.items():
         if match.ambiguous:
             continue
+        titles = titles_by_parent.get(media.parent, {})
         candidates_for_media = set(titles.get(media.name.casefold(), ()))
         if match.path is not None:
             candidates_for_media.add(match.path)

@@ -71,6 +71,35 @@ def test_stem_only_sidecar_is_ambiguous_when_multiple_media_claim_it(tmp_path: P
     assert matches[png].path is None and matches[png].ambiguous
 
 
+def test_duplicate_filenames_only_match_sidecars_in_the_same_directory(tmp_path: Path):
+    first_dir = tmp_path / "Album A"
+    second_dir = tmp_path / "Album B"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_media = first_dir / "photo.jpg"
+    second_media = second_dir / "photo.jpg"
+    sidecar = first_dir / "photo.jpg.json"
+    sidecar.write_text(json.dumps({"title": "photo.jpg", "photoTakenTime": {"timestamp": "1600000000"}}))
+
+    matches = match_takeout_sidecars((first_media, second_media), (sidecar,))
+
+    assert matches[first_media].path == sidecar
+    assert matches[first_media].ambiguous is False
+    assert matches[second_media].path is None
+    assert matches[second_media].ambiguous is False
+
+    fallback_first = first_dir / "fallback.jpg"
+    fallback_second = second_dir / "fallback.jpg"
+    fallback_sidecar = first_dir / "export.json"
+    fallback_sidecar.write_text(json.dumps({"title": fallback_first.name}))
+    fallback_matches = match_takeout_sidecars(
+        (fallback_first, fallback_second), (fallback_sidecar,),
+    )
+
+    assert fallback_matches[fallback_first].path == fallback_sidecar
+    assert fallback_matches[fallback_second].path is None
+
+
 def test_takeout_creation_time_is_not_misreported_as_capture_time():
     assert photos._google_date({"creationTime": {"timestamp": "1700000000"}}) is None
 
