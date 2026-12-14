@@ -145,7 +145,10 @@ def test_ingest_matches_duplicate_index_sidecar_without_mutating_sources(tmp_pat
     media = takeout_dir / "2025-04-28(3516).jpg"
     sidecar = takeout_dir / "2025-04-28.jpg.supplemental-metadata(3516).json"
     image = Image.new("RGB", (8, 6), "blue")
-    image.save(media)
+    exif = Image.Exif()
+    exif[36867] = "2024:01:02 03:04:05"
+    exif[36881] = "+05:30"
+    image.save(media, exif=exif)
     sidecar.write_text(json.dumps({
         "title": media.name,
         "photoTakenTime": {"timestamp": "1600000000"},
@@ -167,6 +170,8 @@ def test_ingest_matches_duplicate_index_sidecar_without_mutating_sources(tmp_pat
         row = conn.execute("SELECT * FROM photo_items").fetchone()
     assert row["capture_time"] == "2020-09-13T12:26:40+00:00"
     assert row["capture_time_source"] == "takeout_photo_taken_time"
+    assert row["exif_date"] == "2024-01-02T03:04:05+05:30"
+    assert row["capture_time_conflict"] == 1
     assert row["takeout_creation_time"] == "2023-11-14T22:13:20+00:00"
     assert row["imported_at"] != row["capture_time"]
     assert row["sidecar_path"]
@@ -188,14 +193,20 @@ def test_ingest_reports_ambiguous_sidecars_without_applying_either(tmp_path: Pat
     media = takeout_dir / "photo.jpg"
     Image.new("RGB", (8, 6), "green").save(media)
     payload = json.dumps({"title": media.name, "photoTakenTime": {"timestamp": "1600000000"}})
+    conflicting_payload = json.dumps({"title": media.name, "photoTakenTime": {"timestamp": "1700000000"}})
     (takeout_dir / "photo.jpg.json").write_text(payload, encoding="utf-8")
-    (takeout_dir / "photo.jpg.supplemental-metadata.json").write_text(payload, encoding="utf-8")
+    (takeout_dir / "photo.jpg.supplemental-metadata.json").write_text(conflicting_payload, encoding="utf-8")
 
     report = ingest_photos_takeout(p, RunReport(source="test", mode="takeout"))
 
     with db.connect(p.db) as conn:
-        row = conn.execute("SELECT sidecar_path, google_metadata_date FROM photo_items").fetchone()
+        row = conn.execute(
+            "SELECT sidecar_path, google_metadata_date, capture_time, capture_time_source "
+            "FROM photo_items"
+        ).fetchone()
     assert report.imported_count == 1
     assert any("Ambiguous Takeout metadata sidecar" in message for message in report.warnings)
     assert row["sidecar_path"] is None
     assert row["google_metadata_date"] is None
+    assert row["capture_time"] is None
+    assert row["capture_time_source"] is None
