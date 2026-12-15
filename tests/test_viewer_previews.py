@@ -114,6 +114,36 @@ def test_corrupt_and_unsupported_video_sources_return_unavailable_preview(tmp_pa
     assert client.get(f"/preview/{video_id}").status_code == 415
 
 
+def test_truncated_video_preview_failure_exposes_gallery_fallback(tmp_path: Path, monkeypatch):
+    from subprocess import CompletedProcess
+
+    client, p = _client(tmp_path)
+    video = p.videos / "truncated.mp4"
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(b"\x00\x00\x00\x20ftypisom")
+    video_id = _add_item(p, video, "video")
+    commands: list[list[str]] = []
+
+    def reject_truncated_video(command, **_kwargs):
+        commands.append(command)
+        return CompletedProcess(command, 1)
+
+    monkeypatch.setattr("localvault.previews.shutil.which", lambda _name: "ffmpeg")
+    monkeypatch.setattr("localvault.previews.subprocess.run", reject_truncated_video)
+
+    preview_response = client.get(f"/preview/{video_id}")
+
+    assert preview_response.status_code == 415
+    assert len(commands) == 1
+    assert commands[0][commands[0].index("-i") + 1] == str(video)
+
+    gallery_response = client.get("/fotos")
+
+    assert gallery_response.status_code == 200
+    assert f'<img src="/preview/{video_id}"' in gallery_response.text
+    assert 'class="preview-fallback" role="status" hidden' in gallery_response.text
+
+
 def test_gallery_requests_preview_tiles_and_keeps_original_viewer_urls(tmp_path: Path):
     client, p = _client(tmp_path)
     photo = p.photos / "photo.jpg"
