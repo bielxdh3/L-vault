@@ -27,7 +27,6 @@ impl DesktopApp {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size();
-        let content_width = (available.x - NAVIGATION_WIDTH - 1.0).max(280.0);
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -38,6 +37,7 @@ impl DesktopApp {
 
             ui.separator();
 
+            let content_width = ui.available_width();
             ui.allocate_ui_with_layout(
                 egui::vec2(content_width, available.y),
                 egui::Layout::top_down(egui::Align::Min),

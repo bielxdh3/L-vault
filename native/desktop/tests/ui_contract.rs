@@ -71,10 +71,22 @@ fn minimum_window_keeps_both_screens_reachable() {
 
 #[test]
 fn main_content_fits_initial_and_minimum_widths() {
-    for width in [900.0, 1160.0] {
+    for (width, height) in [(900.0, 620.0), (1280.0, 800.0)] {
         let harness = Harness::builder()
-            .with_size(eframe::egui::vec2(width, 760.0))
-            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
+            .with_size(eframe::egui::vec2(width, height))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| {
+                    let viewport_right = ui.max_rect().right();
+                    eframe::egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                        app.ui(ui);
+                        assert!(
+                            ui.min_rect().right() <= viewport_right,
+                            "content exceeds the {width}x{height}px central panel"
+                        );
+                    });
+                },
+                DesktopApp::default(),
+            );
 
         let rightmost = harness
             .query_all_by_role(Role::GenericContainer)
@@ -83,4 +95,45 @@ fn main_content_fits_initial_and_minimum_widths() {
             .fold(0.0_f32, f32::max);
         assert!(rightmost <= width, "content overflows the {width}px window");
     }
+}
+
+#[test]
+fn selected_navigation_text_has_aa_contrast_in_both_themes() {
+    for theme in [eframe::egui::Theme::Light, eframe::egui::Theme::Dark] {
+        let mut harness = Harness::builder().with_theme(theme).build_ui_state(
+            |ui, app: &mut DesktopApp| {
+                eframe::egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                    app.ui(ui);
+                    let visuals = ui.visuals();
+                    let contrast =
+                        contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill);
+                    assert!(
+                        contrast >= 4.5,
+                        "selected navigation text contrast is {contrast:.2}:1"
+                    );
+                });
+            },
+            DesktopApp::default(),
+        );
+        harness.run();
+    }
+}
+
+fn contrast_ratio(foreground: eframe::egui::Color32, background: eframe::egui::Color32) -> f32 {
+    fn luminance(color: eframe::egui::Color32) -> f32 {
+        fn linear(channel: u8) -> f32 {
+            let value = f32::from(channel) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+
+        0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+    }
+
+    let foreground = luminance(foreground);
+    let background = luminance(background);
+    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
 }
