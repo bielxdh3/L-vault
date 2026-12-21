@@ -156,3 +156,46 @@ jobs:
             git status --short
             exit 1
           fi
+
+  rust-desktop:
+    name: Rust desktop (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: native/desktop
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check Rust minimum version
+        run: |
+          rust_version="$(rustc --version | awk '{ print $2 }')"
+          IFS=. read -r rust_major rust_minor _ <<< "${rust_version%%-*}"
+          if (( rust_major < 1 || (rust_major == 1 && rust_minor < 95) )); then
+            echo "Rust 1.95.0 or newer is required; found ${rust_version}" >&2
+            exit 1
+          fi
+          echo "Using Rust ${rust_version} (minimum: 1.95.0)"
+
+      - name: Check Rust formatting
+        run: cargo fmt --check --manifest-path Cargo.toml
+
+      - name: Check locked desktop build
+        run: cargo check --locked --manifest-path Cargo.toml
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lvault-desktop-target
+
+      - name: Run locked desktop tests
+        run: cargo test --locked --manifest-path Cargo.toml
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lvault-desktop-target
+
+      - name: Confirm clean checkout
+        run: |
+          if [[ -n "$(git status --porcelain)" ]]; then
+            git status --short
+            exit 1
+          fi

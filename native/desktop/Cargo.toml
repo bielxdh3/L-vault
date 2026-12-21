@@ -1,0 +1,19 @@
+[package]
+name = "lvault-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+
+[dev-dependencies]
+egui_kittest = "=0.38.1"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lvault-desktop"
+path = "src/main.rs"
