@@ -44,15 +44,16 @@
 
 - [x] Write the design with eframe/egui selected for this foundation and record Slint and WinUI 3 tradeoffs.
 - [x] Reuse the existing parity inventory as the behavior map; do not duplicate or rewrite it.
-- [ ] Run `git diff --check`; **Expected:** exit 0 with no whitespace errors.
-- [ ] Verify each relative Markdown link in the design resolves to a tracked file and both issue links name #99; **Expected:** all local targets exist and both external URLs end in `/issues/99`.
-- [ ] Commit the verified documentation checkpoint.
+- [x] Run `git diff --check`; exit 0 with no whitespace errors.
+- [x] Verify each relative Markdown link in the design resolves to a tracked file and both issue links name #99; all local targets exist and both external URLs end in `/issues/99`.
+- [x] Commit the verified documentation checkpoint: `d9c947e`.
 
 ### Task 2: Add the native desktop shell and Windows CI gate
 
 **Files:**
 - Create: `native/desktop/Cargo.toml`
 - Create: `native/desktop/Cargo.lock`
+- Create: `native/desktop/.gitignore`
 - Create: `native/desktop/src/lib.rs`
 - Create: `native/desktop/src/main.rs`
 - Create: `native/desktop/src/app.rs`
@@ -63,16 +64,17 @@
 - Consumes: the screen and empty-state contract in the design doc.
 - Produces: `DesktopApp`, with Dashboard as the default view, a named Dashboard/Health navigation control, and separate views that show no unavailable data as if it were known.
 
-- [ ] Add the standalone package manifest and lockfile, then write `health_navigation_uses_named_button` and `unloaded_screens_show_no_success_or_sample_counts` before implementing navigation/views. Assert that the accessible `Saúde` control switches screen and that the empty Dashboard/Health views expose no success or sample counts.
-- [ ] Add only the minimum compileable empty-view API, then run `cargo test --test ui_contract --manifest-path native/desktop/Cargo.toml`; **Expected:** the tests fail because the accessible `Saúde` control and truthful empty-state headings are missing.
-- [ ] Implement the smallest eframe shell and two view layouts with visible keyboard focus and Portuguese copy.
-- [ ] Run `cargo test --test ui_contract --manifest-path native/desktop/Cargo.toml`; **Expected:** both named UI contract tests pass.
-- [ ] Run `cargo fmt --check --manifest-path native/desktop/Cargo.toml`; **Expected:** exit 0.
-- [ ] Run `cargo check --locked --manifest-path native/desktop/Cargo.toml`; **Expected:** exit 0 and the `lvault-desktop` binary is checked.
-- [ ] Run `cargo test --locked --manifest-path native/desktop/Cargo.toml`; **Expected:** exit 0 with all crate tests passing.
-- [ ] Add a Windows CI job that checks Rust 1.95+ and runs the same format, locked check, and locked test commands in `native/desktop`.
-- [ ] Review the rendered native window if the host supports it; **Expected:** Dashboard and Health remain readable at the initial and minimum sizes. Record that screen-reader, system scaling, and real-vault behavior remain unvalidated.
-- [ ] Commit the app and CI gate together after local checks pass.
+- [x] Add the standalone package manifest and lockfile, then write the UI contract tests. Assert the accessible `Saúde` control switches screens by keyboard, the Dashboard has no loaded data, minimum-size navigation remains reachable, and no unimplemented operations appear.
+- [x] Add `main_content_fits_initial_and_minimum_widths`; no accessible container exceeded either the 900px or 1160px viewport, so no width change was needed.
+- [x] Add only the minimum compileable empty-view API, then run the UI contract target; navigation/empty-state tests failed because their named controls/headings were missing, and the absence-of-actions test passed.
+- [x] Implement the smallest eframe shell and two view layouts with visible keyboard focus and Portuguese copy.
+- [x] Run `cargo test --test ui_contract --manifest-path native/desktop/Cargo.toml`; all five UI contract tests passed.
+- [x] Run `cargo fmt --check --manifest-path native/desktop/Cargo.toml`; exit 0.
+- [x] Run `cargo check --locked --manifest-path native/desktop/Cargo.toml`; exit 0 and the `lvault-desktop` binary was checked.
+- [x] Run `cargo test --locked --manifest-path native/desktop/Cargo.toml`; exit 0 with all five UI contract tests passing.
+- [x] Add a Windows CI job that checks Rust 1.95+ and runs the same format, locked check, and locked test commands in `native/desktop`.
+- [x] Launch the native window; Windows reported the `L-Vault` window title. The available REA capture provider rejected this Windows target as macOS-only, so screenshot review, a real screen reader, system text scaling, and real-vault behavior remain unvalidated.
+- [x] Commit the app and CI gate together after local checks pass.
 
 ### Task 3: Final exact-head review and publication
 
@@ -84,6 +86,6 @@
 - Produces: one PR referencing #99, with green exact-head CI before the single `/orcauditor review` request.
 
 - [ ] Run `git diff --check`, Rust format/check/test, and a scan of changed files for secrets, private data, or generated artifacts; **Expected:** all commands exit 0 and the scan reports no private material.
-- [ ] Push the task branch and create one PR through `E:\CodexGlobal\bin\codex-pr.ps1`, using `Refs #99` and a `Decisions` section in the body.
+- [ ] Push the task branch and create one PR through the configured repository PR wrapper, using `Refs #99` and a `Decisions` section in the body.
 - [ ] Verify the published PR body, wait for exact-head CI/CodeQL, request `/orcauditor review` once after CI is green, and address any findings within the review budget.
 - [ ] Do not merge, deploy, release, or edit/close issue #99.
