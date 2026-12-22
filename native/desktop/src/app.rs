@@ -19,6 +19,8 @@ pub struct DesktopApp {
     dashboard_root: Option<PathBuf>,
     dashboard: DashboardState,
     dashboard_receiver: Option<Receiver<Result<DashboardData, DashboardError>>>,
+    // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
+    open_requested: bool,
 }
 
 enum DashboardState {
@@ -35,6 +37,7 @@ impl Default for DesktopApp {
             dashboard_root: None,
             dashboard: DashboardState::NotLoaded,
             dashboard_receiver: None,
+            open_requested: false,
         }
     }
 }
@@ -117,7 +120,7 @@ impl DesktopApp {
                     "Abrir cofre"
                 };
                 if ui.add_enabled(!loading, egui::Button::new(label)).clicked() {
-                    self.choose_root();
+                    self.open_requested = true;
                 }
             });
         });
@@ -156,8 +159,9 @@ impl DesktopApp {
         }
     }
 
-    fn choose_root(&mut self) {
+    fn choose_root(&mut self, parent: &eframe::Frame) {
         if let Some(root) = rfd::FileDialog::new()
+            .set_parent(parent)
             .set_title("Abrir cofre L-Vault")
             .pick_folder()
         {
@@ -238,8 +242,12 @@ impl DesktopApp {
 }
 
 impl eframe::App for DesktopApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| DesktopApp::ui(self, ui));
+        if std::mem::take(&mut self.open_requested) {
+            self.choose_root(frame);
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -286,14 +294,31 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
         .max_height(ui.available_height())
         .show(ui, |ui| {
             for file in &data.recent_files {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
+                let row = egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(&file.name).strong());
+                        // Focusable, so the keyboard can walk and scroll the list.
+                        let name = ui.add(
+                            egui::Label::new(egui::RichText::new(&file.name).strong())
+                                .sense(egui::Sense::focusable_noninteractive()),
+                        );
                         ui.label(format!("{} · {}", file.source, file.media_type));
                         ui.label(format!("{:.2} MB", file.size_bytes as f64 / 1_048_576.0));
                         ui.label(if file.exists { "No disco" } else { "Ausente" });
-                    });
+                        name
+                    })
+                    .inner
                 });
+                if row.inner.gained_focus() {
+                    row.response.scroll_to_me(None);
+                }
+                if row.inner.has_focus() {
+                    ui.painter().rect_stroke(
+                        row.response.rect,
+                        ui.visuals().widgets.noninteractive.corner_radius,
+                        ui.visuals().selection.stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.add_space(4.0);
             }
         });
@@ -381,6 +406,53 @@ mod tests {
                 .accesskit_node()
                 .is_disabled()
         );
+    }
+
+    #[test]
+    fn keyboard_focus_walks_and_scrolls_the_whole_recent_list() {
+        let mut app = DesktopApp::default();
+        app.dashboard = DashboardState::Loaded(DashboardData {
+            recent_files: (0..25)
+                .map(|index| crate::dashboard::DashboardFile {
+                    name: format!("synthetic-{index:02}.jpg"),
+                    source: "Fotos".to_owned(),
+                    media_type: "photo".to_owned(),
+                    size_bytes: 4096,
+                    exists: true,
+                })
+                .collect(),
+            ..DashboardData::default()
+        });
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        // Two navigation buttons and the open action come before the 25 rows.
+        for _ in 0..28 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+
+        let last = harness.get_by_role_and_label(Role::Label, "synthetic-24.jpg");
+        assert!(last.is_focused(), "the last row should be reachable by Tab");
+        assert!(
+            last.rect().bottom() <= 620.0,
+            "the focused row should be scrolled into view: {:?}",
+            last.rect()
+        );
+    }
+
+    #[test]
+    fn open_action_is_left_for_the_window_shell_to_parent() {
+        let mut harness =
+            Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Abrir cofre")
+            .click();
+        harness.run();
+
+        assert!(harness.state().open_requested);
     }
 
     #[test]

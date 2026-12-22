@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use rusqlite::{Connection, OpenFlags, Row};
 
@@ -47,6 +47,7 @@ fn read_dashboard_with(
     root: &Path,
     between_queries: impl FnOnce(),
 ) -> Result<DashboardData, DashboardError> {
+    let configured_root = std::path::absolute(root).map_err(|_| DashboardError::RootUnavailable)?;
     let root = fs::canonicalize(root).map_err(|_| DashboardError::RootUnavailable)?;
     if !root.is_dir() {
         return Err(DashboardError::RootUnavailable);
@@ -64,10 +65,8 @@ fn read_dashboard_with(
     )
     .map_err(|_| DashboardError::IndexUnreadable)?;
 
-    let vault_root =
-        canonicalize_allow_missing(&root.join("vault")).filter(|path| path.starts_with(&root));
-    let takeout_inbox = canonicalize_allow_missing(&root.join("inbox/google_takeout"))
-        .filter(|path| path.starts_with(&root));
+    let vault = ManagedRoots::new(&configured_root, &root, &["vault"]);
+    let managed = ManagedRoots::new(&configured_root, &root, &["vault", "inbox/google_takeout"]);
 
     // One read transaction, so every query sees the same WAL snapshot.
     let snapshot = connection
@@ -79,20 +78,19 @@ fn read_dashboard_with(
     let video_paths = read_typed_paths(&snapshot, "video")?;
     between_queries();
     let file_sizes = read_file_sizes(&snapshot)?;
-    let recent_files = read_recent_files(&snapshot, &root, vault_root.as_deref())?;
-    // Release the snapshot before touching the filesystem, so checkpoints are not held back.
+    let recent_files = read_recent_files(&snapshot, &vault)?;
+    // Release the snapshot before the per-row filesystem checks, so checkpoints are not held back.
     drop(snapshot);
 
-    let allowed_roots = [vault_root.as_deref(), takeout_inbox.as_deref()];
-    let emails = count_existing_paths(email_paths, &root, &allowed_roots);
-    let attachments = count_existing_paths(attachment_paths, &root, &allowed_roots);
-    let photos = count_existing_paths(photo_paths, &root, &allowed_roots);
-    let videos = count_existing_paths(video_paths, &root, &allowed_roots);
+    let emails = count_existing_paths(email_paths, &managed);
+    let attachments = count_existing_paths(attachment_paths, &managed);
+    let photos = count_existing_paths(photo_paths, &managed);
+    let videos = count_existing_paths(video_paths, &managed);
 
     let mut storage_bytes = 0_i128;
     let mut missing_files = 0_u64;
     for (path, size) in file_sizes {
-        if let Some(path) = allowed_index_path(&root, path.as_deref(), &allowed_roots) {
+        if let Some(path) = managed.allowed_path(path.as_deref()) {
             if path.exists() {
                 storage_bytes = storage_bytes.saturating_add(i128::from(size.unwrap_or(0)));
             } else {
@@ -139,38 +137,113 @@ fn read_typed_paths(
         .map_err(|_| DashboardError::IndexUnreadable)
 }
 
-fn count_existing_paths(
-    paths: Vec<Option<String>>,
-    root: &Path,
-    allowed_roots: &[Option<&Path>],
-) -> u64 {
+fn count_existing_paths(paths: Vec<Option<String>>, managed: &ManagedRoots) -> u64 {
     paths
         .into_iter()
-        .filter_map(|path| allowed_index_path(root, path.as_deref(), allowed_roots))
+        .filter_map(|path| managed.allowed_path(path.as_deref()))
         .filter(|path| path.exists())
         .count() as u64
 }
 
-fn allowed_index_path(
-    root: &Path,
-    value: Option<&str>,
-    allowed_roots: &[Option<&Path>],
-) -> Option<PathBuf> {
-    let value = Path::new(value?);
-    if !value.is_absolute() {
+// The folders an index path may point into.
+struct ManagedRoots {
+    // Accepted spellings, compared as text before the filesystem is touched.
+    lexical: Vec<PathBuf>,
+    // Link-resolved folders, compared after resolving the index path.
+    resolved: Vec<PathBuf>,
+}
+
+impl ManagedRoots {
+    fn new(configured_root: &Path, root: &Path, folders: &[&str]) -> Self {
+        let mut lexical = Vec::new();
+        let mut resolved = Vec::new();
+        for folder in folders {
+            let Some(target) = canonicalize_allow_missing(&root.join(folder))
+                .filter(|path| path.starts_with(root))
+            else {
+                continue;
+            };
+            lexical.extend(
+                [
+                    configured_root.join(folder),
+                    root.join(folder),
+                    target.clone(),
+                ]
+                .iter()
+                .filter_map(|path| lexical_path(path)),
+            );
+            resolved.push(target);
+        }
+        Self { lexical, resolved }
+    }
+
+    fn allowed_path(&self, value: Option<&str>) -> Option<PathBuf> {
+        self.allowed_path_with(value, canonicalize_allow_missing)
+    }
+
+    // `resolve` is the only filesystem access, so tests can observe what reaches it.
+    fn allowed_path_with(
+        &self,
+        value: Option<&str>,
+        resolve: impl FnOnce(&Path) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        // An index can name a network share; resolving it would already contact the server.
+        let value = lexical_path(Path::new(value?))?;
+        if !self.lexical.iter().any(|base| is_under(&value, base)) {
+            return None;
+        }
+
+        let resolved = resolve(&value)?;
+        self.resolved
+            .iter()
+            .any(|base| resolved.starts_with(base))
+            .then_some(resolved)
+    }
+}
+
+// Removes `.`, `..` and the Windows verbatim prefix without touching the filesystem.
+fn lexical_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
         return None;
     }
 
-    let resolved = canonicalize_allow_missing(value)?;
-    if !resolved.starts_with(root) {
-        return None;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::VerbatimDisk(disk) => normalized.push(format!("{}:", char::from(disk))),
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut unc = OsString::from(r"\\");
+                    unc.push(server);
+                    unc.push(r"\");
+                    unc.push(share);
+                    normalized.push(unc);
+                }
+                _ => normalized.push(component.as_os_str()),
+            },
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::RootDir | Component::Normal(_) => normalized.push(component.as_os_str()),
+        }
     }
+    Some(normalized)
+}
 
-    allowed_roots
-        .iter()
-        .flatten()
-        .any(|allowed_root| resolved.starts_with(allowed_root))
-        .then_some(resolved)
+// Windows names are case-insensitive; the resolved check still compares the on-disk spelling.
+fn is_under(path: &Path, base: &Path) -> bool {
+    let mut components = path.components();
+    base.components().all(|expected| {
+        components.next().is_some_and(|actual| {
+            if cfg!(windows) {
+                actual.as_os_str().to_string_lossy().to_lowercase()
+                    == expected.as_os_str().to_string_lossy().to_lowercase()
+            } else {
+                actual == expected
+            }
+        })
+    })
 }
 
 fn read_file_sizes(
@@ -189,8 +262,7 @@ fn read_file_sizes(
 // Streams the ordered rows and stops at the limit, so the rest of the index is never copied.
 fn read_recent_files(
     connection: &Connection,
-    root: &Path,
-    vault_root: Option<&Path>,
+    vault: &ManagedRoots,
 ) -> Result<Vec<DashboardFile>, DashboardError> {
     let mut statement = connection
         .prepare(
@@ -212,7 +284,7 @@ fn read_recent_files(
         let Some(path_value) = path_value.as_deref() else {
             continue;
         };
-        let Some(path) = allowed_index_path(root, Some(path_value), &[vault_root]) else {
+        let Some(path) = vault.allowed_path(Some(path_value)) else {
             continue;
         };
         let Some(name) = path.file_name() else {
@@ -292,6 +364,66 @@ mod tests {
             )
             .expect("create synthetic schema");
         (root, writer)
+    }
+
+    #[test]
+    fn outside_index_paths_are_rejected_without_touching_the_filesystem() {
+        let (root, writer) = fixture("lexical");
+        let canonical = fs::canonicalize(&root).expect("canonical root");
+        let managed = ManagedRoots::new(&root, &canonical, &["vault", "inbox/google_takeout"]);
+        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        let values = [
+            r"\\server.invalid\share\vault\a.jpg".to_owned(),
+            "//server.invalid/share/vault/a.jpg".to_owned(),
+            r"\\?\UNC\server.invalid\share\vault\a.jpg".to_owned(),
+            r"\\.\pipe\synthetic".to_owned(),
+            "vault/relative.jpg".to_owned(),
+            text(root.join("config/a.jpg")),
+            text(root.join("vault-other/a.jpg")),
+            text(root.join("vault/../config/a.jpg")),
+            text(root.join("vault/../../a.jpg")),
+        ];
+        let reached: Vec<_> = values
+            .iter()
+            .filter(|value| {
+                let mut touched = false;
+                let allowed = managed.allowed_path_with(Some(value), |_| {
+                    touched = true;
+                    None
+                });
+                touched || allowed.is_some()
+            })
+            .collect();
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(reached.is_empty(), "reached the filesystem: {reached:?}");
+    }
+
+    #[test]
+    fn every_local_spelling_of_a_vault_file_is_still_accepted() {
+        let (root, writer) = fixture("spelling");
+        fs::write(root.join("vault/a.jpg"), b"synthetic").expect("write synthetic file");
+        let canonical = fs::canonicalize(&root).expect("canonical root");
+        let managed = ManagedRoots::new(&root, &canonical, &["vault"]);
+        let mut spellings = vec![
+            root.join("vault/a.jpg"),
+            canonical.join("vault").join("a.jpg"),
+            root.join("db/../vault/./a.jpg"),
+        ];
+        if cfg!(windows) {
+            spellings.push(PathBuf::from(
+                root.join("vault/a.jpg").to_string_lossy().to_uppercase(),
+            ));
+        }
+        let rejected: Vec<_> = spellings
+            .into_iter()
+            .filter(|path| managed.allowed_path(path.to_str()).is_none())
+            .collect();
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(rejected.is_empty(), "rejected: {rejected:?}");
     }
 
     #[test]

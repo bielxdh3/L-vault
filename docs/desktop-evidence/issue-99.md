@@ -11,6 +11,7 @@ The image renders the production `DesktopApp::ui` with a synthetic dashboard fix
 - The UI contract tests find the Dashboard and Saúde buttons by accessible role and name, and use Tab and Space to reach and activate Saúde.
 - The loaded dashboard exposes metric labels, the recent-files heading, and synthetic filenames to the accessibility tree.
 - While a read is running, the loading message has the Status role and both actions that would start another read are disabled.
+- Tab walks all 25 recent files at 900×620, and the focused row is outlined and scrolled into view.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 
 ## Validation limits
