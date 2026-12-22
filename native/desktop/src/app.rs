@@ -267,7 +267,7 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
         (
             "Armazenado",
             format!(
-                "{:.2} GB",
+                "{:.2} GiB",
                 data.stats.storage_bytes as f64 / 1_073_741_824.0
             ),
         ),
@@ -302,7 +302,7 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
                                 .sense(egui::Sense::focusable_noninteractive()),
                         );
                         ui.label(format!("{} · {}", file.source, file.media_type));
-                        ui.label(format!("{:.2} MB", file.size_bytes as f64 / 1_048_576.0));
+                        ui.label(format!("{:.2} MiB", file.size_bytes as f64 / 1_048_576.0));
                         ui.label(if file.exists { "No disco" } else { "Ausente" });
                         name
                     })
@@ -360,7 +360,7 @@ mod tests {
                 name: "synthetic-report.txt".to_owned(),
                 source: "Arquivo".to_owned(),
                 media_type: "file".to_owned(),
-                size_bytes: 4096,
+                size_bytes: 1_572_864,
                 exists: true,
             }],
         });
@@ -375,6 +375,8 @@ mod tests {
         harness.get_by_role_and_label(Role::Label, "Arquivos ausentes");
         harness.get_by_role_and_label(Role::Heading, "Arquivos recentes");
         harness.get_by_role_and_label(Role::Label, "synthetic-report.txt");
+        harness.get_by_role_and_label(Role::Label, "1.00 GiB");
+        harness.get_by_role_and_label(Role::Label, "1.50 MiB");
     }
 
     #[test]
