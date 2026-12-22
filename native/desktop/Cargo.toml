@@ -7,9 +7,11 @@ publish = false
 
 [dependencies]
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+rfd = "=0.18.0"
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 
 [dev-dependencies]
-egui_kittest = "=0.38.1"
+egui_kittest = { version = "=0.38.1", features = ["wgpu"] }
 
 [lib]
 path = "src/lib.rs"

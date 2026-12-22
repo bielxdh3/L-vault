@@ -14,6 +14,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "L-Vault",
         options,
-        Box::new(|_context| Ok(Box::new(DesktopApp::default()))),
+        Box::new(|_context| Ok(Box::new(DesktopApp::from_environment()))),
     )
 }
