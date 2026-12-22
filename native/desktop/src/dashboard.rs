@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Row};
 
 const RECENT_FILE_LIMIT: usize = 25;
 
@@ -79,7 +79,7 @@ fn read_dashboard_with(
     let video_paths = read_typed_paths(&snapshot, "video")?;
     between_queries();
     let file_sizes = read_file_sizes(&snapshot)?;
-    let recent_rows = read_recent_rows(&snapshot)?;
+    let recent_files = read_recent_files(&snapshot, &root, vault_root.as_deref())?;
     // Release the snapshot before touching the filesystem, so checkpoints are not held back.
     drop(snapshot);
 
@@ -100,8 +100,6 @@ fn read_dashboard_with(
             }
         }
     }
-
-    let recent_files = recent_files(recent_rows, &root, vault_root.as_deref());
 
     Ok(DashboardData {
         stats: DashboardStats {
@@ -188,36 +186,30 @@ fn read_file_sizes(
         .map_err(|_| DashboardError::IndexUnreadable)
 }
 
-type RecentRow = (Option<String>, Option<i64>, Option<String>, Option<String>);
-
-fn read_recent_rows(connection: &Connection) -> Result<Vec<RecentRow>, DashboardError> {
+// Streams the ordered rows and stops at the limit, so the rest of the index is never copied.
+fn read_recent_files(
+    connection: &Connection,
+    root: &Path,
+    vault_root: Option<&Path>,
+) -> Result<Vec<DashboardFile>, DashboardError> {
     let mut statement = connection
         .prepare(
             "SELECT path, size, media_type, source FROM files
              ORDER BY first_seen_at DESC, id DESC",
         )
         .map_err(|_| DashboardError::IndexUnreadable)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
+    let mut rows = statement
+        .query([])
         .map_err(|_| DashboardError::IndexUnreadable)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| DashboardError::IndexUnreadable)
-}
 
-fn recent_files(
-    rows: Vec<RecentRow>,
-    root: &Path,
-    vault_root: Option<&Path>,
-) -> Vec<DashboardFile> {
     let mut recent = Vec::new();
-    for (path, size, media_type, source) in rows {
-        // Limit after filtering: the newest index rows may all be outside the vault.
-        if recent.len() == RECENT_FILE_LIMIT {
+    // Limit after filtering: the newest index rows may all be outside the vault.
+    while recent.len() < RECENT_FILE_LIMIT {
+        let Some(row) = rows.next().map_err(|_| DashboardError::IndexUnreadable)? else {
             break;
-        }
-        let Some(path_value) = path.as_deref() else {
+        };
+        let (path_value, size, media_type, source) = recent_row(row)?;
+        let Some(path_value) = path_value.as_deref() else {
             continue;
         };
         let Some(path) = allowed_index_path(root, Some(path_value), &[vault_root]) else {
@@ -235,7 +227,16 @@ fn recent_files(
             exists: path.exists(),
         });
     }
-    recent
+    Ok(recent)
+}
+
+type RecentRow = (Option<String>, Option<i64>, Option<String>, Option<String>);
+
+fn recent_row(row: &Row<'_>) -> Result<RecentRow, DashboardError> {
+    let read = || -> rusqlite::Result<RecentRow> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    };
+    read().map_err(|_| DashboardError::IndexUnreadable)
 }
 
 fn source_label(source: Option<&str>, media_type: Option<&str>, path: &str) -> String {
@@ -312,6 +313,16 @@ mod tests {
         for index in 0..RECENT_FILE_LIMIT {
             insert(format!("inbox/google_takeout/{index}.jpg"), "2026-02-01");
         }
+        // Older than the 25th eligible row and undecodable: reading past the limit fails.
+        writer
+            .execute(
+                "INSERT INTO files (path, source, first_seen_at) VALUES (?1, x'00', '2025-01-01')",
+                [canonical
+                    .join("vault/unread.jpg")
+                    .to_string_lossy()
+                    .as_ref()],
+            )
+            .expect("insert unreadable row");
         let data = read_dashboard(&root);
         drop(writer);
         let _ = fs::remove_dir_all(&root);
