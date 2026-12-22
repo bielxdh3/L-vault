@@ -194,11 +194,11 @@ fn read_recent_rows(connection: &Connection) -> Result<Vec<RecentRow>, Dashboard
     let mut statement = connection
         .prepare(
             "SELECT path, size, media_type, source FROM files
-             ORDER BY first_seen_at DESC, id DESC LIMIT ?1",
+             ORDER BY first_seen_at DESC, id DESC",
         )
         .map_err(|_| DashboardError::IndexUnreadable)?;
     let rows = statement
-        .query_map([RECENT_FILE_LIMIT as i64], |row| {
+        .query_map([], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .map_err(|_| DashboardError::IndexUnreadable)?;
@@ -213,6 +213,10 @@ fn recent_files(
 ) -> Vec<DashboardFile> {
     let mut recent = Vec::new();
     for (path, size, media_type, source) in rows {
+        // Limit after filtering: the newest index rows may all be outside the vault.
+        if recent.len() == RECENT_FILE_LIMIT {
+            break;
+        }
         let Some(path_value) = path.as_deref() else {
             continue;
         };
@@ -271,13 +275,10 @@ fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn import_committed_during_a_refresh_does_not_mix_snapshots() {
-        let root = std::env::temp_dir().join(format!("lvault-snapshot-{}", std::process::id()));
+    fn fixture(name: &str) -> (PathBuf, Connection) {
+        let root = std::env::temp_dir().join(format!("lvault-{name}-{}", std::process::id()));
         fs::create_dir_all(root.join("db")).expect("create database directory");
         fs::create_dir_all(root.join("vault")).expect("create vault directory");
-        let photo = root.join("vault/synthetic.jpg");
-        fs::write(&photo, b"synthetic").expect("write synthetic file");
         let writer = Connection::open(root.join("db/localvault.sqlite")).expect("create index");
         writer
             .execute_batch(
@@ -289,6 +290,50 @@ mod tests {
                      media_type TEXT, source TEXT, first_seen_at TEXT);",
             )
             .expect("create synthetic schema");
+        (root, writer)
+    }
+
+    #[test]
+    fn newer_inbox_rows_do_not_hide_vault_files_from_the_recent_list() {
+        let (root, writer) = fixture("recent");
+        let canonical = fs::canonicalize(&root).expect("canonical root");
+        let insert = |relative: String, seen: &str| {
+            let path = canonical.join(relative);
+            writer
+                .execute(
+                    "INSERT INTO files (path, first_seen_at) VALUES (?1, ?2)",
+                    [path.to_string_lossy().as_ref(), seen],
+                )
+                .expect("insert file");
+        };
+        for index in 0..=RECENT_FILE_LIMIT {
+            insert(format!("vault/{index}.jpg"), "2026-01-01");
+        }
+        for index in 0..RECENT_FILE_LIMIT {
+            insert(format!("inbox/google_takeout/{index}.jpg"), "2026-02-01");
+        }
+        let data = read_dashboard(&root);
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
+
+        let names: Vec<_> = data
+            .expect("refresh")
+            .recent_files
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        let newest_vault: Vec<_> = (1..=RECENT_FILE_LIMIT)
+            .rev()
+            .map(|index| format!("{index}.jpg"))
+            .collect();
+        assert_eq!(names, newest_vault);
+    }
+
+    #[test]
+    fn import_committed_during_a_refresh_does_not_mix_snapshots() {
+        let (root, writer) = fixture("snapshot");
+        let photo = root.join("vault/synthetic.jpg");
+        fs::write(&photo, b"synthetic").expect("write synthetic file");
 
         // The writer stores canonical paths, as the reader compares against the canonical root.
         let photo = fs::canonicalize(photo).expect("canonical photo path");
