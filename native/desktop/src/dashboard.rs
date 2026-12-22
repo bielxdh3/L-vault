@@ -39,6 +39,14 @@ pub enum DashboardError {
 }
 
 pub fn read_dashboard(root: &Path) -> Result<DashboardData, DashboardError> {
+    read_dashboard_with(root, || {})
+}
+
+// `between_queries` lets the regression test commit a write in the middle of a refresh.
+fn read_dashboard_with(
+    root: &Path,
+    between_queries: impl FnOnce(),
+) -> Result<DashboardData, DashboardError> {
     let root = fs::canonicalize(root).map_err(|_| DashboardError::RootUnavailable)?;
     if !root.is_dir() {
         return Err(DashboardError::RootUnavailable);
@@ -61,56 +69,39 @@ pub fn read_dashboard(root: &Path) -> Result<DashboardData, DashboardError> {
     let takeout_inbox = canonicalize_allow_missing(&root.join("inbox/google_takeout"))
         .filter(|path| path.starts_with(&root));
 
+    // One read transaction, so every query sees the same WAL snapshot.
+    let snapshot = connection
+        .unchecked_transaction()
+        .map_err(|_| DashboardError::IndexUnreadable)?;
+    let email_paths = read_paths(&snapshot, "SELECT eml_path FROM gmail_messages")?;
+    let attachment_paths = read_paths(&snapshot, "SELECT path FROM gmail_attachments")?;
+    let photo_paths = read_typed_paths(&snapshot, "photo")?;
+    let video_paths = read_typed_paths(&snapshot, "video")?;
+    between_queries();
+    let file_sizes = read_file_sizes(&snapshot)?;
+    let recent_rows = read_recent_rows(&snapshot)?;
+    // Release the snapshot before touching the filesystem, so checkpoints are not held back.
+    drop(snapshot);
+
     let allowed_roots = [vault_root.as_deref(), takeout_inbox.as_deref()];
-    let emails = count_existing_paths(
-        read_paths(&connection, "SELECT eml_path FROM gmail_messages")?,
-        &root,
-        &allowed_roots,
-    );
-    let attachments = count_existing_paths(
-        read_paths(&connection, "SELECT path FROM gmail_attachments")?,
-        &root,
-        &allowed_roots,
-    );
-    let photos = count_existing_paths(
-        read_typed_paths(&connection, "photo")?,
-        &root,
-        &allowed_roots,
-    );
-    let videos = count_existing_paths(
-        read_typed_paths(&connection, "video")?,
-        &root,
-        &allowed_roots,
-    );
+    let emails = count_existing_paths(email_paths, &root, &allowed_roots);
+    let attachments = count_existing_paths(attachment_paths, &root, &allowed_roots);
+    let photos = count_existing_paths(photo_paths, &root, &allowed_roots);
+    let videos = count_existing_paths(video_paths, &root, &allowed_roots);
 
     let mut storage_bytes = 0_i128;
     let mut missing_files = 0_u64;
-    {
-        let mut statement = connection
-            .prepare("SELECT path, size FROM files")
-            .map_err(|_| DashboardError::IndexUnreadable)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                ))
-            })
-            .map_err(|_| DashboardError::IndexUnreadable)?;
-
-        for row in rows {
-            let (path, size) = row.map_err(|_| DashboardError::IndexUnreadable)?;
-            if let Some(path) = allowed_index_path(&root, path.as_deref(), &allowed_roots) {
-                if path.exists() {
-                    storage_bytes = storage_bytes.saturating_add(i128::from(size.unwrap_or(0)));
-                } else {
-                    missing_files += 1;
-                }
+    for (path, size) in file_sizes {
+        if let Some(path) = allowed_index_path(&root, path.as_deref(), &allowed_roots) {
+            if path.exists() {
+                storage_bytes = storage_bytes.saturating_add(i128::from(size.unwrap_or(0)));
+            } else {
+                missing_files += 1;
             }
         }
     }
 
-    let recent_files = read_recent_files(&connection, &root, vault_root.as_deref())?;
+    let recent_files = recent_files(recent_rows, &root, vault_root.as_deref());
 
     Ok(DashboardData {
         stats: DashboardStats {
@@ -184,11 +175,22 @@ fn allowed_index_path(
         .then_some(resolved)
 }
 
-fn read_recent_files(
+fn read_file_sizes(
     connection: &Connection,
-    root: &Path,
-    vault_root: Option<&Path>,
-) -> Result<Vec<DashboardFile>, DashboardError> {
+) -> Result<Vec<(Option<String>, Option<i64>)>, DashboardError> {
+    let mut statement = connection
+        .prepare("SELECT path, size FROM files")
+        .map_err(|_| DashboardError::IndexUnreadable)?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|_| DashboardError::IndexUnreadable)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| DashboardError::IndexUnreadable)
+}
+
+type RecentRow = (Option<String>, Option<i64>, Option<String>, Option<String>);
+
+fn read_recent_rows(connection: &Connection) -> Result<Vec<RecentRow>, DashboardError> {
     let mut statement = connection
         .prepare(
             "SELECT path, size, media_type, source FROM files
@@ -197,18 +199,20 @@ fn read_recent_files(
         .map_err(|_| DashboardError::IndexUnreadable)?;
     let rows = statement
         .query_map([RECENT_FILE_LIMIT as i64], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .map_err(|_| DashboardError::IndexUnreadable)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|_| DashboardError::IndexUnreadable)
+}
 
+fn recent_files(
+    rows: Vec<RecentRow>,
+    root: &Path,
+    vault_root: Option<&Path>,
+) -> Vec<DashboardFile> {
     let mut recent = Vec::new();
-    for row in rows {
-        let (path, size, media_type, source) = row.map_err(|_| DashboardError::IndexUnreadable)?;
+    for (path, size, media_type, source) in rows {
         let Some(path_value) = path.as_deref() else {
             continue;
         };
@@ -227,7 +231,7 @@ fn read_recent_files(
             exists: path.exists(),
         });
     }
-    Ok(recent)
+    recent
 }
 
 fn source_label(source: Option<&str>, media_type: Option<&str>, path: &str) -> String {
@@ -260,5 +264,62 @@ fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
 
         missing.push(ancestor.file_name()?.to_os_string());
         ancestor = ancestor.parent()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_committed_during_a_refresh_does_not_mix_snapshots() {
+        let root = std::env::temp_dir().join(format!("lvault-snapshot-{}", std::process::id()));
+        fs::create_dir_all(root.join("db")).expect("create database directory");
+        fs::create_dir_all(root.join("vault")).expect("create vault directory");
+        let photo = root.join("vault/synthetic.jpg");
+        fs::write(&photo, b"synthetic").expect("write synthetic file");
+        let writer = Connection::open(root.join("db/localvault.sqlite")).expect("create index");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE gmail_messages (eml_path TEXT);
+                 CREATE TABLE gmail_attachments (path TEXT);
+                 CREATE TABLE photo_items (path TEXT, media_type TEXT);
+                 CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, size INTEGER,
+                     media_type TEXT, source TEXT, first_seen_at TEXT);",
+            )
+            .expect("create synthetic schema");
+
+        // The writer stores canonical paths, as the reader compares against the canonical root.
+        let photo = fs::canonicalize(photo).expect("canonical photo path");
+        let during = read_dashboard_with(&root, || {
+            let import = writer.unchecked_transaction().expect("begin import");
+            let value = photo.to_string_lossy();
+            import
+                .execute(
+                    "INSERT INTO photo_items VALUES (?1, 'photo')",
+                    [value.as_ref()],
+                )
+                .expect("insert photo");
+            import
+                .execute(
+                    "INSERT INTO files (path, size, media_type) VALUES (?1, 9, 'photo')",
+                    [value.as_ref()],
+                )
+                .expect("insert file");
+            import.commit().expect("commit import");
+        });
+        let after = read_dashboard(&root);
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            during.expect("refresh during import"),
+            DashboardData::default()
+        );
+        let after = after.expect("refresh after import");
+        assert_eq!(after.stats.photos, 1);
+        assert_eq!(after.stats.storage_bytes, 9);
+        assert_eq!(after.recent_files.len(), 1);
     }
 }
