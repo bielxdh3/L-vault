@@ -193,6 +193,22 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lvault-desktop-target
 
+      - name: Render the Dashboard evidence screenshot
+        run: |
+          cargo test --locked --manifest-path Cargo.toml --lib loaded_dashboard_has_a_1280_pixel_render
+          mv ../../docs/desktop-evidence/issue-99/dashboard-dark-1280x800.png "$RUNNER_TEMP/"
+          git checkout -- ../../docs/desktop-evidence
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lvault-desktop-target
+          LV_DESKTOP_CAPTURE: "1"
+
+      - name: Upload the Dashboard evidence screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-dark-1280x800
+          path: ${{ runner.temp }}/dashboard-dark-1280x800.png
+          if-no-files-found: error
+
       - name: Confirm clean checkout
         run: |
           if [[ -n "$(git status --porcelain)" ]]; then
