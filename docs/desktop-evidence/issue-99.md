@@ -1,6 +1,6 @@
 # Issue #99 desktop dashboard evidence
 
-The image renders the production `DesktopApp::ui` with a synthetic dashboard fixture through egui_kittest's headless WGPU renderer at 1280×800 pixels. It does not use a real vault or show a native operating-system window.
+The image renders the production `DesktopApp::ui` with a synthetic dashboard fixture through egui_kittest's headless WGPU renderer at 1280×800 pixels. It does not use a real vault or show a native operating-system window. The Windows desktop CI job renders it on every run and publishes it as the `dashboard-dark-1280x800` artifact; the committed image is a copy of that artifact.
 
 ## Loaded dashboard at 1280×800, dark theme
 
