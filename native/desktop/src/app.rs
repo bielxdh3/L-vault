@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -9,10 +9,7 @@ use crate::health::{HealthData, read_health};
 
 const NAVIGATION_WIDTH: f32 = 224.0;
 
-type VaultRead = (
-    Result<DashboardData, DashboardError>,
-    Result<HealthData, DashboardError>,
-);
+type Read<T> = Receiver<Result<T, DashboardError>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Screen {
@@ -24,9 +21,11 @@ pub struct DesktopApp {
     screen: Screen,
     dashboard_root: Option<PathBuf>,
     dashboard: DashboardState,
-    // `None` after a finished read means the health data could not be read.
+    // `None` with no health read pending means the health data could not be read.
     health: Option<HealthData>,
-    dashboard_receiver: Option<Receiver<VaultRead>>,
+    // Each read publishes on its own, so a slow one does not hold the other screen back.
+    dashboard_receiver: Option<Read<DashboardData>>,
+    health_receiver: Option<Read<HealthData>>,
     // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
     open_requested: bool,
 }
@@ -46,6 +45,7 @@ impl Default for DesktopApp {
             dashboard: DashboardState::NotLoaded,
             health: None,
             dashboard_receiver: None,
+            health_receiver: None,
             open_requested: false,
         }
     }
@@ -95,8 +95,12 @@ impl DesktopApp {
 
     // Title and vault actions shared by both screens.
     fn header(&mut self, ui: &mut egui::Ui, title: &'static str, subtitle: &str) {
-        self.poll_dashboard(ui.ctx());
-        let loading = matches!(self.dashboard, DashboardState::Loading);
+        self.poll_reads(ui.ctx());
+        // Each screen waits only for the read it shows.
+        let loading = match self.screen {
+            Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
+            Screen::Health => self.health_receiver.is_some(),
+        };
 
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -132,8 +136,11 @@ impl DesktopApp {
             "Saúde local",
             "Integridade, recuperação e espaço disponível.",
         );
+        if self.health_receiver.is_some() {
+            loading_card(ui);
+            return;
+        }
         match (&self.dashboard, &self.health) {
-            (DashboardState::Loading, _) => loading_card(ui),
             (_, Some(health)) => render_health(ui, health),
             (DashboardState::NotLoaded, None) => message_card(
                 ui,
@@ -189,40 +196,34 @@ impl DesktopApp {
     }
 
     fn load_root(&mut self, root: PathBuf) {
-        let (sender, receiver) = mpsc::channel();
-        self.dashboard_root = Some(root.clone());
-        self.dashboard = DashboardState::Loading;
-        self.health = None;
-        self.dashboard_receiver = Some(receiver);
-
-        let started = std::thread::Builder::new()
-            .name("lvault-dashboard-read".to_owned())
-            .spawn(move || {
-                let _ = sender.send((read_dashboard(&root), read_health(&root)));
-            });
-        if started.is_err() {
-            self.dashboard_receiver = None;
-            self.dashboard = DashboardState::Unavailable;
-        }
+        self.load_root_with(root, read_health);
     }
 
-    fn poll_dashboard(&mut self, context: &egui::Context) {
-        let result = self.dashboard_receiver.as_ref().map(Receiver::try_recv);
-        match result {
-            Some(Ok((dashboard, health))) => {
-                self.dashboard_receiver = None;
-                self.health = health.ok();
-                self.dashboard =
-                    dashboard.map_or(DashboardState::Unavailable, DashboardState::Loaded);
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.dashboard_receiver = None;
-                self.dashboard = DashboardState::Unavailable;
-            }
-            Some(Err(TryRecvError::Empty)) => {
-                context.request_repaint_after(Duration::from_millis(100));
-            }
-            None => {}
+    // The tests pass their own health read, to hold it while the Dashboard finishes.
+    fn load_root_with(
+        &mut self,
+        root: PathBuf,
+        read_health: impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static,
+    ) {
+        self.dashboard_root = Some(root.clone());
+        self.health = None;
+        let health_root = root.clone();
+        self.health_receiver = spawn_read("lvault-health-read", move || read_health(&health_root));
+        self.dashboard_receiver =
+            spawn_read("lvault-dashboard-read", move || read_dashboard(&root));
+        self.dashboard = if self.dashboard_receiver.is_some() {
+            DashboardState::Loading
+        } else {
+            DashboardState::Unavailable
+        };
+    }
+
+    fn poll_reads(&mut self, context: &egui::Context) {
+        if let Some(result) = poll_read(&mut self.dashboard_receiver, context) {
+            self.dashboard = result.map_or(DashboardState::Unavailable, DashboardState::Loaded);
+        }
+        if let Some(result) = poll_read(&mut self.health_receiver, context) {
+            self.health = result.ok();
         }
     }
 
@@ -265,6 +266,38 @@ impl eframe::App for DesktopApp {
             ui.ctx().request_repaint();
         }
     }
+}
+
+// `None` when the thread could not be started.
+fn spawn_read<T: Send + 'static>(
+    name: &str,
+    read: impl FnOnce() -> Result<T, DashboardError> + Send + 'static,
+) -> Option<Read<T>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _ = sender.send(read());
+        })
+        .ok()
+        .map(|_| receiver)
+}
+
+// The result once the read has finished; a read that died counts as unreadable.
+fn poll_read<T>(
+    receiver: &mut Option<Read<T>>,
+    context: &egui::Context,
+) -> Option<Result<T, DashboardError>> {
+    let result = match receiver.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Disconnected) => Err(DashboardError::IndexUnreadable),
+        Err(TryRecvError::Empty) => {
+            context.request_repaint_after(Duration::from_millis(100));
+            return None;
+        }
+    };
+    *receiver = None;
+    Some(result)
 }
 
 fn heading(ui: &mut egui::Ui, text: &'static str) {
@@ -523,6 +556,54 @@ mod tests {
                 .accesskit_node()
                 .is_disabled()
         );
+    }
+
+    #[test]
+    fn dashboard_is_published_while_the_health_read_is_still_running() {
+        let (release, held) = mpsc::channel::<()>();
+        let mut app = DesktopApp::default();
+        app.load_root_with(PathBuf::from("C:/synthetic-missing-vault"), move |_| {
+            let _ = held.recv();
+            Ok(synthetic_health())
+        });
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        step_until(&mut harness, |app| {
+            !matches!(app.dashboard, DashboardState::Loading)
+        });
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Atualizar")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        harness.state_mut().screen = Screen::Health;
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, "Carregando dados do cofre…");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Atualizar")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        release.send(()).expect("release the health read");
+        step_until(&mut harness, |app| app.health.is_some());
+        harness.step();
+        harness.get_by_role_and_label(Role::Heading, "Atenção necessária");
+    }
+
+    // Background reads finish on their own time; the spinner keeps `run` from settling.
+    fn step_until(harness: &mut Harness<'_, DesktopApp>, done: impl Fn(&DesktopApp) -> bool) {
+        for _ in 0..500 {
+            harness.step();
+            if done(harness.state()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the background read was not published");
     }
 
     #[test]
