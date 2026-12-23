@@ -236,6 +236,22 @@ fn person_filter_preserves_quoted_local_part_syntax() {
 }
 
 #[test]
+fn person_filter_matches_collapsed_display_name_whitespace() {
+    let vault = Vault::new("display-name-whitespace");
+    vault.sql(
+        "INSERT INTO gmail_messages (gmail_id, subject, sender)
+         VALUES ('display-name', 'Collapsed display name',
+                 '\"Alice  Smith\" <alice@example.invalid>');",
+    );
+
+    let query = TimelineQuery {
+        person: "Alice Smith".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(query), ["Collapsed display name"]);
+}
+
+#[test]
 fn person_filter_discards_comments_and_syntactic_whitespace() {
     let vault = Vault::new("commented-address");
     vault.sql(

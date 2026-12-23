@@ -191,6 +191,26 @@ def test_timeline_person_filter_discards_comments_and_address_whitespace(tmp_pat
     assert "Commented address note" in response.text
 
 
+def test_timeline_person_filter_matches_collapsed_display_name_whitespace(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    with db.connect(p.db) as conn:
+        conn.execute(
+            """INSERT INTO gmail_messages (gmail_id, subject, sender)
+               VALUES (?, ?, ?)""",
+            ("display-name-whitespace", "Collapsed display name", '"Alice  Smith" <alice@example.invalid>'),
+        )
+
+    response = client.get(
+        "/timeline",
+        params={"source": "gmail", "person": "Alice Smith"},
+    )
+
+    assert response.status_code == 200
+    assert "Collapsed display name" in response.text
+
+
 def test_timeline_rejects_reversed_date_range(tmp_path: Path):
     client, _ = _client(tmp_path)
     client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)

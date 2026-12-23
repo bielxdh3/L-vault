@@ -1372,6 +1372,26 @@ mod tests {
         }
     }
 
+    fn repeated_timeline(prefix: &str) -> TimelineData {
+        TimelineData {
+            items: (0..PAGE_SIZE)
+                .map(|index| {
+                    let title = format!("{prefix}-{index:02}");
+                    TimelineItem {
+                        source: "photos".to_owned(),
+                        identity: title.clone(),
+                        media_type: "video".to_owned(),
+                        title,
+                        ..TimelineItem::default()
+                    }
+                })
+                .collect(),
+            total: PAGE_SIZE,
+            page: 1,
+            ..TimelineData::default()
+        }
+    }
+
     #[test]
     fn timeline_screen_exposes_named_filters_events_and_copies() {
         let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
@@ -1496,6 +1516,70 @@ mod tests {
         assert_eq!(app.timeline_query.person, "bob");
         app.load_root(PathBuf::from("C:/synthetic-other-vault"));
         assert_eq!(app.timeline_query, TimelineQuery::default());
+    }
+
+    #[test]
+    fn new_filter_and_vault_results_start_at_the_top_of_a_scrolled_timeline() {
+        let mut app = timeline_app();
+        app.timeline = Some(repeated_timeline("old"));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+        let old_first = "old-00. Vídeo · Data não identificada. . Sem data válida";
+        let old_last = "old-19. Vídeo · Data não identificada. . Sem data válida";
+        let top = harness.get_by_role_and_label(Role::Label, old_first).rect().top();
+
+        harness
+            .get_by_role_and_label(Role::Label, old_last)
+            .focus();
+        harness.run();
+        let scrolled_top = harness
+            .get_by_role_and_label(Role::Label, old_first)
+            .rect()
+            .top();
+        assert!(scrolled_top < top, "the list should start scrolled");
+
+        {
+            let app = harness.state_mut();
+            app.timeline_query.person = "Alice Smith".to_owned();
+            app.timeline = Some(repeated_timeline("filtered"));
+        }
+        harness.run();
+        let filtered_first = harness
+            .get_by_role_and_label(
+                Role::Label,
+                "filtered-00. Vídeo · Data não identificada. . Sem data válida",
+            )
+            .rect()
+            .top();
+        assert!(
+            (filtered_first - top).abs() < 1.0,
+            "new filter results should begin at the top: {filtered_first} vs {top}"
+        );
+
+        let filtered_last = harness
+            .get_by_role_and_label(
+                Role::Label,
+                "filtered-19. Vídeo · Data não identificada. . Sem data válida",
+            );
+        filtered_last.focus();
+        harness.run();
+        let app = harness.state_mut();
+        app.dashboard_root = Some(PathBuf::from("C:/synthetic-other-vault"));
+        app.timeline = Some(repeated_timeline("other-vault"));
+        harness.run();
+
+        let vault_first = harness
+            .get_by_role_and_label(
+                Role::Label,
+                "other-vault-00. Vídeo · Data não identificada. . Sem data válida",
+            )
+            .rect()
+            .top();
+        assert!(
+            (vault_first - top).abs() < 1.0,
+            "new vault results should begin at the top: {vault_first} vs {top}"
+        );
     }
 
     #[test]
