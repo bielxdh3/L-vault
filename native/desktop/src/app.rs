@@ -1426,6 +1426,39 @@ mod tests {
     }
 
     #[test]
+    fn timeline_identifies_utc_headings_and_source_date_filter_semantics() {
+        let mut app = timeline_app();
+        app.timeline = Some(TimelineData {
+            items: vec![TimelineItem {
+                source: "gmail".to_owned(),
+                identity: "offset-mail".to_owned(),
+                media_type: "email".to_owned(),
+                title: "Offset mail".to_owned(),
+                timestamp: Some(
+                    crate::timeline::evidence(
+                        "2026-01-01T22:00:00-03:00".to_owned(),
+                        "message_date",
+                        "email_date_header",
+                        Confidence::Medium,
+                    )
+                    .expect("the offset date should parse"),
+                ),
+                ..TimelineItem::default()
+            }],
+            total: 1,
+            page: 1,
+            ..TimelineData::default()
+        });
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        harness.get_by_role_and_label(Role::Heading, "2026-01-02 UTC");
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Grupos por dia UTC; filtros usam o dia escrito na data original da origem.",
+        );
+    }
+
+    #[test]
     fn timeline_groups_by_utc_day_and_keeps_each_original_date_visible() {
         let event = |title: &str, value: &str, instant| TimelineItem {
             source: "gmail".to_owned(),
@@ -1846,21 +1879,26 @@ mod tests {
 
     #[test]
     fn timeline_screen_has_a_1280_pixel_render() {
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(1280.0, 800.0))
-            .with_theme(egui::Theme::Dark)
-            .build_ui_state(
-                |ui, app: &mut DesktopApp| {
-                    egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
-                },
-                timeline_app(),
-            );
-        harness.run();
+        for (theme, name) in [
+            (egui::Theme::Light, "timeline-light-1280x800.png"),
+            (egui::Theme::Dark, "timeline-dark-1280x800.png"),
+        ] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .with_theme(theme)
+                .build_ui_state(
+                    |ui, app: &mut DesktopApp| {
+                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                    },
+                    timeline_app(),
+                );
+            harness.run();
 
-        let image = harness.render().expect("render the timeline screen");
-        assert_eq!(image.dimensions(), (1280, 800));
-        if let Some(path) = evidence_path("timeline-dark-1280x800.png") {
-            image.save(path).expect("save desktop screenshot evidence");
+            let image = harness.render().expect("render the timeline screen");
+            assert_eq!(image.dimensions(), (1280, 800));
+            if let Some(path) = evidence_path(name) {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
         }
     }
 
