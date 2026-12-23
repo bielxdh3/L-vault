@@ -68,7 +68,7 @@ fn mixed_vault(name: &str) -> Vault {
                      'bob@example.invalid (Bob), Carol <carol@example.invalid>',
                      'Wed, 01 Feb 2023 23:30:00 -0300'),
                 ('m2', NULL, 'dora@example.invalid', NULL, 'not a date'),
-                ('m3', 'Quoted local note', 'Alice <\"first last\"@example.invalid>',
+                ('m3', 'Quoted local note', 'Alice <\"first  last\"@example.invalid>',
                      '\"bare local\"@example.invalid', 'Thu, 02 Feb 2023 03:00:00 +0000');
          INSERT INTO photo_items (filename, media_type, google_metadata_date, exif_date,
                                   creation_date, sha256, location)
@@ -224,7 +224,7 @@ fn person_filter_preserves_quoted_local_part_syntax() {
     let vault = mixed_vault("quoted-local-part");
 
     for address in [
-        "\"first last\"@example.invalid",
+        "\"first  last\"@example.invalid",
         "\"bare local\"@example.invalid",
     ] {
         let query = TimelineQuery {
@@ -241,14 +241,22 @@ fn person_filter_matches_collapsed_display_name_whitespace() {
     vault.sql(
         "INSERT INTO gmail_messages (gmail_id, subject, sender)
          VALUES ('display-name', 'Collapsed display name',
-                 '\"Alice  Smith\" <alice@example.invalid>');",
+                 '\"Alice  Smith\" <alice@example.invalid>'),
+                ('display-name-tab', 'Tab display name',
+                 '\"Bob\t Smith\" <bob@example.invalid>');",
     );
 
-    let query = TimelineQuery {
+    let repeated_spaces = TimelineQuery {
         person: "Alice Smith".to_owned(),
         ..TimelineQuery::default()
     };
-    assert_eq!(vault.titles(query), ["Collapsed display name"]);
+    assert_eq!(vault.titles(repeated_spaces), ["Collapsed display name"]);
+
+    let tab = TimelineQuery {
+        person: "Bob Smith".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(tab), ["Tab display name"]);
 }
 
 #[test]

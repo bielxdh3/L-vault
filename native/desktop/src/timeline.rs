@@ -434,7 +434,8 @@ fn add_people(header: &str, people: &mut Vec<String>) {
                         address = std::mem::replace(&mut name, comment);
                     }
                 }
-                for part in [&name, &address] {
+                let display_name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                for part in [&display_name, &address] {
                     let part = casefold(part.trim());
                     if !part.is_empty() && !people.contains(&part) {
                         people.push(part);
@@ -631,11 +632,13 @@ mod tests {
     fn add_people_normalizes_display_name_spaces_without_changing_local_part_spaces() {
         let mut people = Vec::new();
         add_people(
-            "\"Alice  Smith\" <alice@example.invalid>, Bob <\"first  last\"@example.invalid>",
+            "\"Alice  Smith\" <alice@example.invalid>, \"Bob\t Smith\" <bob@example.invalid>, \
+             Carol <\"first  last\"@example.invalid>",
             &mut people,
         );
 
         assert!(people.contains(&"alice smith".to_owned()));
+        assert!(people.contains(&"bob smith".to_owned()));
         assert!(people.contains(&"\"first  last\"@example.invalid".to_owned()));
     }
 }

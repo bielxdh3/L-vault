@@ -79,6 +79,7 @@ pub struct DesktopApp {
     // `None` with no timeline read pending means the catalog could not be read.
     timeline: Option<TimelineData>,
     timeline_read: Reader<TimelineData>,
+    timeline_reset_scroll: bool,
     // The filters in the form, and the ones last applied to the list.
     timeline_draft: TimelineQuery,
     timeline_query: TimelineQuery,
@@ -104,6 +105,7 @@ impl Default for DesktopApp {
             health_read: Reader::new("lvault-health-read"),
             timeline: None,
             timeline_read: Reader::new("lvault-timeline-read"),
+            timeline_reset_scroll: false,
             timeline_draft: TimelineQuery::default(),
             timeline_query: TimelineQuery::default(),
             open_requested: false,
@@ -256,7 +258,7 @@ impl DesktopApp {
         if loading {
             loading_card(ui);
         } else {
-            timeline_list(ui, data);
+            timeline_list(ui, data, std::mem::take(&mut self.timeline_reset_scroll));
         }
 
         if let Some(query) = request {
@@ -352,6 +354,7 @@ impl DesktopApp {
             self.health = result.ok();
         }
         if let Some(result) = self.timeline_read.poll(context) {
+            self.timeline_reset_scroll = result.is_ok();
             self.timeline = result.ok();
         }
     }
@@ -795,32 +798,38 @@ fn timeline_page_button(
     response
 }
 
-fn timeline_list(ui: &mut egui::Ui, data: &TimelineData) {
+fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
     if data.items.is_empty() {
         ui.label("Nenhum evento disponível para estes filtros.");
         return;
     }
-    egui::ScrollArea::vertical()
+    let scroll_area = egui::ScrollArea::vertical()
         // Each page starts at its top.
         .id_salt(("timeline", data.page))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut shown_day = None;
-            for (index, item) in data.items.iter().enumerate() {
-                let day = item
-                    .timestamp
-                    .as_ref()
-                    .and_then(|time| time.value.get(..10));
-                if shown_day != Some(day) {
-                    ui.add_space(8.0);
-                    let text = day.unwrap_or("Data não identificada");
-                    let response = ui.heading(text);
-                    response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
-                    shown_day = Some(day);
-                }
-                ui.push_id(index, |ui| timeline_event(ui, item));
+        .auto_shrink([false, false]);
+    // The id contains only the page, so a new list must reset its stored offset once.
+    let scroll_area = if reset_scroll {
+        scroll_area.vertical_scroll_offset(0.0)
+    } else {
+        scroll_area
+    };
+    scroll_area.show(ui, |ui| {
+        let mut shown_day = None;
+        for (index, item) in data.items.iter().enumerate() {
+            let day = item
+                .timestamp
+                .as_ref()
+                .and_then(|time| time.value.get(..10));
+            if shown_day != Some(day) {
+                ui.add_space(8.0);
+                let text = day.unwrap_or("Data não identificada");
+                let response = ui.heading(text);
+                response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
+                shown_day = Some(day);
             }
-        });
+            ui.push_id(index, |ui| timeline_event(ui, item));
+        }
+    });
 }
 
 fn timeline_event(ui: &mut egui::Ui, item: &TimelineItem) {
@@ -1519,7 +1528,7 @@ mod tests {
     }
 
     #[test]
-    fn new_filter_and_vault_results_start_at_the_top_of_a_scrolled_timeline() {
+    fn new_filter_clear_and_vault_results_start_at_the_top_of_a_scrolled_timeline() {
         let mut app = timeline_app();
         app.timeline = Some(repeated_timeline("old"));
         let mut harness = Harness::builder()
@@ -1540,12 +1549,24 @@ mod tests {
             .top();
         assert!(scrolled_top < top, "the list should start scrolled");
 
+        let (release_filtered, held_filtered) = mpsc::channel::<()>();
         {
             let app = harness.state_mut();
             app.timeline_query.person = "Alice Smith".to_owned();
-            app.timeline = Some(repeated_timeline("filtered"));
+            app.timeline_read.start(move || {
+                let _ = held_filtered.recv();
+                Ok(repeated_timeline("filtered"))
+            });
         }
-        harness.run();
+        harness.run_steps(3);
+        release_filtered
+            .send(())
+            .expect("release the filtered timeline read");
+        step_until(&mut harness, |app| {
+            app.timeline
+                .as_ref()
+                .is_some_and(|data| data.items[0].title == "filtered-00")
+        });
         let filtered_first = harness
             .get_by_role_and_label(
                 Role::Label,
@@ -1564,10 +1585,64 @@ mod tests {
         );
         filtered_last.focus();
         harness.run();
-        let app = harness.state_mut();
-        app.dashboard_root = Some(PathBuf::from("C:/synthetic-other-vault"));
-        app.timeline = Some(repeated_timeline("other-vault"));
+
+        let (release_cleared, held_cleared) = mpsc::channel::<()>();
+        {
+            let app = harness.state_mut();
+            app.timeline_query = TimelineQuery::default();
+            app.timeline_read.start(move || {
+                let _ = held_cleared.recv();
+                Ok(repeated_timeline("cleared"))
+            });
+        }
+        harness.run_steps(3);
+        release_cleared
+            .send(())
+            .expect("release the cleared timeline read");
+        step_until(&mut harness, |app| {
+            app.timeline
+                .as_ref()
+                .is_some_and(|data| data.items[0].title == "cleared-00")
+        });
+        let cleared_first = harness
+            .get_by_role_and_label(
+                Role::Label,
+                "cleared-00. Vídeo · Data não identificada. . Sem data válida",
+            )
+            .rect()
+            .top();
+        assert!(
+            (cleared_first - top).abs() < 1.0,
+            "cleared filters should begin at the top: {cleared_first} vs {top}"
+        );
+        harness
+            .get_by_role_and_label(
+                Role::Label,
+                "cleared-19. Vídeo · Data não identificada. . Sem data válida",
+            )
+            .focus();
         harness.run();
+
+        let (release_vault, held_vault) = mpsc::channel::<()>();
+        {
+            let app = harness.state_mut();
+            app.dashboard_root = Some(PathBuf::from("C:/synthetic-other-vault"));
+            app.timeline_query = TimelineQuery::default();
+            app.timeline = None;
+            app.timeline_read.start(move || {
+                let _ = held_vault.recv();
+                Ok(repeated_timeline("other-vault"))
+            });
+        }
+        harness.run_steps(3);
+        release_vault
+            .send(())
+            .expect("release the other vault timeline read");
+        step_until(&mut harness, |app| {
+            app.timeline
+                .as_ref()
+                .is_some_and(|data| data.items[0].title == "other-vault-00")
+        });
 
         let vault_first = harness
             .get_by_role_and_label(

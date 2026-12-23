@@ -56,7 +56,13 @@ def _normalize_exif_timestamp(value: str) -> str:
 
 def _timeline_people(*values: str | None) -> list[str]:
     addresses = getaddresses([value for value in values if value])
-    return sorted({part.strip().casefold() for name, address in addresses for part in (name, address) if part.strip()})
+    people = set()
+    for name, address in addresses:
+        if name.strip():
+            people.add(" ".join(name.split()).casefold())
+        if address.strip():
+            people.add(address.strip().casefold())
+    return sorted(people)
 
 
 def _identity(source: str, identity: str, media_type: str, digest: str | None) -> str:
