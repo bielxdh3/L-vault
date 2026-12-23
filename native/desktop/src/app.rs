@@ -1412,7 +1412,7 @@ mod tests {
         ] {
             harness.get_by_role_and_label(Role::TextInput, label);
         }
-        for day in ["2026-01-02", "2026-01-03", "Data não identificada"] {
+        for day in ["2026-01-02 UTC", "2026-01-03 UTC", "Data não identificada"] {
             harness.get_by_role_and_label(Role::Heading, day);
         }
         harness.get_by_role_and_label(
@@ -1508,7 +1508,7 @@ mod tests {
             .filter_map(|heading| heading.accesskit_node().label())
             .filter(|label| label.starts_with("2026-"))
             .collect();
-        assert_eq!(day_headings, ["2026-01-01", "2026-01-02"]);
+        assert_eq!(day_headings, ["2026-01-01 UTC", "2026-01-02 UTC"]);
         harness.get_by_role_and_label(Role::Heading, "Data não identificada");
         for (title, value) in original_dates {
             harness.get_by_role_and_label(
