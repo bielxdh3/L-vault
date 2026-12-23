@@ -139,6 +139,15 @@ def test_timeline_person_filter_matches_email_address_without_exposing_archive_p
         )
         conn.execute(
             """INSERT INTO gmail_messages
+               (gmail_id, subject, sender, recipients, message_date, eml_path, raw_sha256, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("quoted-local-message", "Quoted local note",
+             'Alice <"first last"@example.invalid>', '"bare local"@example.invalid',
+             "Thu, 02 Feb 2023 03:00:00 +0000", str(tmp_path / "private" / "quoted-local.eml"),
+             "quoted-local-message-hash", "gmail_takeout"),
+        )
+        conn.execute(
+            """INSERT INTO gmail_messages
                (gmail_id, subject, sender, message_date, eml_path, raw_sha256, source)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             ("bob-message", "Bob note", "Bob <bob@example.invalid>", "Thu, 02 Feb 2023 00:00:00 +0000",
@@ -153,6 +162,13 @@ def test_timeline_person_filter_matches_email_address_without_exposing_archive_p
     assert "alice@example.invalid" in response.text
     assert str(tmp_path / "private") not in response.text
     assert "Nenhum evento disponível" not in response.text
+
+    for address in ('"first last"@example.invalid', '"bare local"@example.invalid'):
+        exact = client.get("/timeline", params={"source": "gmail", "person": address})
+        assert exact.status_code == 200
+        assert "Quoted local note" in exact.text
+        assert "Alice note" not in exact.text
+        assert "Bob note" not in exact.text
 
 
 def test_timeline_rejects_reversed_date_range(tmp_path: Path):

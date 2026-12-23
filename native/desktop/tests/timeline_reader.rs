@@ -58,7 +58,7 @@ impl Drop for Vault {
     }
 }
 
-// Two e-mails, a photo stored twice, a video and a file without any usable date.
+// Three e-mails, a photo stored twice, a video and a file without any usable date.
 fn mixed_vault(name: &str) -> Vault {
     let vault = Vault::new(name);
     let hash = "a".repeat(64);
@@ -67,7 +67,9 @@ fn mixed_vault(name: &str) -> Vault {
          VALUES ('m1', 'Early mail', '\"Silva, Ana\" <ana@example.invalid>',
                      'bob@example.invalid (Bob), Carol <carol@example.invalid>',
                      'Wed, 01 Feb 2023 23:30:00 -0300'),
-                ('m2', NULL, 'dora@example.invalid', NULL, 'not a date');
+                ('m2', NULL, 'dora@example.invalid', NULL, 'not a date'),
+                ('m3', 'Quoted local note', 'Alice <\"first last\"@example.invalid>',
+                     '\"bare local\"@example.invalid', 'Thu, 02 Feb 2023 03:00:00 +0000');
          INSERT INTO photo_items (filename, media_type, google_metadata_date, exif_date,
                                   creation_date, sha256, location)
          VALUES ('copy-a.jpg', 'photo', '2024-01-01', NULL, NULL, '{hash}', 'Recife'),
@@ -86,9 +88,15 @@ fn events_are_ordered_by_instant_with_undated_ones_last() {
     // 23:30 -0300 on 1 February is 2 February in UTC, after the video's date.
     assert_eq!(
         titles,
-        ["clip.mp4", "Early mail", "copy-a.jpg", "(Sem assunto)"]
+        [
+            "clip.mp4",
+            "Early mail",
+            "Quoted local note",
+            "copy-a.jpg",
+            "(Sem assunto)"
+        ]
     );
-    assert_eq!(data.total, 4);
+    assert_eq!(data.total, 5);
     assert_eq!(data.sources, ["gmail", "photos"]);
     assert_eq!(data.media_types, ["email", "photo", "video"]);
     assert!(data.location_available);
@@ -99,13 +107,21 @@ fn each_event_states_where_its_date_came_from() {
     let vault = mixed_vault("evidence");
     let items = vault.read(&TimelineQuery::default()).items;
 
-    let video = items[0].timestamp.as_ref().expect("video date");
+    let video = items
+        .iter()
+        .find(|item| item.title == "clip.mp4")
+        .and_then(|item| item.timestamp.as_ref())
+        .expect("video date");
     assert_eq!(video.value, "2023-02-01");
     assert_eq!((video.field, video.source), ("creation_date", "exif"));
     assert_eq!(video.confidence, Confidence::Medium);
     assert!(!video.has_time);
 
-    let mail = items[1].timestamp.as_ref().expect("mail date");
+    let mail = items
+        .iter()
+        .find(|item| item.title == "Early mail")
+        .and_then(|item| item.timestamp.as_ref())
+        .expect("mail date");
     assert_eq!(mail.value, "2023-02-01T23:30:00-03:00");
     assert_eq!(
         (mail.field, mail.source),
@@ -113,7 +129,11 @@ fn each_event_states_where_its_date_came_from() {
     );
     assert!(mail.has_time);
 
-    assert_eq!(items[3].timestamp, None);
+    let undated = items
+        .iter()
+        .find(|item| item.title == "(Sem assunto)")
+        .expect("undated mail");
+    assert_eq!(undated.timestamp, None);
 }
 
 #[test]
@@ -121,9 +141,13 @@ fn copies_are_one_event_represented_by_the_best_evidence() {
     let vault = mixed_vault("copies");
     let data = vault.read(&TimelineQuery::default());
 
-    assert_eq!(data.items[2].title, "copy-a.jpg");
-    assert_eq!(data.items[2].copies, ["copy-b.jpg"]);
-    let date = data.items[2].timestamp.as_ref().expect("photo date");
+    let photo = data
+        .items
+        .iter()
+        .find(|item| item.title == "copy-a.jpg")
+        .expect("photo copy group");
+    assert_eq!(photo.copies, ["copy-b.jpg"]);
+    let date = photo.timestamp.as_ref().expect("photo date");
     assert_eq!(date.field, "google_metadata_date");
     assert_eq!(date.confidence, Confidence::High);
     // The other copy's own date does not bring the group back.
@@ -145,7 +169,7 @@ fn filters_match_source_type_written_date_person_and_location() {
 
     assert_eq!(
         with(|query| query.source = "gmail".into()),
-        ["Early mail", "(Sem assunto)"]
+        ["Early mail", "Quoted local note", "(Sem assunto)"]
     );
     assert_eq!(
         with(|query| query.media_type = "video".into()),
@@ -193,6 +217,22 @@ fn person_filter_matches_unicode_case_folded_names() {
         ..TimelineQuery::default()
     };
     assert_eq!(vault.titles(query), ["Unicode mail"]);
+}
+
+#[test]
+fn person_filter_preserves_quoted_local_part_syntax() {
+    let vault = mixed_vault("quoted-local-part");
+
+    for address in [
+        "\"first last\"@example.invalid",
+        "\"bare local\"@example.invalid",
+    ] {
+        let query = TimelineQuery {
+            person: address.to_owned(),
+            ..TimelineQuery::default()
+        };
+        assert_eq!(vault.titles(query), ["Quoted local note"], "{address}");
+    }
 }
 
 #[test]

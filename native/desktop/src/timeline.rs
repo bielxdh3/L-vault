@@ -360,7 +360,8 @@ fn digest(value: Option<String>) -> Option<String> {
 
 // Names and addresses use the same Unicode case folding as the person filter.
 fn add_people(header: &str, people: &mut Vec<String>) {
-    let (mut name, mut address, mut comment) = (String::new(), String::new(), String::new());
+    let (mut name, mut address, mut comment, mut bare_address) =
+        (String::new(), String::new(), String::new(), String::new());
     let (mut quoted, mut angle, mut literal, mut depth, mut escaped) =
         (false, false, false, 0_u32, false);
     for character in header.chars().chain([',']) {
@@ -373,21 +374,46 @@ fn add_people(header: &str, people: &mut Vec<String>) {
         };
         if escaped {
             target.push(character);
+            if depth == 0 && !angle {
+                bare_address.push(character);
+            }
             escaped = false;
             continue;
         }
         match character {
-            '\\' => escaped = true,
-            '"' if depth == 0 => quoted = !quoted,
+            '\\' => {
+                if depth == 0 {
+                    if angle {
+                        address.push(character);
+                    } else {
+                        bare_address.push(character);
+                    }
+                }
+                escaped = true;
+            }
+            '"' if depth == 0 => {
+                if angle {
+                    address.push(character);
+                } else {
+                    bare_address.push(character);
+                }
+                quoted = !quoted;
+            }
             '(' if !quoted => depth += 1,
             ')' if !quoted && depth > 0 => depth -= 1,
             '[' if !quoted && depth == 0 => {
                 literal = true;
                 target.push(character);
+                if !angle {
+                    bare_address.push(character);
+                }
             }
             ']' if !quoted && depth == 0 => {
                 literal = false;
                 target.push(character);
+                if !angle {
+                    bare_address.push(character);
+                }
             }
             '<' if !quoted && depth == 0 => angle = true,
             '>' if !quoted && depth == 0 => angle = false,
@@ -395,11 +421,18 @@ fn add_people(header: &str, people: &mut Vec<String>) {
                 // A group label describes the list; it is not one of its people.
                 name.clear();
                 comment.clear();
+                bare_address.clear();
             }
             ',' | ';' if !quoted && !angle && !literal && depth == 0 => {
                 // Without `<...>` the text is the address, and a comment is its name.
                 if address.is_empty() {
-                    address = std::mem::replace(&mut name, std::mem::take(&mut comment));
+                    let comment = std::mem::take(&mut comment);
+                    if bare_address.contains('@') {
+                        address = std::mem::take(&mut bare_address);
+                        name = comment;
+                    } else {
+                        address = std::mem::replace(&mut name, comment);
+                    }
                 }
                 for part in [&name, &address] {
                     let part = casefold(part.trim());
@@ -410,8 +443,14 @@ fn add_people(header: &str, people: &mut Vec<String>) {
                 name.clear();
                 address.clear();
                 comment.clear();
+                bare_address.clear();
             }
-            _ => target.push(character),
+            _ => {
+                target.push(character);
+                if depth == 0 && !angle {
+                    bare_address.push(character);
+                }
+            }
         }
     }
 }
