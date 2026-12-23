@@ -1,10 +1,14 @@
-# Issue #99 desktop dashboard evidence
+# Issue #99 desktop evidence
 
-The image renders the production `DesktopApp::ui` with a synthetic dashboard fixture through egui_kittest's headless WGPU renderer at 1280×800 pixels. It does not use a real vault or show a native operating-system window. The Windows desktop CI job renders it on every run and publishes it as the `dashboard-dark-1280x800` artifact; the committed image is a copy of that artifact.
+Each image renders the production `DesktopApp::ui` with a synthetic fixture through egui_kittest's headless WGPU renderer at 1280×800 pixels. It does not use a real vault or show a native operating-system window. The Windows desktop CI job renders them on every run and publishes them as the `desktop-screens-1280x800` artifact; the committed images are copies of that artifact.
 
 ## Loaded dashboard at 1280×800, dark theme
 
 ![Loaded dashboard with synthetic vault metrics and filenames at 1280×800](issue-99/dashboard-dark-1280x800.png)
+
+## Health screen at 1280×800, dark theme
+
+![Health screen with synthetic checks, indicators and the latest run](issue-99/health-dark-1280x800.png)
 
 ## Accessibility and interaction checks
 
@@ -12,6 +16,7 @@ The image renders the production `DesktopApp::ui` with a synthetic dashboard fix
 - The loaded dashboard exposes metric labels, the recent-files heading, and synthetic filenames to the accessibility tree.
 - While a read is running, the loading message has the Status role and both actions that would start another read are disabled.
 - Tab walks all 25 recent files at 900×620, and the focused row is outlined and scrolled into view.
+- Health results are written as text ("OK" or "Atenção"), not signalled by color alone. Tab walks the checks, indicators and runs at 900×620 and scrolls the focused row into view.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 
 ## Validation limits
