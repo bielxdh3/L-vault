@@ -622,3 +622,20 @@ fn email_date(header: &str) -> Option<String> {
         clock % 60
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::add_people;
+
+    #[test]
+    fn add_people_normalizes_display_name_spaces_without_changing_local_part_spaces() {
+        let mut people = Vec::new();
+        add_people(
+            "\"Alice  Smith\" <alice@example.invalid>, Bob <\"first  last\"@example.invalid>",
+            &mut people,
+        );
+
+        assert!(people.contains(&"alice smith".to_owned()));
+        assert!(people.contains(&"\"first  last\"@example.invalid".to_owned()));
+    }
+}
