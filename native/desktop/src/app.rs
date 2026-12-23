@@ -6,6 +6,9 @@ use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
 use crate::health::{HealthData, read_health};
+use crate::timeline::{
+    Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
+};
 
 const NAVIGATION_WIDTH: f32 = 224.0;
 
@@ -61,6 +64,7 @@ impl<T: Send + 'static> Reader<T> {
 pub enum Screen {
     Dashboard,
     Health,
+    Timeline,
 }
 
 pub struct DesktopApp {
@@ -72,6 +76,12 @@ pub struct DesktopApp {
     // Each read publishes on its own, so a slow one does not hold the other screen back.
     dashboard_read: Reader<DashboardData>,
     health_read: Reader<HealthData>,
+    // `None` with no timeline read pending means the catalog could not be read.
+    timeline: Option<TimelineData>,
+    timeline_read: Reader<TimelineData>,
+    // The filters in the form, and the ones last applied to the list.
+    timeline_draft: TimelineQuery,
+    timeline_query: TimelineQuery,
     // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
     open_requested: bool,
 }
@@ -92,6 +102,10 @@ impl Default for DesktopApp {
             health: None,
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
+            timeline: None,
+            timeline_read: Reader::new("lvault-timeline-read"),
+            timeline_draft: TimelineQuery::default(),
+            timeline_query: TimelineQuery::default(),
             open_requested: false,
         }
     }
@@ -136,16 +150,18 @@ impl DesktopApp {
         match self.screen {
             Screen::Dashboard => self.dashboard_content(ui),
             Screen::Health => self.health_content(ui),
+            Screen::Timeline => self.timeline_content(ui),
         }
     }
 
-    // Title and vault actions shared by both screens.
+    // Title and vault actions shared by all screens.
     fn header(&mut self, ui: &mut egui::Ui, title: &'static str, subtitle: &str) {
         self.poll_reads(ui.ctx());
         // Each screen waits only for the read it shows.
         let loading = match self.screen {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
             Screen::Health => self.health_read.pending(),
+            Screen::Timeline => self.timeline_read.pending(),
         };
 
         ui.horizontal_top(|ui| {
@@ -201,6 +217,63 @@ impl DesktopApp {
         }
     }
 
+    fn timeline_content(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Linha do tempo",
+            "Fotos, vídeos e e-mails em ordem cronológica, com a origem das datas.",
+        );
+        let loading = self.timeline_read.pending();
+        let Some(data) = &self.timeline else {
+            if loading {
+                loading_card(ui);
+            } else if self.dashboard_root.is_none() {
+                message_card(
+                    ui,
+                    "Nenhum cofre aberto",
+                    "Abra um cofre para ver a linha do tempo.",
+                );
+            } else {
+                message_card(
+                    ui,
+                    "Linha do tempo indisponível",
+                    "Não foi possível ler o catálogo do índice local.",
+                );
+            }
+            return;
+        };
+
+        let mut request = timeline_filters(ui, &mut self.timeline_draft, data);
+        ui.add_space(12.0);
+        if loading {
+            loading_card(ui);
+        } else {
+            let page = timeline_pages(ui, data);
+            if let Some(page) = page {
+                request = Some(TimelineQuery {
+                    page,
+                    ..self.timeline_query.clone()
+                });
+            }
+            ui.add_space(12.0);
+            timeline_list(ui, data);
+        }
+
+        if let Some(query) = request {
+            self.timeline_query = query;
+            self.load_timeline();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn load_timeline(&mut self) {
+        if let Some(root) = self.dashboard_root.clone() {
+            let query = self.timeline_query.clone();
+            self.timeline_read
+                .start(move || read_timeline(&root, &query));
+        }
+    }
+
     fn dashboard_content(&mut self, ui: &mut egui::Ui) {
         self.header(
             ui,
@@ -252,8 +325,15 @@ impl DesktopApp {
         read_dashboard: impl FnOnce(&Path) -> Result<DashboardData, DashboardError> + Send + 'static,
         read_health: impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static,
     ) {
+        // Filters describe one vault's catalog; a refresh keeps them.
+        if self.dashboard_root.as_ref() != Some(&root) {
+            self.timeline_draft = TimelineQuery::default();
+            self.timeline_query = TimelineQuery::default();
+        }
         self.dashboard_root = Some(root.clone());
         self.health = None;
+        self.timeline = None;
+        self.load_timeline();
         let health_root = root.clone();
         self.health_read.start(move || read_health(&health_root));
         self.dashboard_read.start(move || read_dashboard(&root));
@@ -270,6 +350,9 @@ impl DesktopApp {
         }
         if let Some(result) = self.health_read.poll(context) {
             self.health = result.ok();
+        }
+        if let Some(result) = self.timeline_read.poll(context) {
+            self.timeline = result.ok();
         }
     }
 
@@ -300,6 +383,16 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Health;
+        }
+
+        if ui
+            .add_sized(
+                [NAVIGATION_WIDTH - 28.0, 42.0],
+                egui::Button::new("Linha do tempo").selected(self.screen == Screen::Timeline),
+            )
+            .clicked()
+        {
+            self.screen = Screen::Timeline;
         }
     }
 }
@@ -534,6 +627,221 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             let missing = "Réplica, ensaio de restauração, agendador do Windows e clone de dados.";
             focusable_row(ui, missing, missing, |_| {});
         });
+}
+
+fn source_name(source: &str) -> &str {
+    match source {
+        "gmail" => "Gmail",
+        "photos" => "Fotos",
+        other => other,
+    }
+}
+
+fn media_name(media_type: &str) -> &str {
+    match media_type {
+        "email" => "E-mail",
+        "photo" => "Foto",
+        "video" => "Vídeo",
+        other => other,
+    }
+}
+
+// The filter form. Returns the query to apply when the user asks for one.
+fn timeline_filters(
+    ui: &mut egui::Ui,
+    draft: &mut TimelineQuery,
+    data: &TimelineData,
+) -> Option<TimelineQuery> {
+    let mut submitted = false;
+    egui::Grid::new("timeline-filters")
+        .num_columns(4)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            choice(
+                ui,
+                "Fonte",
+                "Todas as fontes",
+                &mut draft.source,
+                &data.sources,
+                source_name,
+            );
+            choice(
+                ui,
+                "Tipo de mídia",
+                "Todos os tipos",
+                &mut draft.media_type,
+                &data.media_types,
+                media_name,
+            );
+            ui.end_row();
+            submitted |= field(ui, "Data inicial", "AAAA-MM-DD", &mut draft.date_from);
+            submitted |= field(ui, "Data final", "AAAA-MM-DD", &mut draft.date_to);
+            ui.end_row();
+            submitted |= field(ui, "Pessoa ou e-mail exato", "", &mut draft.person);
+            if data.location_available {
+                submitted |= field(ui, "Localização", "", &mut draft.location);
+            }
+            ui.end_row();
+        });
+    ui.add_space(8.0);
+
+    let problem = draft.problem();
+    let mut cleared = false;
+    ui.horizontal_wrapped(|ui| {
+        submitted |= ui
+            .add_enabled(problem.is_none(), egui::Button::new("Filtrar"))
+            .clicked();
+        cleared = ui.button("Limpar").clicked();
+        if let Some(problem) = problem {
+            let response = ui.label(problem);
+            response.widget_info(|| WidgetInfo::labeled(Role::Status, true, problem));
+        }
+    });
+
+    if cleared {
+        *draft = TimelineQuery::default();
+        return Some(TimelineQuery::default());
+    }
+    // A new filter starts again at the first page; the draft never carries a page.
+    (submitted && problem.is_none()).then(|| draft.clone())
+}
+
+fn choice(
+    ui: &mut egui::Ui,
+    label: &str,
+    everything: &str,
+    value: &mut String,
+    options: &[String],
+    name: fn(&str) -> &str,
+) {
+    let label = ui.label(label);
+    let shown = if value.is_empty() {
+        everything
+    } else {
+        name(value)
+    };
+    egui::ComboBox::from_id_salt(label.id)
+        .width(160.0)
+        .selected_text(shown.to_owned())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(value, String::new(), everything);
+            for option in options {
+                ui.selectable_value(value, option.clone(), name(option));
+            }
+        })
+        .response
+        .labelled_by(label.id);
+}
+
+// A labelled text filter; true when Enter was pressed in it.
+fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) -> bool {
+    let label = ui.label(label);
+    let response = ui
+        .add(
+            egui::TextEdit::singleline(value)
+                .hint_text(hint)
+                .desired_width(160.0),
+        )
+        .labelled_by(label.id);
+    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+}
+
+// The range shown and the page buttons. Returns the page the user asked for.
+fn timeline_pages(ui: &mut egui::Ui, data: &TimelineData) -> Option<usize> {
+    if data.total == 0 {
+        return None;
+    }
+    let first = (data.page - 1) * PAGE_SIZE + 1;
+    let last = first + data.items.len() - 1;
+    let pages = data.total.div_ceil(PAGE_SIZE);
+    let mut wanted = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Itens {first}-{last} de {}", data.total));
+        if ui
+            .add_enabled(data.page > 1, egui::Button::new("Página anterior"))
+            .clicked()
+        {
+            wanted = Some(data.page - 1);
+        }
+        ui.label(format!("Página {} de {pages}", data.page));
+        if ui
+            .add_enabled(data.page < pages, egui::Button::new("Próxima página"))
+            .clicked()
+        {
+            wanted = Some(data.page + 1);
+        }
+    });
+    wanted
+}
+
+fn timeline_list(ui: &mut egui::Ui, data: &TimelineData) {
+    if data.items.is_empty() {
+        ui.label("Nenhum evento disponível para estes filtros.");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        // Each page starts at its top.
+        .id_salt(("timeline", data.page))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut shown_day = None;
+            for (index, item) in data.items.iter().enumerate() {
+                let day = item
+                    .timestamp
+                    .as_ref()
+                    .and_then(|time| time.value.get(..10));
+                if shown_day != Some(day) {
+                    ui.add_space(8.0);
+                    let text = day.unwrap_or("Data não identificada");
+                    let response = ui.heading(text);
+                    response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
+                    shown_day = Some(day);
+                }
+                ui.push_id(index, |ui| timeline_event(ui, item));
+            }
+        });
+}
+
+fn timeline_event(ui: &mut egui::Ui, item: &TimelineItem) {
+    let when = item
+        .timestamp
+        .as_ref()
+        .map_or("Data não identificada", |time| time.value.as_str());
+    let kind = format!("{} · {when}", media_name(&item.media_type));
+    let evidence = match &item.timestamp {
+        Some(time) => {
+            let confidence = match time.confidence {
+                Confidence::High => "alta",
+                Confidence::Medium => "média",
+                Confidence::Low => "baixa",
+            };
+            let precision = if time.has_time { "data e hora" } else { "data" };
+            format!(
+                "Campo da data: {} · Origem: {} · Confiança: {confidence} · Precisão: {precision}",
+                time.field, time.source
+            )
+        }
+        None => "Sem data válida".to_owned(),
+    };
+    let spoken = format!("{}. {kind}. {}. {evidence}", item.title, item.summary);
+    focusable_row(ui, &item.title, &spoken, |ui| {
+        ui.label(&kind);
+        if !item.summary.is_empty() {
+            ui.label(&item.summary);
+        }
+        ui.label(&evidence);
+    });
+    if !item.copies.is_empty() {
+        let title = format!("Outras cópias arquivadas ({})", item.copies.len());
+        let copies = ui.collapsing(title, |ui| {
+            for copy in &item.copies {
+                ui.label(copy);
+            }
+        });
+        if copies.header_response.gained_focus() {
+            copies.header_response.scroll_to_me(None);
+        }
+    }
 }
 
 fn metric(ui: &mut egui::Ui, label: &'static str, value: String) {
@@ -776,8 +1084,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Two navigation buttons and the open action come before the 25 rows.
-        for _ in 0..28 {
+        // Three navigation buttons and the open action come before the 25 rows.
+        for _ in 0..29 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -910,8 +1218,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Two navigation buttons, the open action, six checks, four indicators and one run.
-        for _ in 0..14 {
+        // Three navigation buttons, the open action, six checks, four indicators and one run.
+        for _ in 0..15 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -934,8 +1242,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // One stop past the last run, which the test above reaches with 14.
-        for _ in 0..15 {
+        // One stop past the last run, which the test above reaches with 15.
+        for _ in 0..16 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -968,6 +1276,212 @@ mod tests {
         let image = harness.render().expect("render the health screen");
         assert_eq!(image.dimensions(), (1280, 800));
         if let Some(path) = evidence_path("health-dark-1280x800.png") {
+            image.save(path).expect("save desktop screenshot evidence");
+        }
+    }
+
+    fn synthetic_timeline() -> TimelineData {
+        let event = |title: &str, media_type: &str, summary: &str| TimelineItem {
+            source: if media_type == "email" {
+                "gmail"
+            } else {
+                "photos"
+            }
+            .to_owned(),
+            identity: title.to_owned(),
+            media_type: media_type.to_owned(),
+            title: title.to_owned(),
+            summary: summary.to_owned(),
+            timestamp: None,
+            copies: Vec::new(),
+        };
+        TimelineData {
+            items: vec![
+                TimelineItem {
+                    copies: vec!["synthetic-copy.jpg".to_owned()],
+                    ..event("synthetic-photo.jpg", "photo", "")
+                },
+                event(
+                    "Mensagem sintética",
+                    "email",
+                    "Remetente <remetente@example.invalid>",
+                ),
+            ],
+            total: 22,
+            page: 1,
+            sources: vec!["gmail".to_owned(), "photos".to_owned()],
+            media_types: vec!["email".to_owned(), "photo".to_owned()],
+            location_available: true,
+        }
+    }
+
+    fn timeline_app() -> DesktopApp {
+        DesktopApp {
+            screen: Screen::Timeline,
+            dashboard_root: Some(PathBuf::from("C:/synthetic-missing-vault")),
+            timeline: Some(synthetic_timeline()),
+            ..DesktopApp::default()
+        }
+    }
+
+    #[test]
+    fn timeline_screen_exposes_named_filters_events_and_copies() {
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
+
+        for label in [
+            "Data inicial",
+            "Data final",
+            "Pessoa ou e-mail exato",
+            "Localização",
+        ] {
+            harness.get_by_role_and_label(Role::TextInput, label);
+        }
+        harness.get_by_role_and_label(Role::Heading, "Data não identificada");
+        harness.get_by_role_and_label(
+            Role::Label,
+            "synthetic-photo.jpg. Foto · Data não identificada. . Sem data válida",
+        );
+        harness.get_by_label("Outras cópias arquivadas (1)");
+        harness.get_by_role_and_label(Role::Label, "Itens 1-2 de 22");
+    }
+
+    #[test]
+    fn timeline_filters_apply_only_when_asked_and_restart_at_the_first_page() {
+        let mut app = timeline_app();
+        app.timeline_query.page = 2;
+        app.timeline_draft.person = "bob".to_owned();
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+        assert_eq!(harness.state().timeline_query.person, "");
+
+        harness
+            .get_by_role_and_label(Role::Button, "Filtrar")
+            .click();
+        // Not `run`: the read the click starts shows a spinner, which never settles.
+        harness.run_steps(3);
+
+        let applied = &harness.state().timeline_query;
+        assert_eq!((applied.person.as_str(), applied.page), ("bob", 0));
+    }
+
+    #[test]
+    fn timeline_paging_keeps_the_applied_filters_not_the_draft() {
+        let mut app = timeline_app();
+        app.timeline_query.source = "photos".to_owned();
+        app.timeline_draft.person = "not applied".to_owned();
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        harness
+            .get_by_role_and_label(Role::Button, "Próxima página")
+            .click();
+        // Not `run`: the read the click starts shows a spinner, which never settles.
+        harness.run_steps(3);
+
+        let applied = &harness.state().timeline_query;
+        assert_eq!(
+            (
+                applied.source.as_str(),
+                applied.person.as_str(),
+                applied.page
+            ),
+            ("photos", "", 2)
+        );
+    }
+
+    #[test]
+    fn timeline_refuses_an_unusable_date_and_says_why() {
+        let mut app = timeline_app();
+        app.timeline_draft.date_from = "ontem".to_owned();
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        harness.get_by_role_and_label(Role::Status, "Use datas no formato AAAA-MM-DD.");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Filtrar")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn another_vault_starts_with_clear_timeline_filters() {
+        let mut app = timeline_app();
+        app.timeline_query.person = "bob".to_owned();
+
+        app.load_root(PathBuf::from("C:/synthetic-missing-vault"));
+        assert_eq!(app.timeline_query.person, "bob");
+        app.load_root(PathBuf::from("C:/synthetic-other-vault"));
+        assert_eq!(app.timeline_query, TimelineQuery::default());
+    }
+
+    #[test]
+    fn keyboard_focus_walks_a_timeline_page_inside_the_minimum_window() {
+        let mut app = timeline_app();
+        let data = app.timeline.as_mut().expect("synthetic timeline");
+        let event = data.items[1].clone();
+        data.items = (0..PAGE_SIZE)
+            .map(|index| TimelineItem {
+                title: format!("synthetic-{index:02}"),
+                ..event.clone()
+            })
+            .collect();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| {
+                    let viewport_right = ui.max_rect().right();
+                    app.ui(ui);
+                    assert!(
+                        ui.min_rect().right() <= viewport_right,
+                        "the timeline is wider than the window"
+                    );
+                },
+                app,
+            );
+        let last = format!(
+            "synthetic-19. E-mail · Data não identificada. {}. Sem data válida",
+            event.summary
+        );
+
+        // Navigation, header actions, filters and paging come first.
+        for _ in 0..40 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+            if harness
+                .get_by_role_and_label(Role::Label, &last)
+                .is_focused()
+            {
+                break;
+            }
+        }
+
+        let row = harness.get_by_role_and_label(Role::Label, &last);
+        assert!(
+            row.is_focused(),
+            "the last event should be reachable by Tab"
+        );
+        assert!(
+            row.rect().bottom() <= 620.0,
+            "the focused event should be scrolled into view: {:?}",
+            row.rect()
+        );
+    }
+
+    #[test]
+    fn timeline_screen_has_a_1280_pixel_render() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_theme(egui::Theme::Dark)
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| {
+                    egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                },
+                timeline_app(),
+            );
+        harness.run();
+
+        let image = harness.render().expect("render the timeline screen");
+        assert_eq!(image.dimensions(), (1280, 800));
+        if let Some(path) = evidence_path("timeline-dark-1280x800.png") {
             image.save(path).expect("save desktop screenshot evidence");
         }
     }

@@ -1,0 +1,559 @@
+//! Read-only port of `timeline_query.py`: e-mails, photos and videos in chronological order.
+//! It reads the index only; archive paths and hashes never leave this module.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+
+use rusqlite::{Connection, Row};
+
+use crate::dashboard::{DashboardError, open_index};
+
+pub const PAGE_SIZE: usize = 20;
+
+/// The filters as typed. An empty field does not filter.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TimelineQuery {
+    pub source: String,
+    pub media_type: String,
+    pub date_from: String,
+    pub date_to: String,
+    pub person: String,
+    pub location: String,
+    /// Starting at 1; 0 also means the first page.
+    pub page: usize,
+}
+
+impl TimelineQuery {
+    /// Why the dates cannot be applied, in the words shown to the user.
+    pub fn problem(&self) -> Option<&'static str> {
+        let (from, to) = (self.date_from.trim(), self.date_to.trim());
+        if [from, to]
+            .iter()
+            .any(|value| !value.is_empty() && parse_date(value).is_none())
+        {
+            return Some("Use datas no formato AAAA-MM-DD.");
+        }
+        (!from.is_empty() && !to.is_empty() && from > to)
+            .then_some("A data inicial não pode ser depois da data final.")
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TimelineData {
+    pub items: Vec<TimelineItem>,
+    pub total: usize,
+    pub page: usize,
+    pub sources: Vec<String>,
+    pub media_types: Vec<String>,
+    pub location_available: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TimelineItem {
+    pub source: String,
+    pub identity: String,
+    pub media_type: String,
+    pub title: String,
+    pub summary: String,
+    /// The chosen date evidence; `None` when no field holds a valid date.
+    pub timestamp: Option<Timestamp>,
+    /// Titles of the other archived copies of the same content.
+    pub copies: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Timestamp {
+    pub value: String,
+    pub field: &'static str,
+    pub source: &'static str,
+    pub confidence: Confidence,
+    /// A time of day with a time zone, not only a date.
+    pub has_time: bool,
+    // Microseconds since 1970 in UTC; a date alone counts as its first instant.
+    instant: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Confidence {
+    Low,
+    Medium,
+    High,
+}
+
+struct Candidate {
+    item: TimelineItem,
+    digest: Option<String>,
+    people: Vec<String>,
+    location: Option<String>,
+}
+
+// shortcut: every call reads and ranks the whole catalog, as the Python query does; keep a derived
+// index if large archives make filtering or paging slow.
+pub fn read_timeline(root: &Path, query: &TimelineQuery) -> Result<TimelineData, DashboardError> {
+    let (_, _, connection) = open_index(root)?;
+    let snapshot = connection
+        .unchecked_transaction()
+        .map_err(|_| DashboardError::IndexUnreadable)?;
+    let location_available = has_location_column(&snapshot)?;
+    let mut candidates = read_emails(&snapshot)?;
+    candidates.extend(read_photos(&snapshot, location_available)?);
+    drop(snapshot);
+
+    let has_emails = candidates.iter().any(|entry| entry.item.source == "gmail");
+    let mut media_types = BTreeSet::new();
+    let mut has_photos = false;
+    for entry in &candidates {
+        media_types.insert(entry.item.media_type.clone());
+        has_photos |= entry.item.source == "photos";
+    }
+    let sources = [("gmail", has_emails), ("photos", has_photos)]
+        .into_iter()
+        .filter(|(_, present)| *present)
+        .map(|(source, _)| source.to_owned())
+        .collect();
+
+    // Copies are grouped before filtering and paging, so both see one event per content.
+    let mut matching: Vec<TimelineItem> = group_copies(candidates)
+        .into_iter()
+        .filter(|entry| matches(entry, query))
+        .map(|entry| entry.item)
+        .collect();
+    matching.sort_by(|left, right| sort_key(left).cmp(&sort_key(right)));
+
+    let total = matching.len();
+    let page = query.page.clamp(1, total.div_ceil(PAGE_SIZE).max(1));
+    Ok(TimelineData {
+        items: matching
+            .into_iter()
+            .skip((page - 1) * PAGE_SIZE)
+            .take(PAGE_SIZE)
+            .collect(),
+        total,
+        page,
+        sources,
+        media_types: media_types.into_iter().collect(),
+        location_available,
+    })
+}
+
+// Dated events first, oldest to newest; the rest only makes the order stable.
+fn sort_key(item: &TimelineItem) -> (bool, i64, &str, &str, &str) {
+    (
+        item.timestamp.is_none(),
+        item.timestamp.as_ref().map_or(0, |time| time.instant),
+        &item.source,
+        &item.media_type,
+        &item.identity,
+    )
+}
+
+fn matches(entry: &Candidate, query: &TimelineQuery) -> bool {
+    let item = &entry.item;
+    let exact = |wanted: &str, actual: &str| wanted.trim().is_empty() || wanted.trim() == actual;
+    // The calendar date as written in the evidence, not converted to another time zone.
+    let day = item
+        .timestamp
+        .as_ref()
+        .and_then(|time| time.value.get(..10));
+    let (from, to) = (query.date_from.trim(), query.date_to.trim());
+    let person = query.person.trim().to_lowercase();
+    exact(&query.source, &item.source)
+        && exact(&query.media_type, &item.media_type)
+        && (from.is_empty() || day.is_some_and(|day| day >= from))
+        && (to.is_empty() || day.is_some_and(|day| day <= to))
+        && (person.is_empty() || entry.people.contains(&person))
+        && (query.location.trim().is_empty()
+            || entry.location.as_deref() == Some(query.location.trim()))
+}
+
+// One entry per (source, media type, content hash); rows without a valid hash stay separate. The
+// copy with the best date evidence represents the group.
+fn group_copies(candidates: Vec<Candidate>) -> Vec<Candidate> {
+    let mut groups: HashMap<(String, String, bool, String), Vec<Candidate>> = HashMap::new();
+    for entry in candidates {
+        let (hashed, content) = match &entry.digest {
+            Some(digest) => (true, digest.clone()),
+            None => (false, entry.item.identity.clone()),
+        };
+        let key = (
+            entry.item.source.clone(),
+            entry.item.media_type.clone(),
+            hashed,
+            content,
+        );
+        groups.entry(key).or_default().push(entry);
+    }
+
+    groups
+        .into_values()
+        .filter_map(|mut group| {
+            group.sort_by(|left, right| left.item.identity.cmp(&right.item.identity));
+            let best = (0..group.len()).min_by_key(|&index| {
+                let time = group[index].item.timestamp.as_ref();
+                (
+                    std::cmp::Reverse(time.map(|time| (time.confidence, time.has_time))),
+                    time.map(|time| (time.field, time.source, time.value.as_str())),
+                    index,
+                )
+            })?;
+            let mut chosen = group.swap_remove(best);
+            group.sort_by(|left, right| left.item.identity.cmp(&right.item.identity));
+            chosen.item.copies = group.into_iter().map(|copy| copy.item.title).collect();
+            Some(chosen)
+        })
+        .collect()
+}
+
+fn has_location_column(connection: &Connection) -> Result<bool, DashboardError> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photo_items') WHERE name = 'location')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| DashboardError::IndexUnreadable)
+}
+
+fn read_rows(
+    connection: &Connection,
+    sql: &str,
+    candidate: fn(&Row<'_>) -> rusqlite::Result<Candidate>,
+) -> Result<Vec<Candidate>, DashboardError> {
+    let read = || -> rusqlite::Result<Vec<Candidate>> {
+        connection
+            .prepare(sql)?
+            .query_map([], |row| candidate(row))?
+            .collect()
+    };
+    read().map_err(|_| DashboardError::IndexUnreadable)
+}
+
+// A column read as text; NULL and empty are both "nothing".
+fn text(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
+    Ok(row
+        .get::<_, Option<String>>(column)?
+        .filter(|value| !value.is_empty()))
+}
+
+fn read_emails(connection: &Connection) -> Result<Vec<Candidate>, DashboardError> {
+    read_rows(
+        connection,
+        "SELECT CAST(id AS TEXT), CAST(gmail_id AS TEXT), CAST(subject AS TEXT),
+                CAST(sender AS TEXT), CAST(recipients AS TEXT), CAST(cc AS TEXT),
+                CAST(bcc AS TEXT), CAST(message_date AS TEXT), CAST(raw_sha256 AS TEXT)
+         FROM gmail_messages",
+        |row| {
+            let sender = text(row, 3)?;
+            let mut people = Vec::new();
+            for header in [sender.clone(), text(row, 4)?, text(row, 5)?, text(row, 6)?]
+                .into_iter()
+                .flatten()
+            {
+                add_people(&header, &mut people);
+            }
+            let timestamp = text(row, 7)?.and_then(|header| {
+                let value = email_date(&header).unwrap_or(header);
+                evidence(
+                    value,
+                    "message_date",
+                    "email_date_header",
+                    Confidence::Medium,
+                )
+            });
+            Ok(Candidate {
+                item: TimelineItem {
+                    source: "gmail".to_owned(),
+                    identity: match text(row, 1)? {
+                        Some(gmail_id) => gmail_id,
+                        None => row.get(0)?,
+                    },
+                    media_type: "email".to_owned(),
+                    title: text(row, 2)?.unwrap_or_else(|| "(Sem assunto)".to_owned()),
+                    summary: sender.unwrap_or_default(),
+                    timestamp,
+                    copies: Vec::new(),
+                },
+                digest: digest(text(row, 8)?),
+                people,
+                location: None,
+            })
+        },
+    )
+}
+
+fn read_photos(
+    connection: &Connection,
+    location_available: bool,
+) -> Result<Vec<Candidate>, DashboardError> {
+    let location = if location_available {
+        "CAST(location AS TEXT)"
+    } else {
+        "NULL"
+    };
+    read_rows(
+        connection,
+        &format!(
+            "SELECT CAST(id AS TEXT), CAST(filename AS TEXT), CAST(media_type AS TEXT),
+                    CAST(google_metadata_date AS TEXT), CAST(exif_date AS TEXT),
+                    CAST(creation_date AS TEXT), CAST(sha256 AS TEXT), {location}
+             FROM photo_items"
+        ),
+        |row| {
+            let id: String = row.get(0)?;
+            let mut dates = Vec::new();
+            for (column, field, source, confidence) in [
+                (
+                    3,
+                    "google_metadata_date",
+                    "google_metadata",
+                    Confidence::High,
+                ),
+                (4, "exif_date", "exif", Confidence::Medium),
+                (5, "creation_date", "photo_index", Confidence::Low),
+            ] {
+                let Some(raw) = text(row, column)? else {
+                    continue;
+                };
+                let exif = exif_day(&raw);
+                // The indexer copies the EXIF text into `creation_date`; it is EXIF evidence.
+                let (source, confidence) = if field == "creation_date" && exif.is_some() {
+                    ("exif", Confidence::Medium)
+                } else {
+                    (source, confidence)
+                };
+                dates.extend(evidence(exif.unwrap_or(raw), field, source, confidence));
+            }
+            let timestamp = dates.into_iter().min_by_key(|time| {
+                (
+                    std::cmp::Reverse((time.confidence, time.has_time)),
+                    time.field,
+                )
+            });
+            Ok(Candidate {
+                item: TimelineItem {
+                    source: "photos".to_owned(),
+                    media_type: text(row, 2)?.unwrap_or_else(|| "photo".to_owned()),
+                    title: text(row, 1)?.unwrap_or_else(|| format!("Mídia {id}")),
+                    identity: id,
+                    timestamp,
+                    ..TimelineItem::default()
+                },
+                digest: digest(text(row, 6)?),
+                people: Vec::new(),
+                location: text(row, 7)?,
+            })
+        },
+    )
+}
+
+fn digest(value: Option<String>) -> Option<String> {
+    value
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(|value| value.to_ascii_lowercase())
+}
+
+// Names and addresses of one address header, lowercased, as the person filter compares them.
+fn add_people(header: &str, people: &mut Vec<String>) {
+    let (mut name, mut address, mut comment) = (String::new(), String::new(), String::new());
+    let (mut quoted, mut angle, mut depth, mut escaped) = (false, false, 0_u32, false);
+    for character in header.chars().chain([',']) {
+        let target = if depth > 0 {
+            &mut comment
+        } else if angle {
+            &mut address
+        } else {
+            &mut name
+        };
+        if escaped {
+            target.push(character);
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' => escaped = true,
+            '"' if depth == 0 => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted && depth > 0 => depth -= 1,
+            '<' if !quoted && depth == 0 => angle = true,
+            '>' if !quoted && depth == 0 => angle = false,
+            ',' | ';' if !quoted && !angle && depth == 0 => {
+                // Without `<...>` the text is the address, and a comment is its name.
+                if address.is_empty() {
+                    address = std::mem::replace(&mut name, std::mem::take(&mut comment));
+                }
+                for part in [&name, &address] {
+                    let part = part.trim().to_lowercase();
+                    if !part.is_empty() && !people.contains(&part) {
+                        people.push(part);
+                    }
+                }
+                name.clear();
+                address.clear();
+                comment.clear();
+            }
+            _ => target.push(character),
+        }
+    }
+}
+
+// An EXIF `YYYY:MM:DD HH:MM:SS` value carries no time zone, so only its date is kept.
+fn exif_day(value: &str) -> Option<String> {
+    let (date, time) = value.split_once(' ')?;
+    let date = date.replace(':', "-");
+    parse_date(&date)?;
+    (time.len() == 8 && parse_clock(time).is_some()).then_some(date)
+}
+
+fn evidence(
+    value: String,
+    field: &'static str,
+    source: &'static str,
+    confidence: Confidence,
+) -> Option<Timestamp> {
+    let (instant, has_time) = parse_instant(&value)?;
+    Some(Timestamp {
+        value,
+        field,
+        source,
+        confidence,
+        has_time,
+        instant,
+    })
+}
+
+// An ISO date, or an ISO date and time with a time zone. A time without one is not evidence.
+fn parse_instant(value: &str) -> Option<(i64, bool)> {
+    let Some((date, time)) = value.split_once('T') else {
+        return Some((parse_date(value)? * 86_400_000_000, false));
+    };
+    let days = parse_date(date)?;
+    let (clock, offset) = match time.strip_suffix('Z') {
+        Some(clock) => (clock, 0),
+        None => {
+            let sign = time.find(['+', '-'])?;
+            (&time[..sign], parse_offset(&time[sign..])?)
+        }
+    };
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, ""));
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let micros: i64 = format!("{fraction:0<6}").get(..6)?.parse().ok()?;
+    let seconds = days * 86_400 + parse_clock(clock)? - offset;
+    Some((seconds * 1_000_000 + micros, true))
+}
+
+// Days since 1970-01-01 of a strict `YYYY-MM-DD`.
+fn parse_date(value: &str) -> Option<i64> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    days_from_civil(
+        number(value.get(..4)?)?,
+        number(value.get(5..7)?)?,
+        number(value.get(8..)?)?,
+    )
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let length = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=9999).contains(&year) || !(1..=length).contains(&day) {
+        return None;
+    }
+    // Counted from March, so the leap day is the last day of its year.
+    let year = if month <= 2 { year - 1 } else { year };
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year % 400 * 365 + year % 400 / 4 - year % 400 / 100 + day_of_year;
+    Some(year / 400 * 146_097 + day_of_era - 719_468)
+}
+
+fn number(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+// Seconds since midnight of `HH:MM` or `HH:MM:SS`.
+fn parse_clock(value: &str) -> Option<i64> {
+    let mut parts = value.split(':');
+    let hour = number(parts.next()?)?;
+    let minute = number(parts.next()?)?;
+    let second = parts.next().map_or(Some(0), number)?;
+    (parts.next().is_none() && hour < 24 && minute < 60 && second < 60)
+        .then_some(hour * 3600 + minute * 60 + second)
+}
+
+// Seconds east of UTC of `+HH:MM` or `+HHMM`.
+fn parse_offset(value: &str) -> Option<i64> {
+    let sign = match value.get(..1)? {
+        "+" => 1,
+        "-" => -1,
+        _ => return None,
+    };
+    let digits = value[1..].replace(':', "");
+    if digits.len() != 4 {
+        return None;
+    }
+    let (hour, minute) = (number(digits.get(..2)?)?, number(digits.get(2..)?)?);
+    (hour < 24 && minute < 60).then_some(sign * (hour * 3600 + minute * 60))
+}
+
+// An e-mail `Date` header (RFC 2822) as ISO text. `None` for anything else.
+fn email_date(header: &str) -> Option<String> {
+    let header = header.split('(').next()?;
+    // The optional weekday ends at the first comma.
+    let header = header.split_once(',').map_or(header, |(_, rest)| rest);
+    let mut parts = header.split_whitespace();
+    let day = number(parts.next()?)?;
+    let name = parts.next()?.get(..3)?.to_ascii_lowercase();
+    let month = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|month| *month == name)? as i64
+        + 1;
+    let year = parts.next()?;
+    let year = match (year.len(), number(year)?) {
+        (1..=2, short) if short <= 68 => short + 2000,
+        (1..=3, short) => short + 1900,
+        (_, year) => year,
+    };
+    days_from_civil(year, month, day)?;
+    let clock = parse_clock(parts.next()?)?;
+    let zone = match parts.next() {
+        // `-0000` states that the zone is unknown.
+        Some("-0000") | None => String::new(),
+        Some(zone) => {
+            let seconds = parse_offset(zone).or_else(|| {
+                let hours = match zone.to_ascii_uppercase().as_str() {
+                    "UT" | "UTC" | "GMT" | "Z" => 0,
+                    "EDT" => -4,
+                    "EST" | "CDT" => -5,
+                    "CST" | "MDT" => -6,
+                    "MST" | "PDT" => -7,
+                    "PST" => -8,
+                    _ => return None,
+                };
+                Some(hours * 3600)
+            })?;
+            let sign = if seconds < 0 { '-' } else { '+' };
+            let seconds = seconds.abs();
+            format!("{sign}{:02}:{:02}", seconds / 3600, seconds % 3600 / 60)
+        }
+    };
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{zone}",
+        clock / 3600,
+        clock % 3600 / 60,
+        clock % 60
+    ))
+}

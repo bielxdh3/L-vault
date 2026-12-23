@@ -1,0 +1,238 @@
+use std::fs;
+use std::path::PathBuf;
+
+use lvault_desktop::dashboard::DashboardError;
+use lvault_desktop::timeline::{Confidence, TimelineData, TimelineQuery, read_timeline};
+use rusqlite::Connection;
+
+struct Vault {
+    root: PathBuf,
+    index: Connection,
+}
+
+impl Vault {
+    fn new(name: &str) -> Self {
+        Self::with_photo_columns(name, ", location TEXT")
+    }
+
+    fn with_photo_columns(name: &str, extra: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("lvault-timeline-{name}-{}", std::process::id()));
+        fs::create_dir_all(root.join("db")).expect("create database directory");
+        let index = Connection::open(root.join("db/localvault.sqlite")).expect("create index");
+        index
+            .execute_batch(&format!(
+                "CREATE TABLE gmail_messages (id INTEGER PRIMARY KEY, gmail_id TEXT, subject TEXT,
+                     sender TEXT, recipients TEXT, cc TEXT, bcc TEXT, message_date TEXT,
+                     raw_sha256 TEXT);
+                 CREATE TABLE photo_items (id INTEGER PRIMARY KEY, filename TEXT, media_type TEXT,
+                     creation_date TEXT, exif_date TEXT, google_metadata_date TEXT,
+                     sha256 TEXT{extra});"
+            ))
+            .expect("create synthetic schema");
+        Self { root, index }
+    }
+
+    fn sql(&self, sql: &str) {
+        self.index
+            .execute_batch(sql)
+            .expect("insert synthetic rows");
+    }
+
+    fn read(&self, query: &TimelineQuery) -> TimelineData {
+        read_timeline(&self.root, query).expect("read the timeline")
+    }
+
+    fn titles(&self, query: TimelineQuery) -> Vec<String> {
+        self.read(&query)
+            .items
+            .into_iter()
+            .map(|item| item.title)
+            .collect()
+    }
+}
+
+impl Drop for Vault {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+// Two e-mails, a photo stored twice, a video and a file without any usable date.
+fn mixed_vault(name: &str) -> Vault {
+    let vault = Vault::new(name);
+    let hash = "a".repeat(64);
+    vault.sql(&format!(
+        "INSERT INTO gmail_messages (gmail_id, subject, sender, recipients, message_date)
+         VALUES ('m1', 'Early mail', '\"Silva, Ana\" <ana@example.invalid>',
+                     'bob@example.invalid (Bob), Carol <carol@example.invalid>',
+                     'Wed, 01 Feb 2023 23:30:00 -0300'),
+                ('m2', NULL, 'dora@example.invalid', NULL, 'not a date');
+         INSERT INTO photo_items (filename, media_type, google_metadata_date, exif_date,
+                                  creation_date, sha256, location)
+         VALUES ('copy-a.jpg', 'photo', '2024-01-01', NULL, NULL, '{hash}', 'Recife'),
+                ('copy-b.jpg', 'photo', NULL, '2024:01:03 10:00:00', NULL, '{hash}', NULL),
+                ('clip.mp4', 'video', NULL, NULL, '2023:02:01 08:00:00', NULL, NULL);"
+    ));
+    vault
+}
+
+#[test]
+fn events_are_ordered_by_instant_with_undated_ones_last() {
+    let vault = mixed_vault("order");
+    let data = vault.read(&TimelineQuery::default());
+
+    let titles: Vec<_> = data.items.iter().map(|item| item.title.as_str()).collect();
+    // 23:30 -0300 on 1 February is 2 February in UTC, after the video's date.
+    assert_eq!(
+        titles,
+        ["clip.mp4", "Early mail", "copy-a.jpg", "(Sem assunto)"]
+    );
+    assert_eq!(data.total, 4);
+    assert_eq!(data.sources, ["gmail", "photos"]);
+    assert_eq!(data.media_types, ["email", "photo", "video"]);
+    assert!(data.location_available);
+}
+
+#[test]
+fn each_event_states_where_its_date_came_from() {
+    let vault = mixed_vault("evidence");
+    let items = vault.read(&TimelineQuery::default()).items;
+
+    let video = items[0].timestamp.as_ref().expect("video date");
+    assert_eq!(video.value, "2023-02-01");
+    assert_eq!((video.field, video.source), ("creation_date", "exif"));
+    assert_eq!(video.confidence, Confidence::Medium);
+    assert!(!video.has_time);
+
+    let mail = items[1].timestamp.as_ref().expect("mail date");
+    assert_eq!(mail.value, "2023-02-01T23:30:00-03:00");
+    assert_eq!(
+        (mail.field, mail.source),
+        ("message_date", "email_date_header")
+    );
+    assert!(mail.has_time);
+
+    assert_eq!(items[3].timestamp, None);
+}
+
+#[test]
+fn copies_are_one_event_represented_by_the_best_evidence() {
+    let vault = mixed_vault("copies");
+    let data = vault.read(&TimelineQuery::default());
+
+    assert_eq!(data.items[2].title, "copy-a.jpg");
+    assert_eq!(data.items[2].copies, ["copy-b.jpg"]);
+    let date = data.items[2].timestamp.as_ref().expect("photo date");
+    assert_eq!(date.field, "google_metadata_date");
+    assert_eq!(date.confidence, Confidence::High);
+    // The other copy's own date does not bring the group back.
+    let later = TimelineQuery {
+        date_from: "2024-01-02".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert!(vault.titles(later).is_empty());
+}
+
+#[test]
+fn filters_match_source_type_written_date_person_and_location() {
+    let vault = mixed_vault("filters");
+    let with = |change: fn(&mut TimelineQuery)| {
+        let mut query = TimelineQuery::default();
+        change(&mut query);
+        vault.titles(query)
+    };
+
+    assert_eq!(
+        with(|query| query.source = "gmail".into()),
+        ["Early mail", "(Sem assunto)"]
+    );
+    assert_eq!(
+        with(|query| query.media_type = "video".into()),
+        ["clip.mp4"]
+    );
+    // The date as written, not the UTC one.
+    assert_eq!(
+        with(|query| {
+            query.date_from = "2023-02-01".into();
+            query.date_to = "2023-02-01".into();
+        }),
+        ["clip.mp4", "Early mail"]
+    );
+    for person in [
+        "Silva, Ana",
+        " ANA@example.invalid ",
+        "bob",
+        "bob@example.invalid",
+        "Carol",
+    ] {
+        let query = TimelineQuery {
+            person: person.to_owned(),
+            ..TimelineQuery::default()
+        };
+        assert_eq!(vault.titles(query), ["Early mail"], "{person}");
+    }
+    assert!(with(|query| query.person = "example.invalid".into()).is_empty());
+    assert_eq!(
+        with(|query| query.location = "Recife".into()),
+        ["copy-a.jpg"]
+    );
+}
+
+#[test]
+fn pages_hold_twenty_events_and_a_page_past_the_end_shows_the_last() {
+    let vault = Vault::new("pages");
+    vault.sql(
+        "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 45)
+         INSERT INTO photo_items (filename, media_type, google_metadata_date)
+         SELECT printf('photo-%02d.jpg', v), 'photo',
+                printf('2024-01-01T00:%02d:00Z', v) FROM n;",
+    );
+    let page = |page| {
+        vault.read(&TimelineQuery {
+            page,
+            ..TimelineQuery::default()
+        })
+    };
+
+    let second = page(2);
+    assert_eq!((second.total, second.page, second.items.len()), (45, 2, 20));
+    assert_eq!(second.items[0].title, "photo-21.jpg");
+    let past = page(9);
+    assert_eq!((past.page, past.items.len()), (3, 5));
+}
+
+#[test]
+fn an_index_without_a_location_column_is_still_readable() {
+    let vault = Vault::with_photo_columns("no-location", "");
+    vault.sql("INSERT INTO photo_items (filename) VALUES ('old.jpg')");
+    let data = vault.read(&TimelineQuery::default());
+
+    assert!(!data.location_available);
+    assert_eq!(data.items[0].media_type, "photo");
+    assert_eq!(data.sources, ["photos"]);
+}
+
+#[test]
+fn a_missing_index_is_reported_instead_of_an_empty_timeline() {
+    let root = std::env::temp_dir().join("lvault-timeline-absent");
+
+    assert_eq!(
+        read_timeline(&root, &TimelineQuery::default()),
+        Err(DashboardError::RootUnavailable)
+    );
+}
+
+#[test]
+fn unusable_date_filters_are_explained() {
+    let query = |from: &str, to: &str| TimelineQuery {
+        date_from: from.to_owned(),
+        date_to: to.to_owned(),
+        ..TimelineQuery::default()
+    };
+
+    assert_eq!(query("2024-02-29", "").problem(), None);
+    assert!(query("01/02/2024", "").problem().is_some());
+    assert!(query("", "2023-02-29").problem().is_some());
+    assert!(query("2024-02-02", "2024-02-01").problem().is_some());
+}

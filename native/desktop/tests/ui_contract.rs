@@ -25,7 +25,7 @@ fn dashboard_open_action_is_keyboard_reachable() {
     let mut harness =
         Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
 
-    for label in ["Dashboard", "Saúde", "Abrir cofre"] {
+    for label in ["Dashboard", "Saúde", "Linha do tempo", "Abrir cofre"] {
         harness.key_press(eframe::egui::Key::Tab);
         harness.run();
         assert!(
