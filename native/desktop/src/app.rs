@@ -343,7 +343,7 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
         .max_height(ui.available_height())
         .show(ui, |ui| {
             for file in &data.recent_files {
-                focusable_row(ui, &file.name, |ui| {
+                focusable_row(ui, &file.name, &file.name, |ui| {
                     ui.label(format!("{} · {}", file.source, file.media_type));
                     ui.label(format!("{:.2} MiB", file.size_bytes as f64 / 1_048_576.0));
                     ui.label(if file.exists { "No disco" } else { "Ausente" });
@@ -352,8 +352,14 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
         });
 }
 
-// A list row whose title takes focus, so the keyboard can walk and scroll the list.
-fn focusable_row(ui: &mut egui::Ui, title: &str, details: impl FnOnce(&mut egui::Ui)) {
+// A list row whose title takes focus, so the keyboard can walk and scroll the list. `spoken` is
+// the title's accessible name: what a screen reader announces when the row takes focus.
+fn focusable_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    spoken: &str,
+    details: impl FnOnce(&mut egui::Ui),
+) {
     let row = egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -361,6 +367,7 @@ fn focusable_row(ui: &mut egui::Ui, title: &str, details: impl FnOnce(&mut egui:
                 egui::Label::new(egui::RichText::new(title).strong())
                     .sense(egui::Sense::focusable_noninteractive()),
             );
+            title.widget_info(|| WidgetInfo::labeled(Role::Label, true, spoken));
             details(ui);
             title
         })
@@ -414,8 +421,10 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             }
             ui.add_space(12.0);
             for check in &checks {
-                focusable_row(ui, check.name, |ui| {
-                    ui.label(if check.ok { "OK" } else { "Atenção" });
+                let status = if check.ok { "OK" } else { "Atenção" };
+                let spoken = format!("{}: {status}. {}", check.name, check.detail);
+                focusable_row(ui, check.name, &spoken, |ui| {
+                    ui.label(status);
                     ui.label(&check.detail);
                 });
             }
@@ -446,7 +455,7 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
                 ),
                 ("Execuções interrompidas", health.stale_runs.to_string()),
             ] {
-                focusable_row(ui, name, |ui| {
+                focusable_row(ui, name, &format!("{name}: {value}"), |ui| {
                     ui.label(value);
                 });
             }
@@ -458,7 +467,11 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
                 ui.label("Nenhuma execução registrada.");
             }
             for run in &health.runs {
-                focusable_row(ui, run.label, |ui| {
+                let spoken = format!(
+                    "{}: {} · {}, {}, {}",
+                    run.label, run.source, run.mode, run.status, run.started_at
+                );
+                focusable_row(ui, run.label, &spoken, |ui| {
                     ui.label(format!("{} · {}", run.source, run.mode));
                     ui.label(&run.status);
                     ui.label(&run.started_at);
@@ -729,8 +742,15 @@ mod tests {
 
         harness.get_by_role_and_label(Role::Heading, "Atenção necessária");
         harness.get_by_role_and_label(Role::Label, "2 verificação(ões) pedem atenção.");
-        harness.get_by_role_and_label(Role::Label, "Espaço livre");
-        harness.get_by_role_and_label(Role::Label, "Verificação completa");
+        // The focusable name carries the result, not only the check's title.
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Espaço livre: OK. 120.0 GiB livres; mínimo configurado 20.0 GiB",
+        );
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Verificação completa: Atenção. A última evidência tem mais de 30 dias",
+        );
         harness.get_by_role_and_label(Role::Heading, "Ainda não avaliado nesta versão");
     }
 
@@ -746,7 +766,10 @@ mod tests {
             harness.run();
         }
 
-        let last = harness.get_by_role_and_label(Role::Label, "Última execução");
+        let last = harness.get_by_role_and_label(
+            Role::Label,
+            "Última execução: localvault · daily_backup, ok, 2026-01-02T03:04:05+00:00",
+        );
         assert!(last.is_focused(), "the run row should be reachable by Tab");
         assert!(
             last.rect().bottom() <= 620.0,

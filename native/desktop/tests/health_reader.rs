@@ -215,6 +215,28 @@ fn reports_temporary_files_and_backup_lock_age() {
     );
 }
 
+// `|` is not allowed in a Windows file name, so the lookup fails with an error that is not
+// "not found" and the file cannot be called missing.
+#[cfg(windows)]
+#[test]
+fn an_indexed_path_that_cannot_be_looked_up_is_not_counted_as_missing() {
+    let root = TestRoot::new();
+    let index = create_index(root.path());
+    write(root.path(), "vault/present.txt", "synthetic");
+    index
+        .execute(
+            "INSERT INTO files (path, size) VALUES (?1, 1)",
+            [root.path().join("vault/a|b.txt").to_string_lossy()],
+        )
+        .expect("insert file");
+
+    let health = read_health(root.path()).expect("read synthetic health");
+
+    assert_eq!(health.missing_files, 0);
+    assert_eq!(health.unchecked_files, 1);
+    assert!(!check(&health, "Índice do cofre"));
+}
+
 #[test]
 fn free_space_uses_the_configured_minimum_and_fails_closed() {
     let root = TestRoot::new();

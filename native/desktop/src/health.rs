@@ -42,6 +42,8 @@ pub enum LockState {
     Clear,
     Active,
     Stale,
+    /// The lock could not be looked up, so it is not known to be absent.
+    Unknown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,7 +62,7 @@ pub struct HealthData {
     pub indexed_files: u64,
     pub indexed_bytes: i128,
     pub missing_files: u64,
-    /// Index paths outside the managed folders, which are never touched.
+    /// Index paths that are outside the managed folders (never touched) or inaccessible.
     pub unchecked_files: u64,
     pub daily_backup: Evidence,
     pub full_verification: Evidence,
@@ -100,7 +102,7 @@ impl HealthData {
         let mut index = format!("{} arquivo(s) ausente(s)", self.missing_files);
         if self.unchecked_files > 0 {
             index.push_str(&format!(
-                "; {} fora do cofre, não verificado(s)",
+                "; {} não verificado(s): fora do cofre ou inacessível(is)",
                 self.unchecked_files
             ));
         }
@@ -132,11 +134,12 @@ impl HealthData {
             ),
             check(
                 "Lock de backup",
-                self.lock != LockState::Stale,
+                matches!(self.lock, LockState::Clear | LockState::Active),
                 match self.lock {
                     LockState::Clear => "Nenhum lock de backup ativo",
                     LockState::Active => "Lock de backup ativo",
                     LockState::Stale => "Lock de backup antigo",
+                    LockState::Unknown => "Não foi possível verificar o lock de backup",
                 }
                 .to_owned(),
             ),
@@ -189,8 +192,11 @@ pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
             .indexed_bytes
             .saturating_add(i128::from(size.unwrap_or(0)));
         match managed.allowed_path(path.as_deref()) {
-            Some(path) if path.exists() => {}
-            Some(_) => health.missing_files += 1,
+            Some(path) => match path.try_exists() {
+                Ok(true) => {}
+                Ok(false) => health.missing_files += 1,
+                Err(_) => health.unchecked_files += 1,
+            },
             None => health.unchecked_files += 1,
         }
     }
@@ -313,10 +319,21 @@ fn contained(root: &Path, relative: &str) -> Option<PathBuf> {
     path.starts_with(root).then_some(path)
 }
 
+// `Some(None)` only when the entry is known to be absent; `None` when the lookup itself failed.
+fn lookup<T>(result: std::io::Result<T>) -> Option<Option<T>> {
+    match result {
+        Ok(found) => Some(Some(found)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
 fn lock_state(root: &Path, connection: &Connection) -> LockState {
     let path = root.join("logs/localvault_backup.lock");
-    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-        return LockState::Clear;
+    let metadata = match lookup(std::fs::symlink_metadata(&path)) {
+        Some(Some(metadata)) => metadata,
+        Some(None) => return LockState::Clear,
+        None => return LockState::Unknown,
     };
 
     let mut text = String::new();
@@ -350,7 +367,7 @@ fn lock_state(root: &Path, connection: &Connection) -> LockState {
 fn temp_files(root: &Path) -> Option<u64> {
     let mut total = 0;
     for folder in ["", "config", "db", "logs", "reports", "inbox", "vault"] {
-        if !root.join(folder).exists() {
+        if lookup(std::fs::metadata(root.join(folder)))?.is_none() {
             continue;
         }
         for entry in std::fs::read_dir(contained(root, folder)?).ok()? {
@@ -368,7 +385,7 @@ fn temp_files(root: &Path) -> Option<u64> {
 // understood is reported as unreadable instead of silently applying the default.
 fn minimum_free_gb(root: &Path) -> Option<f64> {
     let default = Some(DEFAULT_MINIMUM_FREE_GB);
-    if !root.join("config/config.yaml").exists() {
+    if lookup(std::fs::metadata(root.join("config/config.yaml")))?.is_none() {
         return default;
     }
     let text = std::fs::read_to_string(contained(root, "config/config.yaml")?).ok()?;
@@ -424,4 +441,21 @@ fn free_bytes(root: &Path) -> Option<u64> {
 #[cfg(not(windows))]
 fn free_bytes(_root: &Path) -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::lookup;
+
+    #[test]
+    fn only_not_found_counts_as_absent() {
+        let absent = lookup::<()>(Err(Error::from(ErrorKind::NotFound)));
+        let denied = lookup::<()>(Err(Error::from(ErrorKind::PermissionDenied)));
+
+        assert_eq!(absent, Some(None));
+        assert_eq!(denied, None);
+        assert_eq!(lookup(Ok(1)), Some(Some(1)));
+    }
 }
