@@ -180,6 +180,52 @@ fn filters_match_source_type_written_date_person_and_location() {
 }
 
 #[test]
+fn first_group_recipient_name_matches_the_person_filter() {
+    let vault = Vault::new("group-first-recipient");
+    vault.sql(
+        "INSERT INTO gmail_messages (gmail_id, subject, recipients)
+         VALUES ('group-message', 'Group mail',
+                 'Friends: Alice <alice@example.invalid>, Bob <bob@example.invalid>;');",
+    );
+
+    let first_recipient = TimelineQuery {
+        person: "Alice".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(first_recipient), ["Group mail"]);
+
+    let second_recipient = TimelineQuery {
+        person: "Bob".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(second_recipient), ["Group mail"]);
+}
+
+#[test]
+fn only_group_delimiters_split_names_not_quoted_comments_or_address_literals() {
+    let vault = Vault::new("colon-boundaries");
+    vault.sql(
+        "INSERT INTO gmail_messages (gmail_id, subject, sender)
+         VALUES ('quoted-name', 'Quoted name', '\"Alice: Smith\" <alice@example.invalid>'),
+                ('commented-name', 'Commented name',
+                 'Bob (region: West) <bob@example.invalid>'),
+                ('ipv6-address', 'IPv6 address', 'carol@[IPv6:2001:db8::1]');",
+    );
+
+    for (person, title) in [
+        ("Alice: Smith", "Quoted name"),
+        ("Bob", "Commented name"),
+        ("carol@[IPv6:2001:db8::1]", "IPv6 address"),
+    ] {
+        let query = TimelineQuery {
+            person: person.to_owned(),
+            ..TimelineQuery::default()
+        };
+        assert_eq!(vault.titles(query), [title], "{person}");
+    }
+}
+
+#[test]
 fn pages_hold_twenty_events_and_a_page_past_the_end_shows_the_last() {
     let vault = Vault::new("pages");
     vault.sql(

@@ -360,7 +360,8 @@ fn digest(value: Option<String>) -> Option<String> {
 // Names and addresses of one address header, lowercased, as the person filter compares them.
 fn add_people(header: &str, people: &mut Vec<String>) {
     let (mut name, mut address, mut comment) = (String::new(), String::new(), String::new());
-    let (mut quoted, mut angle, mut depth, mut escaped) = (false, false, 0_u32, false);
+    let (mut quoted, mut angle, mut literal, mut depth, mut escaped) =
+        (false, false, false, 0_u32, false);
     for character in header.chars().chain([',']) {
         let target = if depth > 0 {
             &mut comment
@@ -379,9 +380,22 @@ fn add_people(header: &str, people: &mut Vec<String>) {
             '"' if depth == 0 => quoted = !quoted,
             '(' if !quoted => depth += 1,
             ')' if !quoted && depth > 0 => depth -= 1,
+            '[' if !quoted && depth == 0 => {
+                literal = true;
+                target.push(character);
+            }
+            ']' if !quoted && depth == 0 => {
+                literal = false;
+                target.push(character);
+            }
             '<' if !quoted && depth == 0 => angle = true,
             '>' if !quoted && depth == 0 => angle = false,
-            ',' | ';' if !quoted && !angle && depth == 0 => {
+            ':' if !quoted && !angle && !literal && depth == 0 => {
+                // A group label describes the list; it is not one of its people.
+                name.clear();
+                comment.clear();
+            }
+            ',' | ';' if !quoted && !angle && !literal && depth == 0 => {
                 // Without `<...>` the text is the address, and a comment is its name.
                 if address.is_empty() {
                     address = std::mem::replace(&mut name, std::mem::take(&mut comment));
