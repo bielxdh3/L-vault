@@ -42,11 +42,8 @@ pub fn read_dashboard(root: &Path) -> Result<DashboardData, DashboardError> {
     read_dashboard_with(root, || {})
 }
 
-// `between_queries` lets the regression test commit a write in the middle of a refresh.
-fn read_dashboard_with(
-    root: &Path,
-    between_queries: impl FnOnce(),
-) -> Result<DashboardData, DashboardError> {
+// Returns the root as configured, the link-resolved root and a read-only index connection.
+pub(crate) fn open_index(root: &Path) -> Result<(PathBuf, PathBuf, Connection), DashboardError> {
     let configured_root = std::path::absolute(root).map_err(|_| DashboardError::RootUnavailable)?;
     let root = fs::canonicalize(root).map_err(|_| DashboardError::RootUnavailable)?;
     if !root.is_dir() {
@@ -64,6 +61,15 @@ fn read_dashboard_with(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| DashboardError::IndexUnreadable)?;
+    Ok((configured_root, root, connection))
+}
+
+// `between_queries` lets the regression test commit a write in the middle of a refresh.
+fn read_dashboard_with(
+    root: &Path,
+    between_queries: impl FnOnce(),
+) -> Result<DashboardData, DashboardError> {
+    let (configured_root, root, connection) = open_index(root)?;
 
     let vault = ManagedRoots::new(&configured_root, &root, &["vault"]);
     let managed = ManagedRoots::new(&configured_root, &root, &["vault", "inbox/google_takeout"]);
@@ -146,7 +152,7 @@ fn count_existing_paths(paths: Vec<Option<String>>, managed: &ManagedRoots) -> u
 }
 
 // The folders an index path may point into.
-struct ManagedRoots {
+pub(crate) struct ManagedRoots {
     // Accepted spellings, compared as text before the filesystem is touched.
     lexical: Vec<PathBuf>,
     // Link-resolved folders, compared after resolving the index path.
@@ -154,7 +160,7 @@ struct ManagedRoots {
 }
 
 impl ManagedRoots {
-    fn new(configured_root: &Path, root: &Path, folders: &[&str]) -> Self {
+    pub(crate) fn new(configured_root: &Path, root: &Path, folders: &[&str]) -> Self {
         let mut lexical = Vec::new();
         let mut resolved = Vec::new();
         for folder in folders {
@@ -177,7 +183,7 @@ impl ManagedRoots {
         Self { lexical, resolved }
     }
 
-    fn allowed_path(&self, value: Option<&str>) -> Option<PathBuf> {
+    pub(crate) fn allowed_path(&self, value: Option<&str>) -> Option<PathBuf> {
         self.allowed_path_with(value, canonicalize_allow_missing)
     }
 
@@ -246,7 +252,7 @@ fn is_under(path: &Path, base: &Path) -> bool {
     })
 }
 
-fn read_file_sizes(
+pub(crate) fn read_file_sizes(
     connection: &Connection,
 ) -> Result<Vec<(Option<String>, Option<i64>)>, DashboardError> {
     let mut statement = connection
