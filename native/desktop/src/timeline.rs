@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, Row};
+use unicode_casefold::UnicodeCaseFold;
 
 use crate::dashboard::{DashboardError, open_index};
 
@@ -161,7 +162,7 @@ fn matches(entry: &Candidate, query: &TimelineQuery) -> bool {
         .as_ref()
         .and_then(|time| time.value.get(..10));
     let (from, to) = (query.date_from.trim(), query.date_to.trim());
-    let person = query.person.trim().to_lowercase();
+    let person = casefold(query.person.trim());
     exact(&query.source, &item.source)
         && exact(&query.media_type, &item.media_type)
         && (from.is_empty() || day.is_some_and(|day| day >= from))
@@ -357,7 +358,7 @@ fn digest(value: Option<String>) -> Option<String> {
         .map(|value| value.to_ascii_lowercase())
 }
 
-// Names and addresses of one address header, lowercased, as the person filter compares them.
+// Names and addresses use the same Unicode case folding as the person filter.
 fn add_people(header: &str, people: &mut Vec<String>) {
     let (mut name, mut address, mut comment) = (String::new(), String::new(), String::new());
     let (mut quoted, mut angle, mut literal, mut depth, mut escaped) =
@@ -401,7 +402,7 @@ fn add_people(header: &str, people: &mut Vec<String>) {
                     address = std::mem::replace(&mut name, std::mem::take(&mut comment));
                 }
                 for part in [&name, &address] {
-                    let part = part.trim().to_lowercase();
+                    let part = casefold(part.trim());
                     if !part.is_empty() && !people.contains(&part) {
                         people.push(part);
                     }
@@ -413,6 +414,10 @@ fn add_people(header: &str, people: &mut Vec<String>) {
             _ => target.push(character),
         }
     }
+}
+
+fn casefold(value: &str) -> String {
+    value.case_fold().collect()
 }
 
 // An EXIF `YYYY:MM:DD HH:MM:SS` value carries no time zone, so only its date is kept.

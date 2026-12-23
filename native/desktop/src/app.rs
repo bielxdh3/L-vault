@@ -245,8 +245,8 @@ impl DesktopApp {
 
         let mut request = timeline_filters(ui, &mut self.timeline_draft, data);
         ui.add_space(12.0);
-        // The pager stays drawn during a read, or the focused button would lose the keyboard.
-        if let Some(page) = timeline_pages(ui, data).filter(|_| !loading) {
+        // Keep the same pager widgets during a read so disabling them preserves their identity.
+        if let Some(page) = timeline_pages(ui, data, !loading) {
             request = Some(TimelineQuery {
                 page,
                 ..self.timeline_query.clone()
@@ -747,7 +747,7 @@ fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) -> bool
 }
 
 // The range shown and the page buttons. Returns the page the user asked for.
-fn timeline_pages(ui: &mut egui::Ui, data: &TimelineData) -> Option<usize> {
+fn timeline_pages(ui: &mut egui::Ui, data: &TimelineData, available: bool) -> Option<usize> {
     if data.total == 0 {
         return None;
     }
@@ -757,21 +757,42 @@ fn timeline_pages(ui: &mut egui::Ui, data: &TimelineData) -> Option<usize> {
     let mut wanted = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Itens {first}-{last} de {}", data.total));
-        if ui
-            .add_enabled(data.page > 1, egui::Button::new("Página anterior"))
-            .clicked()
-        {
+        if timeline_page_button(ui, "Página anterior", available, data.page > 1).clicked() {
             wanted = Some(data.page - 1);
         }
         ui.label(format!("Página {} de {pages}", data.page));
-        if ui
-            .add_enabled(data.page < pages, egui::Button::new("Próxima página"))
-            .clicked()
-        {
+        if timeline_page_button(ui, "Próxima página", available, data.page < pages).clicked() {
             wanted = Some(data.page + 1);
         }
     });
     wanted
+}
+
+fn timeline_page_button(
+    ui: &mut egui::Ui,
+    label: &'static str,
+    available: bool,
+    can_change_page: bool,
+) -> egui::Response {
+    if available {
+        return ui.add_enabled(can_change_page, egui::Button::new(label));
+    }
+
+    let visuals = ui.visuals().widgets.inactive;
+    let alpha = ui.visuals().disabled_alpha;
+    let text_color = visuals.fg_stroke.color.gamma_multiply(alpha);
+    let border = egui::Stroke::new(
+        visuals.bg_stroke.width,
+        visuals.bg_stroke.color.gamma_multiply(alpha),
+    );
+    let response = ui.add(
+        egui::Button::new(egui::RichText::new(label).color(text_color))
+            .sense(egui::Sense::focusable_noninteractive())
+            .fill(visuals.bg_fill.gamma_multiply(alpha))
+            .stroke(border),
+    );
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, false, label));
+    response
 }
 
 fn timeline_list(ui: &mut egui::Ui, data: &TimelineData) {
@@ -1440,6 +1461,12 @@ mod tests {
             harness
                 .get_by_role_and_label(Role::Button, "Próxima página")
                 .is_focused()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Próxima página")
+                .accesskit_node()
+                .is_disabled()
         );
         harness.get_by_role_and_label(Role::Status, "Carregando dados do cofre…");
         drop(release);

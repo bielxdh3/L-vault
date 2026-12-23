@@ -180,6 +180,22 @@ fn filters_match_source_type_written_date_person_and_location() {
 }
 
 #[test]
+fn person_filter_matches_unicode_case_folded_names() {
+    let vault = Vault::new("unicode-casefold");
+    let archived_name = "Gro\u{00df}";
+    vault.sql(&format!(
+        "INSERT INTO gmail_messages (gmail_id, subject, sender)
+         VALUES ('unicode-mail', 'Unicode mail', '{archived_name} <gross@example.invalid>');"
+    ));
+
+    let query = TimelineQuery {
+        person: "GROSS".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(query), ["Unicode mail"]);
+}
+
+#[test]
 fn first_group_recipient_name_matches_the_person_filter() {
     let vault = Vault::new("group-first-recipient");
     vault.sql(
