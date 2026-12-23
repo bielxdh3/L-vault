@@ -1571,7 +1571,7 @@ mod tests {
 
         let hints: Vec<_> = harness
             .get_all_by_role(Role::Label)
-            .filter_map(|hint| hint.accesskit_node().label().map(str::to_owned))
+            .filter_map(|hint| hint.accesskit_node().label())
             .filter(|label| label == "Formato: AAAA-MM-DD")
             .collect();
         assert_eq!(hints.len(), 2, "each date field should state its format");
