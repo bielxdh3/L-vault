@@ -739,6 +739,12 @@ fn choice(
 // A labelled text filter; true when Enter was pressed in it.
 fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) -> bool {
     let label = ui.label(label);
+    let weak_text_color = ui.visuals().weak_text_color;
+    if !hint.is_empty() {
+        // Keep format hints at the theme's normal text contrast.
+        let text_color = ui.visuals().text_color();
+        ui.visuals_mut().weak_text_color = Some(text_color);
+    }
     let response = ui
         .add(
             egui::TextEdit::singleline(value)
@@ -746,6 +752,7 @@ fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) -> bool
                 .desired_width(160.0),
         )
         .labelled_by(label.id);
+    ui.visuals_mut().weak_text_color = weak_text_color;
     response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }
 
@@ -1580,7 +1587,9 @@ mod tests {
                 egui::Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], pixel[3])
             };
             for label in ["Data inicial", "Data final"] {
-                let rect = harness.get_by_role_and_label(Role::TextInput, label).rect();
+                let field = harness.get_by_role_and_label(Role::TextInput, label);
+                assert_eq!(field.accesskit_node().placeholder(), Some("AAAA-MM-DD"));
+                let rect = field.rect();
                 let left = rect.left().floor() as u32 + 6;
                 let right = rect.right().ceil() as u32;
                 let center_y = rect.center().y.floor() as u32;
