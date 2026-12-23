@@ -1527,11 +1527,12 @@ mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
         let old_first = "old-00. Vídeo · Data não identificada. . Sem data válida";
         let old_last = "old-19. Vídeo · Data não identificada. . Sem data válida";
-        let top = harness.get_by_role_and_label(Role::Label, old_first).rect().top();
+        let top = harness
+            .get_by_role_and_label(Role::Label, old_first)
+            .rect()
+            .top();
 
-        harness
-            .get_by_role_and_label(Role::Label, old_last)
-            .focus();
+        harness.get_by_role_and_label(Role::Label, old_last).focus();
         harness.run();
         let scrolled_top = harness
             .get_by_role_and_label(Role::Label, old_first)
@@ -1557,11 +1558,10 @@ mod tests {
             "new filter results should begin at the top: {filtered_first} vs {top}"
         );
 
-        let filtered_last = harness
-            .get_by_role_and_label(
-                Role::Label,
-                "filtered-19. Vídeo · Data não identificada. . Sem data válida",
-            );
+        let filtered_last = harness.get_by_role_and_label(
+            Role::Label,
+            "filtered-19. Vídeo · Data não identificada. . Sem data válida",
+        );
         filtered_last.focus();
         harness.run();
         let app = harness.state_mut();
