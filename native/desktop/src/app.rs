@@ -530,7 +530,9 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             ui.add_space(20.0);
             heading(ui, "Ainda não avaliado nesta versão");
             ui.add_space(8.0);
-            ui.label("Réplica, ensaio de restauração, agendador do Windows e clone de dados.");
+            // Focusable, or the keyboard never scrolls down to what is missing from the screen.
+            let missing = "Réplica, ensaio de restauração, agendador do Windows e clone de dados.";
+            focusable_row(ui, missing, missing, |_| {});
         });
 }
 
@@ -923,6 +925,30 @@ mod tests {
             last.rect().bottom() <= 620.0,
             "the focused row should be scrolled into view: {:?}",
             last.rect()
+        );
+    }
+
+    #[test]
+    fn keyboard_focus_reaches_what_the_health_screen_has_not_evaluated() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
+
+        // One stop past the last run, which the test above reaches with 14.
+        for _ in 0..15 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+
+        let note = harness.get_by_role_and_label(
+            Role::Label,
+            "Réplica, ensaio de restauração, agendador do Windows e clone de dados.",
+        );
+        assert!(note.is_focused(), "the note should be reachable by Tab");
+        assert!(
+            note.rect().bottom() <= 620.0,
+            "the focused note should be scrolled into view: {:?}",
+            note.rect()
         );
     }
 

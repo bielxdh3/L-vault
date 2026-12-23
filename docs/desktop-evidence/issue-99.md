@@ -16,7 +16,7 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - The loaded dashboard exposes metric labels, the recent-files heading, and synthetic filenames to the accessibility tree.
 - While a read is running, the loading message has the Status role and both actions that would start another read are disabled.
 - Tab walks all 25 recent files at 900×620, and the focused row is outlined and scrolled into view.
-- Health results are written as text ("OK" or "Atenção"), not signalled by color alone. The focused row's accessible name includes its result. Tab walks the checks, indicators and runs at 900×620 and scrolls the focused row into view.
+- Health results are written as text ("OK" or "Atenção"), not signalled by color alone. The focused row's accessible name includes its result. Tab walks the checks, indicators, runs and the not-yet-evaluated note at 900×620 and scrolls the focused row into view.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 
 ## Validation limits
