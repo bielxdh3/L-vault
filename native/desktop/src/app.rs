@@ -79,6 +79,7 @@ pub struct DesktopApp {
     // `None` with no timeline read pending means the catalog could not be read.
     timeline: Option<TimelineData>,
     timeline_read: Reader<TimelineData>,
+    timeline_invalidated: bool,
     timeline_reset_scroll: bool,
     // The filters in the form, and the ones last applied to the list.
     timeline_draft: TimelineQuery,
@@ -105,6 +106,7 @@ impl Default for DesktopApp {
             health_read: Reader::new("lvault-health-read"),
             timeline: None,
             timeline_read: Reader::new("lvault-timeline-read"),
+            timeline_invalidated: false,
             timeline_reset_scroll: false,
             timeline_draft: TimelineQuery::default(),
             timeline_query: TimelineQuery::default(),
@@ -270,6 +272,7 @@ impl DesktopApp {
 
     fn load_timeline(&mut self) {
         if let Some(root) = self.dashboard_root.clone() {
+            self.timeline_invalidated = false;
             let query = self.timeline_query.clone();
             self.timeline_read
                 .start(move || read_timeline(&root, &query));
@@ -335,7 +338,12 @@ impl DesktopApp {
         self.dashboard_root = Some(root.clone());
         self.health = None;
         self.timeline = None;
-        self.load_timeline();
+        self.timeline_invalidated = true;
+        if self.screen == Screen::Timeline {
+            self.load_timeline();
+        } else {
+            self.timeline_read.queued = None;
+        }
         let health_root = root.clone();
         self.health_read.start(move || read_health(&health_root));
         self.dashboard_read.start(move || read_dashboard(&root));
@@ -354,8 +362,10 @@ impl DesktopApp {
             self.health = result.ok();
         }
         if let Some(result) = self.timeline_read.poll(context) {
-            self.timeline_reset_scroll = result.is_ok();
-            self.timeline = result.ok();
+            if !self.timeline_invalidated {
+                self.timeline_reset_scroll = result.is_ok();
+                self.timeline = result.ok();
+            }
         }
     }
 
@@ -396,6 +406,11 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Timeline;
+            if self.timeline_invalidated
+                || (self.timeline.is_none() && !self.timeline_read.pending())
+            {
+                self.load_timeline();
+            }
         }
     }
 }
@@ -1675,6 +1690,119 @@ mod tests {
         app.load_root(PathBuf::from("C:/synthetic-other-vault"));
         assert_eq!(app.timeline_query, TimelineQuery::default());
         assert_eq!(app.timeline_draft, TimelineQuery::default());
+    }
+
+    #[test]
+    fn refreshing_a_vault_off_timeline_does_not_start_or_publish_a_timeline_read() {
+        let (release, held) = mpsc::channel::<()>();
+        let (queued_started, queued_starts) = mpsc::channel::<()>();
+        let mut app = DesktopApp::default();
+        app.timeline_read.start(move || {
+            let _ = held.recv();
+            Ok(repeated_timeline("old-vault"))
+        });
+        app.timeline_read.start(move || {
+            let _ = queued_started.send(());
+            Ok(repeated_timeline("superseded-vault"))
+        });
+        app.load_root_with(
+            PathBuf::from("C:/synthetic-new-vault"),
+            |_| Ok(DashboardData::default()),
+            |_| Ok(synthetic_health()),
+        );
+        let scheduled_offscreen_read = app.timeline_read.queued.is_some();
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        release
+            .send(())
+            .expect("release the old-vault timeline read");
+        step_until(&mut harness, |app| !app.timeline_read.pending());
+
+        assert!(
+            !scheduled_offscreen_read,
+            "refreshing a vault outside Timeline must cancel queued catalog reads"
+        );
+        assert!(queued_starts.try_recv().is_err());
+        assert_eq!(harness.state().timeline, None);
+    }
+
+    #[test]
+    fn opening_and_refreshing_timeline_schedule_the_latest_read() {
+        let root = PathBuf::from("C:/synthetic-vault");
+        let mut app = DesktopApp::default();
+        app.load_root_with(
+            root.clone(),
+            |_| Ok(DashboardData::default()),
+            |_| Ok(synthetic_health()),
+        );
+        let started_on_dashboard = app.timeline_read.pending();
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+        step_until(&mut harness, |app| !app.timeline_read.pending());
+
+        let (release, held) = mpsc::channel::<()>();
+        harness.state_mut().timeline_read.start(move || {
+            let _ = held.recv();
+            Ok(synthetic_timeline())
+        });
+        harness
+            .get_by_role_and_label(Role::Button, "Linha do tempo")
+            .click();
+        harness.run_steps(1);
+        let queued_on_open = harness.state().timeline_read.queued.is_some();
+        harness.state_mut().timeline_read.queued = None;
+
+        harness.state_mut().load_root_with(
+            root,
+            |_| Ok(DashboardData::default()),
+            |_| Ok(synthetic_health()),
+        );
+        let queued_on_timeline_refresh = harness.state().timeline_read.queued.is_some();
+
+        release
+            .send(())
+            .expect("release the in-flight timeline read");
+        step_until(&mut harness, |app| !app.timeline_read.pending());
+
+        assert!(
+            !started_on_dashboard,
+            "opening a vault on Dashboard must not read the timeline"
+        );
+        assert!(queued_on_open, "opening Timeline must request its catalog");
+        assert!(
+            queued_on_timeline_refresh,
+            "refreshing from Timeline must immediately request its catalog"
+        );
+    }
+
+    #[test]
+    fn opening_timeline_does_not_duplicate_a_current_in_flight_read() {
+        let (release, held) = mpsc::channel::<()>();
+        let mut app = DesktopApp {
+            dashboard_root: Some(PathBuf::from("C:/synthetic-vault")),
+            ..DesktopApp::default()
+        };
+        app.timeline_read.start(move || {
+            let _ = held.recv();
+            Ok(synthetic_timeline())
+        });
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        harness
+            .get_by_role_and_label(Role::Button, "Linha do tempo")
+            .click();
+        harness.run_steps(1);
+        let duplicated_request = harness.state().timeline_read.queued.is_some();
+        harness.state_mut().timeline_read.queued = None;
+
+        release.send(()).expect("release the current timeline read");
+        step_until(&mut harness, |app| {
+            !app.timeline_read.pending() && app.timeline.is_some()
+        });
+
+        assert!(
+            !duplicated_request,
+            "opening Timeline must reuse a current in-flight catalog read"
+        );
     }
 
     #[test]
