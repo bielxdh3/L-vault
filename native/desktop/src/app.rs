@@ -1566,15 +1566,65 @@ mod tests {
     }
 
     #[test]
-    fn date_filters_show_the_format_as_readable_helper_text() {
-        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
+    fn date_filter_hints_have_aa_contrast_in_light_and_dark_themes() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .with_theme(theme)
+                .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
+            harness.run();
 
-        let hints: Vec<_> = harness
-            .get_all_by_role(Role::Label)
-            .filter_map(|hint| hint.accesskit_node().label())
-            .filter(|label| label == "Formato: AAAA-MM-DD")
-            .collect();
-        assert_eq!(hints.len(), 2, "each date field should state its format");
+            let background = harness.ctx.style().visuals.text_edit_bg_color();
+            let mut colors = Vec::new();
+            for clipped in &harness.output().shapes {
+                hint_text_colors(&clipped.shape, &mut colors);
+            }
+            assert_eq!(
+                colors.len(),
+                2,
+                "both date fields should show their format hint"
+            );
+            for color in colors {
+                let ratio = text_contrast_ratio(color, background);
+                assert!(
+                    ratio >= 4.5,
+                    "date hint contrast is {ratio}:1 in {theme:?} theme"
+                );
+            }
+        }
+    }
+
+    fn hint_text_colors(shape: &egui::Shape, colors: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == "AAAA-MM-DD" => {
+                if let Some(section) = text.galley.job.sections.first() {
+                    colors.push(section.format.color);
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    hint_text_colors(shape, colors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text_contrast_ratio(first: egui::Color32, second: egui::Color32) -> f32 {
+        let luminance = |color: egui::Color32| {
+            let [red, green, blue, _] = color.to_srgba_unmultiplied();
+            let linear = |value: u8| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        };
+        let (first, second) = (luminance(first), luminance(second));
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
     }
 
     #[test]
