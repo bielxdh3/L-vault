@@ -214,6 +214,16 @@ fn an_index_without_a_location_column_is_still_readable() {
 }
 
 #[test]
+fn location_is_offered_only_when_some_record_has_one() {
+    let vault = Vault::new("blank-location");
+    vault.sql(
+        "INSERT INTO photo_items (filename, location) VALUES ('a.jpg', NULL), ('b.jpg', '  ')",
+    );
+
+    assert!(!vault.read(&TimelineQuery::default()).location_available);
+}
+
+#[test]
 fn a_missing_index_is_reported_instead_of_an_empty_timeline() {
     let root = std::env::temp_dir().join("lvault-timeline-absent");
 

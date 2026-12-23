@@ -94,10 +94,15 @@ pub fn read_timeline(root: &Path, query: &TimelineQuery) -> Result<TimelineData,
     let snapshot = connection
         .unchecked_transaction()
         .map_err(|_| DashboardError::IndexUnreadable)?;
-    let location_available = has_location_column(&snapshot)?;
+    let has_location = has_location_column(&snapshot)?;
     let mut candidates = read_emails(&snapshot)?;
-    candidates.extend(read_photos(&snapshot, location_available)?);
+    candidates.extend(read_photos(&snapshot, has_location)?);
     drop(snapshot);
+    // As the web page: the filter is offered only when some record has a location.
+    let location_available = candidates
+        .iter()
+        .filter_map(|entry| entry.location.as_deref())
+        .any(|location| !location.trim().is_empty());
 
     let has_emails = candidates.iter().any(|entry| entry.item.source == "gmail");
     let mut media_types = BTreeSet::new();
@@ -283,9 +288,9 @@ fn read_emails(connection: &Connection) -> Result<Vec<Candidate>, DashboardError
 
 fn read_photos(
     connection: &Connection,
-    location_available: bool,
+    has_location: bool,
 ) -> Result<Vec<Candidate>, DashboardError> {
-    let location = if location_available {
+    let location = if has_location {
         "CAST(location AS TEXT)"
     } else {
         "NULL"

@@ -245,17 +245,17 @@ impl DesktopApp {
 
         let mut request = timeline_filters(ui, &mut self.timeline_draft, data);
         ui.add_space(12.0);
+        // The pager stays drawn during a read, or the focused button would lose the keyboard.
+        if let Some(page) = timeline_pages(ui, data).filter(|_| !loading) {
+            request = Some(TimelineQuery {
+                page,
+                ..self.timeline_query.clone()
+            });
+        }
+        ui.add_space(12.0);
         if loading {
             loading_card(ui);
         } else {
-            let page = timeline_pages(ui, data);
-            if let Some(page) = page {
-                request = Some(TimelineQuery {
-                    page,
-                    ..self.timeline_query.clone()
-                });
-            }
-            ui.add_space(12.0);
             timeline_list(ui, data);
         }
 
@@ -1419,6 +1419,30 @@ mod tests {
             ),
             ("photos", "", 2)
         );
+    }
+
+    #[test]
+    fn timeline_paging_keeps_keyboard_focus_while_the_page_is_read() {
+        let mut harness =
+            Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
+        harness
+            .get_by_role_and_label(Role::Button, "Próxima página")
+            .focus();
+        harness.run();
+        let (release, held) = mpsc::channel::<()>();
+        harness.state_mut().timeline_read.start(move || {
+            let _ = held.recv();
+            Ok(synthetic_timeline())
+        });
+        harness.run_steps(3);
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Próxima página")
+                .is_focused()
+        );
+        harness.get_by_role_and_label(Role::Status, "Carregando dados do cofre…");
+        drop(release);
     }
 
     #[test]
