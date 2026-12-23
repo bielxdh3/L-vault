@@ -5,8 +5,14 @@ use std::time::Duration;
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
+use crate::health::{HealthData, read_health};
 
 const NAVIGATION_WIDTH: f32 = 224.0;
+
+type VaultRead = (
+    Result<DashboardData, DashboardError>,
+    Result<HealthData, DashboardError>,
+);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Screen {
@@ -18,7 +24,9 @@ pub struct DesktopApp {
     screen: Screen,
     dashboard_root: Option<PathBuf>,
     dashboard: DashboardState,
-    dashboard_receiver: Option<Receiver<Result<DashboardData, DashboardError>>>,
+    // `None` after a finished read means the health data could not be read.
+    health: Option<HealthData>,
+    dashboard_receiver: Option<Receiver<VaultRead>>,
     // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
     open_requested: bool,
 }
@@ -36,6 +44,7 @@ impl Default for DesktopApp {
             screen: Screen::Dashboard,
             dashboard_root: None,
             dashboard: DashboardState::NotLoaded,
+            health: None,
             dashboard_receiver: None,
             open_requested: false,
         }
@@ -80,30 +89,20 @@ impl DesktopApp {
         ui.add_space(28.0);
         match self.screen {
             Screen::Dashboard => self.dashboard_content(ui),
-            Screen::Health => {
-                heading(ui, "Saúde local");
-                ui.add_space(8.0);
-                ui.label("Integridade, recuperação e espaço disponível.");
-                ui.add_space(28.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    heading(ui, "Saúde do cofre ainda não está disponível");
-                    ui.add_space(6.0);
-                    ui.label("Os indicadores de saúde ainda não foram carregados nesta etapa.");
-                });
-            }
+            Screen::Health => self.health_content(ui),
         }
     }
 
-    fn dashboard_content(&mut self, ui: &mut egui::Ui) {
+    // Title and vault actions shared by both screens.
+    fn header(&mut self, ui: &mut egui::Ui, title: &'static str, subtitle: &str) {
         self.poll_dashboard(ui.ctx());
         let loading = matches!(self.dashboard, DashboardState::Loading);
 
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                heading(ui, "Visão geral");
+                heading(ui, title);
                 ui.add_space(8.0);
-                ui.label("Resumo local do cofre e das atividades recentes.");
+                ui.label(subtitle);
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -124,37 +123,51 @@ impl DesktopApp {
                 }
             });
         });
-
         ui.add_space(28.0);
+    }
+
+    fn health_content(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Saúde local",
+            "Integridade, recuperação e espaço disponível.",
+        );
+        match (&self.dashboard, &self.health) {
+            (DashboardState::Loading, _) => loading_card(ui),
+            (_, Some(health)) => render_health(ui, health),
+            (DashboardState::NotLoaded, None) => message_card(
+                ui,
+                "Nenhum cofre aberto",
+                "Abra um cofre para ver os indicadores de saúde.",
+            ),
+            (_, None) => message_card(
+                ui,
+                "Saúde do cofre indisponível",
+                "Não foi possível ler os registros de saúde do índice local.",
+            ),
+        }
+    }
+
+    fn dashboard_content(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Visão geral",
+            "Resumo local do cofre e das atividades recentes.",
+        );
         match &self.dashboard {
             DashboardState::NotLoaded => {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    heading(ui, "Nenhum cofre aberto");
-                    ui.add_space(6.0);
-                    ui.label("Nenhum dado de cofre está carregado.");
-                });
+                message_card(
+                    ui,
+                    "Nenhum cofre aberto",
+                    "Nenhum dado de cofre está carregado.",
+                );
             }
-            DashboardState::Loading => {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let response = ui.label("Carregando dados do cofre…");
-                    response.widget_info(|| {
-                        WidgetInfo::labeled(Role::Status, true, "Carregando dados do cofre…")
-                    });
-                    ui.spinner();
-                });
-            }
-            DashboardState::Unavailable => {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    heading(ui, "Dados do cofre indisponíveis");
-                    ui.add_space(6.0);
-                    ui.label(
-                        "Não foi possível ler o índice local. Verifique se a pasta selecionada contém um cofre L-Vault acessível.",
-                    );
-                });
-            }
+            DashboardState::Loading => loading_card(ui),
+            DashboardState::Unavailable => message_card(
+                ui,
+                "Dados do cofre indisponíveis",
+                "Não foi possível ler o índice local. Verifique se a pasta selecionada contém um cofre L-Vault acessível.",
+            ),
             DashboardState::Loaded(data) => render_dashboard_data(ui, data),
         }
     }
@@ -179,12 +192,13 @@ impl DesktopApp {
         let (sender, receiver) = mpsc::channel();
         self.dashboard_root = Some(root.clone());
         self.dashboard = DashboardState::Loading;
+        self.health = None;
         self.dashboard_receiver = Some(receiver);
 
         let started = std::thread::Builder::new()
             .name("lvault-dashboard-read".to_owned())
             .spawn(move || {
-                let _ = sender.send(read_dashboard(&root));
+                let _ = sender.send((read_dashboard(&root), read_health(&root)));
             });
         if started.is_err() {
             self.dashboard_receiver = None;
@@ -195,11 +209,13 @@ impl DesktopApp {
     fn poll_dashboard(&mut self, context: &egui::Context) {
         let result = self.dashboard_receiver.as_ref().map(Receiver::try_recv);
         match result {
-            Some(Ok(Ok(data))) => {
+            Some(Ok((dashboard, health))) => {
                 self.dashboard_receiver = None;
-                self.dashboard = DashboardState::Loaded(data);
+                self.health = health.ok();
+                self.dashboard =
+                    dashboard.map_or(DashboardState::Unavailable, DashboardState::Loaded);
             }
-            Some(Ok(Err(_))) | Some(Err(TryRecvError::Disconnected)) => {
+            Some(Err(TryRecvError::Disconnected)) => {
                 self.dashboard_receiver = None;
                 self.dashboard = DashboardState::Unavailable;
             }
@@ -294,33 +310,132 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
         .max_height(ui.available_height())
         .show(ui, |ui| {
             for file in &data.recent_files {
-                let row = egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        // Focusable, so the keyboard can walk and scroll the list.
-                        let name = ui.add(
-                            egui::Label::new(egui::RichText::new(&file.name).strong())
-                                .sense(egui::Sense::focusable_noninteractive()),
-                        );
-                        ui.label(format!("{} · {}", file.source, file.media_type));
-                        ui.label(format!("{:.2} MiB", file.size_bytes as f64 / 1_048_576.0));
-                        ui.label(if file.exists { "No disco" } else { "Ausente" });
-                        name
-                    })
-                    .inner
+                focusable_row(ui, &file.name, |ui| {
+                    ui.label(format!("{} · {}", file.source, file.media_type));
+                    ui.label(format!("{:.2} MiB", file.size_bytes as f64 / 1_048_576.0));
+                    ui.label(if file.exists { "No disco" } else { "Ausente" });
                 });
-                if row.inner.gained_focus() {
-                    row.response.scroll_to_me(None);
-                }
-                if row.inner.has_focus() {
-                    ui.painter().rect_stroke(
-                        row.response.rect,
-                        ui.visuals().widgets.noninteractive.corner_radius,
-                        ui.visuals().selection.stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                ui.add_space(4.0);
             }
+        });
+}
+
+// A list row whose title takes focus, so the keyboard can walk and scroll the list.
+fn focusable_row(ui: &mut egui::Ui, title: &str, details: impl FnOnce(&mut egui::Ui)) {
+    let row = egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            let title = ui.add(
+                egui::Label::new(egui::RichText::new(title).strong())
+                    .sense(egui::Sense::focusable_noninteractive()),
+            );
+            details(ui);
+            title
+        })
+        .inner
+    });
+    if row.inner.gained_focus() {
+        row.response.scroll_to_me(None);
+    }
+    if row.inner.has_focus() {
+        ui.painter().rect_stroke(
+            row.response.rect,
+            ui.visuals().widgets.noninteractive.corner_radius,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.add_space(4.0);
+}
+
+fn message_card(ui: &mut egui::Ui, title: &'static str, message: &str) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        heading(ui, title);
+        ui.add_space(6.0);
+        ui.label(message);
+    });
+}
+
+fn loading_card(ui: &mut egui::Ui) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let response = ui.label("Carregando dados do cofre…");
+        response
+            .widget_info(|| WidgetInfo::labeled(Role::Status, true, "Carregando dados do cofre…"));
+        ui.spinner();
+    });
+}
+
+fn render_health(ui: &mut egui::Ui, health: &HealthData) {
+    let checks = health.checks();
+    let pending = checks.iter().filter(|check| !check.ok).count();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Replica, restore drill, scheduler and clone are not read yet, so never say "healthy".
+            if pending == 0 {
+                heading(ui, "Avaliação parcial: verificações em dia");
+            } else {
+                heading(ui, "Atenção necessária");
+                ui.label(format!("{pending} verificação(ões) pedem atenção."));
+            }
+            ui.add_space(12.0);
+            for check in &checks {
+                focusable_row(ui, check.name, |ui| {
+                    ui.label(if check.ok { "OK" } else { "Atenção" });
+                    ui.label(&check.detail);
+                });
+            }
+
+            ui.add_space(20.0);
+            heading(ui, "Indicadores");
+            ui.add_space(8.0);
+            for (name, value) in [
+                (
+                    "Arquivos no índice",
+                    format!(
+                        "{} · {:.2} GiB",
+                        health.indexed_files,
+                        health.indexed_bytes as f64 / 1_073_741_824.0
+                    ),
+                ),
+                (
+                    "Grupos duplicados",
+                    format!(
+                        "{} · {:.2} MiB estimados",
+                        health.duplicate_groups,
+                        health.duplicate_bytes as f64 / 1_048_576.0
+                    ),
+                ),
+                (
+                    "Erros de importação (7 dias)",
+                    health.import_errors.to_string(),
+                ),
+                ("Execuções interrompidas", health.stale_runs.to_string()),
+            ] {
+                focusable_row(ui, name, |ui| {
+                    ui.label(value);
+                });
+            }
+
+            ui.add_space(20.0);
+            heading(ui, "Execuções registradas");
+            ui.add_space(8.0);
+            if health.runs.is_empty() {
+                ui.label("Nenhuma execução registrada.");
+            }
+            for run in &health.runs {
+                focusable_row(ui, run.label, |ui| {
+                    ui.label(format!("{} · {}", run.source, run.mode));
+                    ui.label(&run.status);
+                    ui.label(&run.started_at);
+                });
+            }
+
+            ui.add_space(20.0);
+            heading(ui, "Ainda não avaliado nesta versão");
+            ui.add_space(8.0);
+            ui.label("Réplica, ensaio de restauração, agendador do Windows e clone de dados.");
         });
 }
 
@@ -493,14 +608,99 @@ mod tests {
         let image = harness.render().expect("render the loaded dashboard");
         assert_eq!(image.dimensions(), (1280, 800));
 
-        if std::env::var_os("LV_DESKTOP_CAPTURE").is_some() {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../docs/desktop-evidence/issue-99/dashboard-dark-1280x800.png");
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).expect("create screenshot evidence folder");
-            }
+        if let Some(path) = evidence_path("dashboard-dark-1280x800.png") {
             image.save(path).expect("save desktop screenshot evidence");
         }
+    }
+
+    fn synthetic_health() -> HealthData {
+        HealthData {
+            free_bytes: Some(120 * 1_073_741_824),
+            minimum_free_gb: Some(20.0),
+            indexed_files: 10,
+            indexed_bytes: 1_073_741_824,
+            missing_files: 1,
+            daily_backup: crate::health::Evidence::Current,
+            full_verification: crate::health::Evidence::Stale,
+            temp_files: Some(0),
+            runs: vec![crate::health::Run {
+                label: "Última execução",
+                source: "localvault".to_owned(),
+                mode: "daily_backup".to_owned(),
+                status: "ok".to_owned(),
+                started_at: "2026-01-02T03:04:05+00:00".to_owned(),
+            }],
+            ..HealthData::default()
+        }
+    }
+
+    fn health_app() -> DesktopApp {
+        DesktopApp {
+            screen: Screen::Health,
+            health: Some(synthetic_health()),
+            ..DesktopApp::default()
+        }
+    }
+
+    #[test]
+    fn health_screen_exposes_checks_and_never_claims_full_health() {
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
+
+        harness.get_by_role_and_label(Role::Heading, "Atenção necessária");
+        harness.get_by_role_and_label(Role::Label, "2 verificação(ões) pedem atenção.");
+        harness.get_by_role_and_label(Role::Label, "Espaço livre");
+        harness.get_by_role_and_label(Role::Label, "Verificação completa");
+        harness.get_by_role_and_label(Role::Heading, "Ainda não avaliado nesta versão");
+    }
+
+    #[test]
+    fn keyboard_focus_scrolls_the_health_list_to_the_last_run() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
+
+        // Two navigation buttons, the open action, six checks, four indicators and one run.
+        for _ in 0..14 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+
+        let last = harness.get_by_role_and_label(Role::Label, "Última execução");
+        assert!(last.is_focused(), "the run row should be reachable by Tab");
+        assert!(
+            last.rect().bottom() <= 620.0,
+            "the focused row should be scrolled into view: {:?}",
+            last.rect()
+        );
+    }
+
+    #[test]
+    fn health_screen_has_a_1280_pixel_render() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_theme(egui::Theme::Dark)
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| {
+                    egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                },
+                health_app(),
+            );
+        harness.run();
+
+        let image = harness.render().expect("render the health screen");
+        assert_eq!(image.dimensions(), (1280, 800));
+        if let Some(path) = evidence_path("health-dark-1280x800.png") {
+            image.save(path).expect("save desktop screenshot evidence");
+        }
+    }
+
+    // Where CI asks the render tests to leave their screenshots.
+    fn evidence_path(name: &str) -> Option<PathBuf> {
+        std::env::var_os("LV_DESKTOP_CAPTURE")?;
+        let folder =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/desktop-evidence/issue-99");
+        std::fs::create_dir_all(&folder).expect("create screenshot evidence folder");
+        Some(folder.join(name))
     }
 
     #[test]
