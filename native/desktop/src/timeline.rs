@@ -70,7 +70,7 @@ pub struct Timestamp {
     /// A time of day with a time zone, not only a date.
     pub has_time: bool,
     // Microseconds since 1970 in UTC; a date alone counts as its first instant.
-    instant: i64,
+    pub(crate) instant: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

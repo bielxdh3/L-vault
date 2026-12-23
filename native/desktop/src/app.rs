@@ -1295,17 +1295,44 @@ mod tests {
             timestamp: None,
             copies: Vec::new(),
         };
+        let dated = |value: &str, field, source, confidence, has_time| {
+            Some(crate::timeline::Timestamp {
+                value: value.to_owned(),
+                field,
+                source,
+                confidence,
+                has_time,
+                instant: 0,
+            })
+        };
         TimelineData {
             items: vec![
                 TimelineItem {
+                    timestamp: dated(
+                        "2026-01-02",
+                        "google_metadata_date",
+                        "google_metadata",
+                        Confidence::High,
+                        false,
+                    ),
                     copies: vec!["synthetic-copy.jpg".to_owned()],
                     ..event("synthetic-photo.jpg", "photo", "")
                 },
-                event(
-                    "Mensagem sintética",
-                    "email",
-                    "Remetente <remetente@example.invalid>",
-                ),
+                TimelineItem {
+                    timestamp: dated(
+                        "2026-01-03T10:15:00-03:00",
+                        "message_date",
+                        "email_date_header",
+                        Confidence::Medium,
+                        true,
+                    ),
+                    ..event(
+                        "Mensagem sintética",
+                        "email",
+                        "Remetente <remetente@example.invalid>",
+                    )
+                },
+                event("synthetic-undated.mp4", "video", ""),
             ],
             total: 22,
             page: 1,
@@ -1336,13 +1363,20 @@ mod tests {
         ] {
             harness.get_by_role_and_label(Role::TextInput, label);
         }
-        harness.get_by_role_and_label(Role::Heading, "Data não identificada");
+        for day in ["2026-01-02", "2026-01-03", "Data não identificada"] {
+            harness.get_by_role_and_label(Role::Heading, day);
+        }
         harness.get_by_role_and_label(
             Role::Label,
-            "synthetic-photo.jpg. Foto · Data não identificada. . Sem data válida",
+            "synthetic-photo.jpg. Foto · 2026-01-02. . Campo da data: google_metadata_date · \
+             Origem: google_metadata · Confiança: alta · Precisão: data",
+        );
+        harness.get_by_role_and_label(
+            Role::Label,
+            "synthetic-undated.mp4. Vídeo · Data não identificada. . Sem data válida",
         );
         harness.get_by_label("Outras cópias arquivadas (1)");
-        harness.get_by_role_and_label(Role::Label, "Itens 1-2 de 22");
+        harness.get_by_role_and_label(Role::Label, "Itens 1-3 de 22");
     }
 
     #[test]
@@ -1417,7 +1451,7 @@ mod tests {
     fn keyboard_focus_walks_a_timeline_page_inside_the_minimum_window() {
         let mut app = timeline_app();
         let data = app.timeline.as_mut().expect("synthetic timeline");
-        let event = data.items[1].clone();
+        let event = data.items[2].clone();
         data.items = (0..PAGE_SIZE)
             .map(|index| TimelineItem {
                 title: format!("synthetic-{index:02}"),
@@ -1437,24 +1471,21 @@ mod tests {
                 },
                 app,
             );
-        let last = format!(
-            "synthetic-19. E-mail · Data não identificada. {}. Sem data válida",
-            event.summary
-        );
+        let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
 
         // Navigation, header actions, filters and paging come first.
         for _ in 0..40 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             if harness
-                .get_by_role_and_label(Role::Label, &last)
+                .get_by_role_and_label(Role::Label, last)
                 .is_focused()
             {
                 break;
             }
         }
 
-        let row = harness.get_by_role_and_label(Role::Label, &last);
+        let row = harness.get_by_role_and_label(Role::Label, last);
         assert!(
             row.is_focused(),
             "the last event should be reachable by Tab"
