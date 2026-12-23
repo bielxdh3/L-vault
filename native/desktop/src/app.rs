@@ -1574,7 +1574,7 @@ mod tests {
                 .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
             harness.run();
 
-            let background = harness.ctx.style().visuals.text_edit_bg_color();
+            let background = harness.ctx.style_of(theme).visuals.text_edit_bg_color();
             let mut colors = Vec::new();
             for clipped in &harness.output().shapes {
                 hint_text_colors(&clipped.shape, &mut colors);
