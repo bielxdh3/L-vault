@@ -454,7 +454,7 @@ fn add_people(header: &str, people: &mut Vec<String>) {
                     }
                 }
                 let display_name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-                for part in [&display_name, &address] {
+                for part in [&name, &display_name, &address] {
                     let part = casefold(part.trim());
                     if !part.is_empty() && !people.contains(&part) {
                         people.push(part);

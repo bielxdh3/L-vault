@@ -170,6 +170,13 @@ def test_timeline_person_filter_matches_email_address_without_exposing_archive_p
         assert "Alice note" not in exact.text
         assert "Bob note" not in exact.text
 
+    collapsed_local_part = client.get(
+        "/timeline",
+        params={"source": "gmail", "person": '"first last"@example.invalid'},
+    )
+    assert collapsed_local_part.status_code == 200
+    assert "Quoted local note" not in collapsed_local_part.text
+
 
 def test_timeline_person_filter_discards_comments_and_address_whitespace(tmp_path: Path):
     client, p = _client(tmp_path)
@@ -207,6 +214,7 @@ def test_timeline_person_filter_matches_original_and_collapsed_display_name_whit
 
     for person, title in [
         ("Alice  Smith", "Collapsed display name"),
+        ("alice  smith", "Collapsed display name"),
         ("Alice Smith", "Collapsed display name"),
         ("Bob\t Smith", "Tab display name"),
         ("Bob Smith", "Tab display name"),

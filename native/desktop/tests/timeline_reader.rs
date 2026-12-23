@@ -263,6 +263,12 @@ fn person_filter_preserves_quoted_local_part_syntax() {
         };
         assert_eq!(vault.titles(query), ["Quoted local note"], "{address}");
     }
+
+    let collapsed_local_part = TimelineQuery {
+        person: "\"first last\"@example.invalid".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert!(vault.titles(collapsed_local_part).is_empty());
 }
 
 #[test]
@@ -286,6 +292,14 @@ fn person_filter_matches_original_and_collapsed_display_name_whitespace() {
         ..TimelineQuery::default()
     };
     assert_eq!(vault.titles(original_spaces), ["Collapsed display name"]);
+    let lowercase_original_spaces = TimelineQuery {
+        person: "alice  smith".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(
+        vault.titles(lowercase_original_spaces),
+        ["Collapsed display name"]
+    );
 
     let tab = TimelineQuery {
         person: "Bob Smith".to_owned(),
