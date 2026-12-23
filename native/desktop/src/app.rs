@@ -817,7 +817,7 @@ fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
         let mut shown_day: Option<Option<String>> = None;
         for (index, item) in data.items.iter().enumerate() {
             let day = item.timestamp.as_ref().map(|time| time.utc_day());
-            if shown_day != Some(day) {
+            if shown_day.as_ref() != Some(&day) {
                 ui.add_space(8.0);
                 let text = day.as_deref().unwrap_or("Data não identificada");
                 let response = ui.heading(text);
@@ -1454,8 +1454,15 @@ mod tests {
                 event("UTC first", original_dates[0].1, 1_767_310_200_000_000),
                 event("UTC second", original_dates[1].1, 1_767_312_900_000_000),
                 event("Offset third", original_dates[2].1, 1_767_315_600_000_000),
+                TimelineItem {
+                    source: "gmail".to_owned(),
+                    identity: "Undated".to_owned(),
+                    media_type: "email".to_owned(),
+                    title: "Undated".to_owned(),
+                    ..TimelineItem::default()
+                },
             ],
-            total: 3,
+            total: 4,
             page: 1,
             ..TimelineData::default()
         });
@@ -1467,6 +1474,7 @@ mod tests {
             .filter(|label| label.starts_with("2026-"))
             .collect();
         assert_eq!(day_headings, ["2026-01-01", "2026-01-02"]);
+        harness.get_by_role_and_label(Role::Heading, "Data não identificada");
         for (title, value) in original_dates {
             harness.get_by_role_and_label(
                 Role::Label,
