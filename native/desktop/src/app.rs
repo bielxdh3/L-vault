@@ -1322,37 +1322,29 @@ mod tests {
             timestamp: None,
             copies: Vec::new(),
         };
-        let dated = |value: &str, field, source, confidence, has_time| {
-            Some(crate::timeline::Timestamp {
-                value: value.to_owned(),
-                field,
-                source,
-                confidence,
-                has_time,
-                instant: 0,
-            })
+        let dated = |value: &str, field, source, confidence| {
+            crate::timeline::evidence(value.to_owned(), field, source, confidence)
+                .expect("synthetic timestamp should parse")
         };
         TimelineData {
             items: vec![
                 TimelineItem {
-                    timestamp: dated(
+                    timestamp: Some(dated(
                         "2026-01-02",
                         "google_metadata_date",
                         "google_metadata",
                         Confidence::High,
-                        false,
-                    ),
+                    )),
                     copies: vec!["synthetic-copy.jpg".to_owned()],
                     ..event("synthetic-photo.jpg", "photo", "")
                 },
                 TimelineItem {
-                    timestamp: dated(
+                    timestamp: Some(dated(
                         "2026-01-03T10:15:00-03:00",
                         "message_date",
                         "email_date_header",
                         Confidence::Medium,
-                        true,
-                    ),
+                    )),
                     ..event(
                         "Mensagem sintética",
                         "email",

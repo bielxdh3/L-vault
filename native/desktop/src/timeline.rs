@@ -489,7 +489,7 @@ fn exif_day(value: &str) -> Option<String> {
     (time.len() == 8 && parse_clock(time).is_some()).then_some(date)
 }
 
-fn evidence(
+pub(crate) fn evidence(
     value: String,
     field: &'static str,
     source: &'static str,
