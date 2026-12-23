@@ -1574,39 +1574,29 @@ mod tests {
                 .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
             harness.run();
 
-            let background = harness.ctx.style_of(theme).visuals.text_edit_bg_color();
-            let mut colors = Vec::new();
-            for clipped in &harness.output().shapes {
-                hint_text_colors(&clipped.shape, &mut colors);
-            }
-            assert_eq!(
-                colors.len(),
-                2,
-                "both date fields should show their format hint"
-            );
-            for color in colors {
-                let ratio = text_contrast_ratio(color, background);
+            let image = harness.render().expect("render the date fields");
+            let color_at = |x, y| {
+                let pixel = image.get_pixel(x, y);
+                egui::Color32::from_rgba_unmultiplied(pixel[0], pixel[1], pixel[2], pixel[3])
+            };
+            for label in ["Data inicial", "Data final"] {
+                let rect = harness.get_by_role_and_label(Role::TextInput, label).rect();
+                let left = rect.left().floor() as u32 + 6;
+                let right = rect.right().ceil() as u32;
+                let center_y = rect.center().y.floor() as u32;
+                let background = color_at(right - 8, center_y);
+                let ratio = (center_y.saturating_sub(4)..(center_y + 5).min(image.height()))
+                    .map(|y| {
+                        (left..(left + 120).min(right - 8))
+                            .map(|x| text_contrast_ratio(color_at(x, y), background))
+                            .fold(1.0_f32, f32::max)
+                    })
+                    .fold(1.0_f32, f32::max);
                 assert!(
                     ratio >= 4.5,
-                    "date hint contrast is {ratio}:1 in {theme:?} theme"
+                    "{label} hint contrast is {ratio}:1 in {theme:?} theme"
                 );
             }
-        }
-    }
-
-    fn hint_text_colors(shape: &egui::Shape, colors: &mut Vec<egui::Color32>) {
-        match shape {
-            egui::Shape::Text(text) if text.galley.text() == "AAAA-MM-DD" => {
-                if let Some(section) = text.galley.job.sections.first() {
-                    colors.push(section.format.color);
-                }
-            }
-            egui::Shape::Vec(shapes) => {
-                for shape in shapes {
-                    hint_text_colors(shape, colors);
-                }
-            }
-            _ => {}
         }
     }
 
