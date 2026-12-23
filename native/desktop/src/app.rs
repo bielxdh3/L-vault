@@ -10,6 +10,52 @@ use crate::health::{HealthData, read_health};
 const NAVIGATION_WIDTH: f32 = 224.0;
 
 type Read<T> = Receiver<Result<T, DashboardError>>;
+type Job<T> = Box<dyn FnOnce() -> Result<T, DashboardError> + Send>;
+
+// At most one read of a kind runs at a time, so refreshing never piles up threads. A request made
+// meanwhile waits for it, replacing any older request, and the superseded result is dropped.
+struct Reader<T> {
+    name: &'static str,
+    receiver: Option<Read<T>>,
+    queued: Option<Job<T>>,
+}
+
+impl<T: Send + 'static> Reader<T> {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            receiver: None,
+            queued: None,
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    fn start(&mut self, job: impl FnOnce() -> Result<T, DashboardError> + Send + 'static) {
+        if self.pending() {
+            self.queued = Some(Box::new(job));
+        } else {
+            self.receiver = spawn_read(self.name, job);
+        }
+    }
+
+    // The result of the latest request, once it has finished.
+    fn poll(&mut self, context: &egui::Context) -> Option<Result<T, DashboardError>> {
+        let result = poll_read(&mut self.receiver, context)?;
+        let Some(job) = self.queued.take() else {
+            return Some(result);
+        };
+        self.start(job);
+        if self.pending() {
+            context.request_repaint();
+            None
+        } else {
+            Some(Err(DashboardError::IndexUnreadable))
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Screen {
@@ -24,8 +70,8 @@ pub struct DesktopApp {
     // `None` with no health read pending means the health data could not be read.
     health: Option<HealthData>,
     // Each read publishes on its own, so a slow one does not hold the other screen back.
-    dashboard_receiver: Option<Read<DashboardData>>,
-    health_receiver: Option<Read<HealthData>>,
+    dashboard_read: Reader<DashboardData>,
+    health_read: Reader<HealthData>,
     // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
     open_requested: bool,
 }
@@ -44,8 +90,8 @@ impl Default for DesktopApp {
             dashboard_root: None,
             dashboard: DashboardState::NotLoaded,
             health: None,
-            dashboard_receiver: None,
-            health_receiver: None,
+            dashboard_read: Reader::new("lvault-dashboard-read"),
+            health_read: Reader::new("lvault-health-read"),
             open_requested: false,
         }
     }
@@ -99,7 +145,7 @@ impl DesktopApp {
         // Each screen waits only for the read it shows.
         let loading = match self.screen {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
-            Screen::Health => self.health_receiver.is_some(),
+            Screen::Health => self.health_read.pending(),
         };
 
         ui.horizontal_top(|ui| {
@@ -136,7 +182,7 @@ impl DesktopApp {
             "Saúde local",
             "Integridade, recuperação e espaço disponível.",
         );
-        if self.health_receiver.is_some() {
+        if self.health_read.pending() {
             loading_card(ui);
             return;
         }
@@ -196,22 +242,22 @@ impl DesktopApp {
     }
 
     fn load_root(&mut self, root: PathBuf) {
-        self.load_root_with(root, read_health);
+        self.load_root_with(root, read_dashboard, read_health);
     }
 
-    // The tests pass their own health read, to hold it while the Dashboard finishes.
+    // The tests pass their own reads, to hold one while asking for another.
     fn load_root_with(
         &mut self,
         root: PathBuf,
+        read_dashboard: impl FnOnce(&Path) -> Result<DashboardData, DashboardError> + Send + 'static,
         read_health: impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static,
     ) {
         self.dashboard_root = Some(root.clone());
         self.health = None;
         let health_root = root.clone();
-        self.health_receiver = spawn_read("lvault-health-read", move || read_health(&health_root));
-        self.dashboard_receiver =
-            spawn_read("lvault-dashboard-read", move || read_dashboard(&root));
-        self.dashboard = if self.dashboard_receiver.is_some() {
+        self.health_read.start(move || read_health(&health_root));
+        self.dashboard_read.start(move || read_dashboard(&root));
+        self.dashboard = if self.dashboard_read.pending() {
             DashboardState::Loading
         } else {
             DashboardState::Unavailable
@@ -219,10 +265,10 @@ impl DesktopApp {
     }
 
     fn poll_reads(&mut self, context: &egui::Context) {
-        if let Some(result) = poll_read(&mut self.dashboard_receiver, context) {
+        if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard = result.map_or(DashboardState::Unavailable, DashboardState::Loaded);
         }
-        if let Some(result) = poll_read(&mut self.health_receiver, context) {
+        if let Some(result) = self.health_read.poll(context) {
             self.health = result.ok();
         }
     }
@@ -575,10 +621,14 @@ mod tests {
     fn dashboard_is_published_while_the_health_read_is_still_running() {
         let (release, held) = mpsc::channel::<()>();
         let mut app = DesktopApp::default();
-        app.load_root_with(PathBuf::from("C:/synthetic-missing-vault"), move |_| {
-            let _ = held.recv();
-            Ok(synthetic_health())
-        });
+        app.load_root_with(
+            PathBuf::from("C:/synthetic-missing-vault"),
+            read_dashboard,
+            move |_| {
+                let _ = held.recv();
+                Ok(synthetic_health())
+            },
+        );
         let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
         step_until(&mut harness, |app| {
@@ -605,6 +655,89 @@ mod tests {
         step_until(&mut harness, |app| app.health.is_some());
         harness.step();
         harness.get_by_role_and_label(Role::Heading, "Atenção necessária");
+    }
+
+    #[test]
+    fn refreshing_never_overlaps_health_reads_and_publishes_only_the_latest() {
+        let (release, held) = mpsc::channel::<()>();
+        let (started, starts) = mpsc::channel::<u64>();
+        let health_read = |request: u64, held: Option<mpsc::Receiver<()>>| {
+            let started = started.clone();
+            move |_: &Path| {
+                let _ = started.send(request);
+                if let Some(held) = held {
+                    let _ = held.recv();
+                }
+                Ok(HealthData {
+                    indexed_files: request,
+                    ..synthetic_health()
+                })
+            }
+        };
+        let root = PathBuf::from("C:/synthetic-missing-vault");
+        let mut app = DesktopApp::default();
+        app.load_root_with(root.clone(), read_dashboard, health_read(1, Some(held)));
+        assert_eq!(starts.recv_timeout(Duration::from_secs(5)), Ok(1));
+        app.load_root_with(root.clone(), read_dashboard, health_read(2, None));
+        app.load_root_with(root, read_dashboard, health_read(3, None));
+        assert!(
+            starts.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second health read started while the first was running"
+        );
+
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+        release.send(()).expect("release the first health read");
+        step_until(&mut harness, |app| app.health.is_some());
+
+        let published = harness
+            .state()
+            .health
+            .as_ref()
+            .map(|data| data.indexed_files);
+        assert_eq!(published, Some(3));
+        assert_eq!(starts.try_iter().collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn refreshing_from_health_never_overlaps_dashboard_reads() {
+        let (release, held) = mpsc::channel::<()>();
+        let (started, starts) = mpsc::channel::<u64>();
+        let dashboard_read = |request: u64, held: Option<mpsc::Receiver<()>>| {
+            let started = started.clone();
+            move |_: &Path| {
+                let _ = started.send(request);
+                if let Some(held) = held {
+                    let _ = held.recv();
+                }
+                Ok(DashboardData {
+                    stats: crate::dashboard::DashboardStats {
+                        emails: request,
+                        ..Default::default()
+                    },
+                    ..DashboardData::default()
+                })
+            }
+        };
+        let root = PathBuf::from("C:/synthetic-missing-vault");
+        let mut app = DesktopApp::default();
+        app.load_root_with(root.clone(), dashboard_read(1, Some(held)), read_health);
+        assert_eq!(starts.recv_timeout(Duration::from_secs(5)), Ok(1));
+        app.load_root_with(root, dashboard_read(2, None), read_health);
+        assert!(
+            starts.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second Dashboard read started while the first was running"
+        );
+
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+        release.send(()).expect("release the first Dashboard read");
+        step_until(&mut harness, |app| {
+            !matches!(app.dashboard, DashboardState::Loading)
+        });
+
+        assert!(matches!(
+            &harness.state().dashboard,
+            DashboardState::Loaded(data) if data.stats.emails == 2
+        ));
     }
 
     // Background reads finish on their own time; the spinner keeps `run` from settling.
