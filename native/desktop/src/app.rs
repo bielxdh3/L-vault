@@ -1567,8 +1567,7 @@ mod tests {
 
     #[test]
     fn date_filters_show_the_format_as_readable_helper_text() {
-        let harness =
-            Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
 
         let hints: Vec<_> = harness
             .get_all_by_role(Role::Label)
