@@ -223,18 +223,32 @@ fn free_space_uses_the_configured_minimum_and_fails_closed() {
     let health = read_health(root.path()).expect("read synthetic health");
     assert_eq!(health.minimum_free_gb, Some(20.0));
 
-    for (config, expected) in [
-        ("safety:\n  minimum_free_gb: 1000000000\n", Some(1e9)),
+    for (config, expected, enough) in [
+        ("safety:\n  minimum_free_gb: 1000000000\n", Some(1e9), false),
+        ("safety: {minimum_free_gb: 1000000000}\n", Some(1e9), false),
+        ("safety: {minimum_free_gb: 0}\n", Some(0.0), true),
+        (
+            "safety:\n  minimum_free_gb: '0.5'  # GiB\n",
+            Some(0.5),
+            true,
+        ),
         (
             "viewer:\n  port: 1\nsafety:\n  hash_algorithm: sha256\n",
             Some(20.0),
+            true,
         ),
-        ("safety: {minimum_free_gb: 5}\n", None),
+        ("# only a comment\n", Some(20.0), true),
+        ("safety: [\n", None, false),
+        ("safety:\n  minimum_free_gb: many\n", None, false),
+        ("safety:\n", None, false),
     ] {
         write(root.path(), "config/config.yaml", config);
         let health = read_health(root.path()).expect("read synthetic health");
         assert_eq!(health.minimum_free_gb, expected, "{config}");
-        assert!(expected == Some(20.0) || !check(&health, "Espaço livre"));
+        // The default of 20 GiB depends on the disk running the test.
+        if expected != Some(20.0) {
+            assert_eq!(check(&health, "Espaço livre"), enough, "{config}");
+        }
     }
 }
 

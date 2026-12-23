@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _};
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::dashboard::{DashboardError, ManagedRoots, open_index, read_file_sizes};
 
@@ -363,31 +364,33 @@ fn temp_files(root: &Path) -> Option<u64> {
     Some(total)
 }
 
-// Reads `safety.minimum_free_gb` in the block style the product writes. Any other spelling is
-// reported as unreadable instead of silently applying the default.
+// Reads `safety.minimum_free_gb` from any YAML spelling the product accepts. What cannot be
+// understood is reported as unreadable instead of silently applying the default.
 fn minimum_free_gb(root: &Path) -> Option<f64> {
+    let default = Some(DEFAULT_MINIMUM_FREE_GB);
     if !root.join("config/config.yaml").exists() {
-        return Some(DEFAULT_MINIMUM_FREE_GB);
+        return default;
     }
     let text = std::fs::read_to_string(contained(root, "config/config.yaml")?).ok()?;
-    let lines = text
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(|line| line.split('#').next().unwrap_or("").trim_end())
-        .filter(|line| !line.is_empty());
-
-    let mut in_safety = false;
-    for line in lines.clone() {
-        if !line.starts_with(char::is_whitespace) {
-            in_safety = line == "safety:";
-        } else if in_safety && let Some(value) = line.trim().strip_prefix("minimum_free_gb:") {
-            return value.trim().parse().ok().filter(|gb: &f64| gb.is_finite());
+    let documents = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let config = match documents.as_slice() {
+        [] | [Yaml::Null] => return default,
+        [config @ Yaml::Hash(_)] => config,
+        _ => return None,
+    };
+    let safety = match &config["safety"] {
+        Yaml::BadValue if config["<<"].is_badvalue() => return default,
+        safety @ Yaml::Hash(_) => safety,
+        _ => return None,
+    };
+    match &safety["minimum_free_gb"] {
+        Yaml::BadValue if safety["<<"].is_badvalue() => default,
+        Yaml::Integer(value) => Some(*value as f64),
+        Yaml::Real(value) | Yaml::String(value) => {
+            value.parse().ok().filter(|gb: &f64| gb.is_finite())
         }
+        _ => None,
     }
-    (!lines
-        .into_iter()
-        .any(|line| line.contains("minimum_free_gb")))
-    .then_some(DEFAULT_MINIMUM_FREE_GB)
 }
 
 #[cfg(windows)]
