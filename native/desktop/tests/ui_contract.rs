@@ -13,6 +13,31 @@ fn dashboard_starts_with_an_unloaded_state() {
 }
 
 #[test]
+fn dashboard_exposes_a_named_open_vault_action() {
+    let harness =
+        Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
+
+    harness.get_by_role_and_label(Role::Button, "Abrir cofre");
+}
+
+#[test]
+fn dashboard_open_action_is_keyboard_reachable() {
+    let mut harness =
+        Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
+
+    for label in ["Dashboard", "Saúde", "Abrir cofre"] {
+        harness.key_press(eframe::egui::Key::Tab);
+        harness.run();
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, label)
+                .is_focused(),
+            "{label} should be reachable in visual tab order"
+        );
+    }
+}
+
+#[test]
 fn health_navigation_switches_from_dashboard() {
     let mut harness =
         Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
