@@ -30,7 +30,9 @@ impl Evidence {
             Self::Current => "Evidência dos últimos 30 dias",
             Self::Stale => "A última evidência tem mais de 30 dias",
             Self::Missing => "Nenhuma evidência registrada",
-            Self::Failed => "A última execução falhou ou tem data no futuro",
+            Self::Failed => {
+                "A última execução teve alerta, falhou, foi interrompida ou tem data no futuro"
+            }
             Self::Unknown => "A última execução não permite confirmar o resultado",
         }
     }
@@ -447,7 +449,7 @@ fn free_bytes(_root: &Path) -> Option<u64> {
 mod tests {
     use std::io::{Error, ErrorKind};
 
-    use super::lookup;
+    use super::{Evidence, freshness, lookup};
 
     #[test]
     fn only_not_found_counts_as_absent() {
@@ -457,5 +459,17 @@ mod tests {
         assert_eq!(absent, Some(None));
         assert_eq!(denied, None);
         assert_eq!(lookup(Ok(1)), Some(Some(1)));
+    }
+
+    #[test]
+    fn failed_evidence_names_every_outcome_it_covers() {
+        for status in ["warning", "failed", "interrupted"] {
+            assert_eq!(freshness(status, None), Evidence::Failed);
+        }
+        assert_eq!(freshness("ok", Some(-1.0)), Evidence::Failed);
+        assert_eq!(
+            Evidence::Failed.describe(),
+            "A última execução teve alerta, falhou, foi interrompida ou tem data no futuro"
+        );
     }
 }

@@ -499,7 +499,10 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
                     "Erros de importação (7 dias)",
                     health.import_errors.to_string(),
                 ),
-                ("Execuções interrompidas", health.stale_runs.to_string()),
+                (
+                    "Execuções interrompidas ou em andamento antigas (12 h+ ou sem horário legível)",
+                    health.stale_runs.to_string(),
+                ),
             ] {
                 focusable_row(ui, name, &format!("{name}: {value}"), |ui| {
                     ui.label(value);
@@ -885,6 +888,18 @@ mod tests {
             "Verificação completa: Atenção. A última evidência tem mais de 30 dias",
         );
         harness.get_by_role_and_label(Role::Heading, "Ainda não avaliado nesta versão");
+    }
+
+    #[test]
+    fn health_screen_names_every_kind_of_run_it_counts_as_stuck() {
+        let mut app = health_app();
+        app.health.as_mut().expect("synthetic health").stale_runs = 2;
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Execuções interrompidas ou em andamento antigas (12 h+ ou sem horário legível): 2",
+        );
     }
 
     #[test]
