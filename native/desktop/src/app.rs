@@ -223,7 +223,7 @@ impl DesktopApp {
         self.header(
             ui,
             "Linha do tempo",
-            "Fotos, vídeos e e-mails em ordem cronológica, com a origem das datas.",
+            "Grupos por dia UTC; filtros usam o dia escrito na data original da origem.",
         );
         let loading = self.timeline_read.pending();
         let Some(data) = &self.timeline else {
@@ -826,9 +826,12 @@ fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
             let day = item.timestamp.as_ref().map(|time| time.utc_day());
             if shown_day.as_ref() != Some(&day) {
                 ui.add_space(8.0);
-                let text = day.as_deref().unwrap_or("Data não identificada");
-                let response = ui.heading(text);
-                response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
+                let text = day.as_deref().map_or_else(
+                    || "Data não identificada".to_owned(),
+                    |day| format!("{day} UTC"),
+                );
+                let response = ui.heading(&text);
+                response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &text));
                 shown_day = Some(day);
             }
             ui.push_id(index, |ui| timeline_event(ui, item));

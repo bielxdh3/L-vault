@@ -210,6 +210,30 @@ fn filters_match_source_type_written_date_person_and_location() {
 }
 
 #[test]
+fn date_filter_uses_the_source_day_when_the_utc_heading_shows_the_next_day() {
+    let vault = Vault::new("utc-heading-date-filter");
+    vault.sql(
+        "INSERT INTO gmail_messages (gmail_id, subject, message_date)
+         VALUES ('offset-message', 'Offset message', '2026-01-01T22:00:00-03:00');",
+    );
+
+    // The visible heading is 2026-01-02 UTC, but the source date used by the filter is January 1.
+    let displayed_day = TimelineQuery {
+        date_from: "2026-01-02".to_owned(),
+        date_to: "2026-01-02".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert!(vault.titles(displayed_day).is_empty());
+
+    let source_day = TimelineQuery {
+        date_from: "2026-01-01".to_owned(),
+        date_to: "2026-01-01".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(source_day), ["Offset message"]);
+}
+
+#[test]
 fn person_filter_matches_unicode_case_folded_names() {
     let vault = Vault::new("unicode-casefold");
     let archived_name = "Gro\u{00df}";
