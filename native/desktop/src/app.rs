@@ -1566,6 +1566,19 @@ mod tests {
     }
 
     #[test]
+    fn date_filters_show_the_format_as_readable_helper_text() {
+        let harness =
+            Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
+
+        let hints: Vec<_> = harness
+            .get_all_by_role(Role::Label)
+            .filter_map(|hint| hint.accesskit_node().label().map(str::to_owned))
+            .filter(|label| label == "Formato: AAAA-MM-DD")
+            .collect();
+        assert_eq!(hints.len(), 2, "each date field should state its format");
+    }
+
+    #[test]
     fn another_vault_starts_with_clear_timeline_filters() {
         let mut app = timeline_app();
         app.timeline_query.person = "bob".to_owned();
