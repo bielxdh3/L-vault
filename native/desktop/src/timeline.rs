@@ -446,8 +446,10 @@ fn add_people(header: &str, people: &mut Vec<String>) {
                 bare_address.clear();
             }
             _ => {
-                target.push(character);
-                if depth == 0 && !angle {
+                if !(depth == 0 && angle && !quoted && character.is_ascii_whitespace()) {
+                    target.push(character);
+                }
+                if depth == 0 && !angle && (quoted || !character.is_ascii_whitespace()) {
                     bare_address.push(character);
                 }
             }

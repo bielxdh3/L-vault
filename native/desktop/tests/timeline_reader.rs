@@ -236,6 +236,22 @@ fn person_filter_preserves_quoted_local_part_syntax() {
 }
 
 #[test]
+fn person_filter_discards_comments_and_syntactic_whitespace() {
+    let vault = Vault::new("commented-address");
+    vault.sql(
+        "INSERT INTO gmail_messages (gmail_id, subject, sender)
+         VALUES ('commented-email', 'Commented address note',
+                 'Alice <alice (nota) @example.invalid>');",
+    );
+
+    let query = TimelineQuery {
+        person: "alice@example.invalid".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(query), ["Commented address note"]);
+}
+
+#[test]
 fn first_group_recipient_name_matches_the_person_filter() {
     let vault = Vault::new("group-first-recipient");
     vault.sql(
