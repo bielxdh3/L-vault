@@ -681,7 +681,7 @@ fn timeline_filters(
             submitted |= field(ui, "Data final", "AAAA-MM-DD", &mut draft.date_to);
             ui.end_row();
             submitted |= field(ui, "Pessoa ou e-mail exato", "", &mut draft.person);
-            if data.location_available {
+            if data.location_available || !draft.location.trim().is_empty() {
                 submitted |= field(ui, "Localização", "", &mut draft.location);
             }
             ui.end_row();
@@ -814,15 +814,12 @@ fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
         scroll_area
     };
     scroll_area.show(ui, |ui| {
-        let mut shown_day = None;
+        let mut shown_day: Option<Option<String>> = None;
         for (index, item) in data.items.iter().enumerate() {
-            let day = item
-                .timestamp
-                .as_ref()
-                .and_then(|time| time.value.get(..10));
+            let day = item.timestamp.as_ref().map(|time| time.utc_day());
             if shown_day != Some(day) {
                 ui.add_space(8.0);
-                let text = day.unwrap_or("Data não identificada");
+                let text = day.as_deref().unwrap_or("Data não identificada");
                 let response = ui.heading(text);
                 response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
                 shown_day = Some(day);
@@ -1430,6 +1427,58 @@ mod tests {
     }
 
     #[test]
+    fn timeline_groups_by_utc_day_and_keeps_each_original_date_visible() {
+        let event = |title: &str, value: &str, instant| TimelineItem {
+            source: "gmail".to_owned(),
+            identity: title.to_owned(),
+            media_type: "email".to_owned(),
+            title: title.to_owned(),
+            timestamp: Some(crate::timeline::Timestamp {
+                value: value.to_owned(),
+                field: "message_date",
+                source: "email_date_header",
+                confidence: Confidence::Medium,
+                has_time: true,
+                instant,
+            }),
+            ..TimelineItem::default()
+        };
+        let original_dates = [
+            ("UTC first", "2026-01-01T23:30:00Z"),
+            ("UTC second", "2026-01-02T00:15:00Z"),
+            ("Offset third", "2026-01-01T22:00:00-03:00"),
+        ];
+        let mut app = timeline_app();
+        app.timeline = Some(TimelineData {
+            items: vec![
+                event("UTC first", original_dates[0].1, 1_767_310_200_000_000),
+                event("UTC second", original_dates[1].1, 1_767_312_900_000_000),
+                event("Offset third", original_dates[2].1, 1_767_315_600_000_000),
+            ],
+            total: 3,
+            page: 1,
+            ..TimelineData::default()
+        });
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        let day_headings: Vec<_> = harness
+            .get_all_by_role(Role::Heading)
+            .filter_map(|heading| heading.accesskit_node().label())
+            .filter(|label| label.starts_with("2026-"))
+            .collect();
+        assert_eq!(day_headings, ["2026-01-01", "2026-01-02"]);
+        for (title, value) in original_dates {
+            harness.get_by_role_and_label(
+                Role::Label,
+                &format!(
+                    "{title}. E-mail · {value}. . Campo da data: message_date · Origem: \
+                     email_date_header · Confiança: média · Precisão: data e hora"
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn timeline_filters_apply_only_when_asked_and_restart_at_the_first_page() {
         let mut app = timeline_app();
         app.timeline_query.page = 2;
@@ -1520,11 +1569,38 @@ mod tests {
     fn another_vault_starts_with_clear_timeline_filters() {
         let mut app = timeline_app();
         app.timeline_query.person = "bob".to_owned();
+        app.timeline_query.location = "Recife".to_owned();
+        app.timeline_draft.location = "Recife".to_owned();
 
         app.load_root(PathBuf::from("C:/synthetic-missing-vault"));
         assert_eq!(app.timeline_query.person, "bob");
+        assert_eq!(app.timeline_query.location, "Recife");
         app.load_root(PathBuf::from("C:/synthetic-other-vault"));
         assert_eq!(app.timeline_query, TimelineQuery::default());
+        assert_eq!(app.timeline_draft, TimelineQuery::default());
+    }
+
+    #[test]
+    fn same_vault_refresh_keeps_a_missing_location_filter_visible_and_clearable() {
+        let mut app = timeline_app();
+        app.timeline_query.location = "Recife".to_owned();
+        app.timeline_draft.location = "Recife".to_owned();
+        app.timeline = Some(TimelineData {
+            total: 0,
+            page: 1,
+            location_available: false,
+            ..TimelineData::default()
+        });
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        harness.get_by_role_and_label(Role::TextInput, "Localização");
+        harness
+            .get_by_role_and_label(Role::Button, "Limpar")
+            .click();
+        harness.run_steps(3);
+
+        assert_eq!(harness.state().timeline_query, TimelineQuery::default());
+        assert_eq!(harness.state().timeline_draft, TimelineQuery::default());
     }
 
     #[test]

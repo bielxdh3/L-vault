@@ -7,7 +7,7 @@ use rusqlite::Connection;
 
 struct Vault {
     root: PathBuf,
-    index: Connection,
+    index: Option<Connection>,
 }
 
 impl Vault {
@@ -30,11 +30,16 @@ impl Vault {
                      sha256 TEXT{extra});"
             ))
             .expect("create synthetic schema");
-        Self { root, index }
+        Self {
+            root,
+            index: Some(index),
+        }
     }
 
     fn sql(&self, sql: &str) {
         self.index
+            .as_ref()
+            .expect("synthetic index is open")
             .execute_batch(sql)
             .expect("insert synthetic rows");
     }
@@ -54,6 +59,7 @@ impl Vault {
 
 impl Drop for Vault {
     fn drop(&mut self) {
+        drop(self.index.take());
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -387,4 +393,17 @@ fn unusable_date_filters_are_explained() {
     assert!(query("01/02/2024", "").problem().is_some());
     assert!(query("", "2023-02-29").problem().is_some());
     assert!(query("2024-02-02", "2024-02-01").problem().is_some());
+}
+
+#[test]
+fn vault_fixture_closes_its_database_before_removing_the_temporary_directory() {
+    let vault = Vault::new("cleanup");
+    let root = vault.root.clone();
+
+    drop(vault);
+
+    assert!(
+        !root.exists(),
+        "temporary vault directory should be removed"
+    );
 }

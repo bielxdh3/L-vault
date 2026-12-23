@@ -74,6 +74,25 @@ pub struct Timestamp {
     pub(crate) instant: i64,
 }
 
+impl Timestamp {
+    /// Calendar day in the same UTC time base as `instant` and timeline ordering.
+    pub(crate) fn utc_day(&self) -> String {
+        let days = self.instant.div_euclid(86_400_000_000);
+        let shifted = days + 719_468;
+        let era = shifted.div_euclid(146_097);
+        let day_of_era = shifted - era * 146_097;
+        let year_of_era =
+            (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let mut year = year_of_era + era * 400;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let month_part = (5 * day_of_year + 2) / 153;
+        let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+        let month = month_part + if month_part < 10 { 3 } else { -9 };
+        year += if month <= 2 { 1 } else { 0 };
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Confidence {
     Low,
@@ -626,7 +645,7 @@ fn email_date(header: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::add_people;
+    use super::{Confidence, add_people, evidence};
 
     #[test]
     fn add_people_normalizes_display_name_spaces_without_changing_local_part_spaces() {
@@ -640,5 +659,25 @@ mod tests {
         assert!(people.contains(&"alice smith".to_owned()));
         assert!(people.contains(&"bob smith".to_owned()));
         assert!(people.contains(&"\"first  last\"@example.invalid".to_owned()));
+    }
+
+    #[test]
+    fn timestamp_group_day_uses_utc_and_preserves_original_evidence() {
+        for (value, utc_day) in [
+            ("2026-01-01T23:30:00Z", "2026-01-01"),
+            ("2026-01-02T00:15:00Z", "2026-01-02"),
+            ("2026-01-01T22:00:00-03:00", "2026-01-02"),
+        ] {
+            let timestamp = evidence(
+                value.to_owned(),
+                "message_date",
+                "email_date_header",
+                Confidence::Medium,
+            )
+            .expect("timestamp with a valid time zone");
+
+            assert_eq!(timestamp.utc_day(), utc_day);
+            assert_eq!(timestamp.value, value);
+        }
     }
 }
