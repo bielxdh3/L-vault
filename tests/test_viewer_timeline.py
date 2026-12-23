@@ -191,7 +191,7 @@ def test_timeline_person_filter_discards_comments_and_address_whitespace(tmp_pat
     assert "Commented address note" in response.text
 
 
-def test_timeline_person_filter_matches_collapsed_display_name_whitespace(tmp_path: Path):
+def test_timeline_person_filter_matches_original_and_collapsed_display_name_whitespace(tmp_path: Path):
     client, p = _client(tmp_path)
     client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
 
@@ -205,7 +205,12 @@ def test_timeline_person_filter_matches_collapsed_display_name_whitespace(tmp_pa
             ],
         )
 
-    for person, title in [("Alice Smith", "Collapsed display name"), ("Bob Smith", "Tab display name")]:
+    for person, title in [
+        ("Alice  Smith", "Collapsed display name"),
+        ("Alice Smith", "Collapsed display name"),
+        ("Bob\t Smith", "Tab display name"),
+        ("Bob Smith", "Tab display name"),
+    ]:
         response = client.get(
             "/timeline",
             params={"source": "gmail", "person": person},

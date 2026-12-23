@@ -266,7 +266,7 @@ fn person_filter_preserves_quoted_local_part_syntax() {
 }
 
 #[test]
-fn person_filter_matches_collapsed_display_name_whitespace() {
+fn person_filter_matches_original_and_collapsed_display_name_whitespace() {
     let vault = Vault::new("display-name-whitespace");
     vault.sql(
         "INSERT INTO gmail_messages (gmail_id, subject, sender)
@@ -281,12 +281,22 @@ fn person_filter_matches_collapsed_display_name_whitespace() {
         ..TimelineQuery::default()
     };
     assert_eq!(vault.titles(repeated_spaces), ["Collapsed display name"]);
+    let original_spaces = TimelineQuery {
+        person: "Alice  Smith".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(original_spaces), ["Collapsed display name"]);
 
     let tab = TimelineQuery {
         person: "Bob Smith".to_owned(),
         ..TimelineQuery::default()
     };
     assert_eq!(vault.titles(tab), ["Tab display name"]);
+    let original_tab = TimelineQuery {
+        person: "Bob\t Smith".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(original_tab), ["Tab display name"]);
 }
 
 #[test]
