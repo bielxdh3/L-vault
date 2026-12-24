@@ -16,7 +16,7 @@ const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
-// How often the runs are read again while a backup is running.
+// How often the screens that show runs look for changes, whoever started them.
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 
 const NO_PROGRAM: &str = "Não encontrei a linha de comando do L-Vault. Defina LOCALVAULT_CLI com \
@@ -566,18 +566,25 @@ impl DesktopApp {
                 return;
             }
         }
-        if self.running.is_none() && !self.busy {
-            return;
-        }
-        if self.followed_at.elapsed() >= FOLLOW_INTERVAL {
+        // A run may be started elsewhere at any moment, and may end between two looks.
+        let watching = matches!(
+            self.screen,
+            Screen::Dashboard | Screen::Backups | Screen::Reports
+        ) && matches!(self.dashboard, DashboardState::Loaded(_));
+        if watching && self.followed_at.elapsed() >= FOLLOW_INTERVAL {
             self.followed_at = Instant::now();
             if let Some(root) = self.dashboard_root.clone() {
-                let history_root = root.clone();
-                self.history_read.start(move || read_history(&history_root));
+                // Only behind a list already shown, so nothing blinks.
+                if self.history.is_some() {
+                    let history_root = root.clone();
+                    self.history_read.start(move || read_history(&history_root));
+                }
                 self.busy_read.start(move || Ok(backup_running(&root)));
             }
         }
-        context.request_repaint_after(FOLLOW_INTERVAL);
+        if watching || self.running.is_some() {
+            context.request_repaint_after(FOLLOW_INTERVAL);
+        }
     }
 
     fn choose_root(&mut self, parent: &eframe::Frame) {
@@ -2920,6 +2927,55 @@ mod tests {
         );
         assert!(disabled(&harness, "Somente Gmail"));
         assert!(!disabled(&harness, "Verificar cofre"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_backup_started_elsewhere_is_noticed_and_the_runs_are_read_after_it() {
+        let (app, _, _) = vault_app(Screen::Backups, "external");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let lock = root.join("logs/localvault_backup.lock");
+        std::fs::create_dir_all(root.join("db")).expect("synthetic index folder");
+        let index = rusqlite::Connection::open(root.join("db/localvault.sqlite"))
+            .expect("create synthetic index");
+        index
+            .execute_batch(
+                "CREATE TABLE backup_runs (
+                     id INTEGER PRIMARY KEY, source TEXT, mode TEXT, status TEXT,
+                     started_at TEXT, finished_at TEXT, imported_count INTEGER,
+                     skipped_duplicates INTEGER, failed_count INTEGER, storage_added INTEGER,
+                     warnings TEXT
+                 );
+                 CREATE TABLE import_errors (
+                     id INTEGER PRIMARY KEY, source TEXT, item_path TEXT, error TEXT
+                 );",
+            )
+            .expect("create synthetic schema");
+        let mut harness = harness_for(app);
+        assert!(!disabled(&harness, "Somente Gmail"));
+
+        std::fs::write(&lock, "{}").expect("synthetic lock");
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        step_until(&mut harness, |app| app.busy);
+        harness.step();
+        assert!(disabled(&harness, "Somente Gmail"));
+
+        std::fs::remove_file(&lock).expect("end the synthetic run");
+        index
+            .execute_batch(
+                "INSERT INTO backup_runs VALUES
+                     (99, 'gmail', 'api', 'ok', '2026-01-03', '2026-01-03', 0, 0, 0, 0, NULL);",
+            )
+            .expect("record the external run");
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        step_until(&mut harness, |app| {
+            !app.busy
+                && app
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.runs.first().is_some_and(|run| run.id == 99))
+        });
+        drop(index);
         let _ = std::fs::remove_dir_all(root);
     }
 

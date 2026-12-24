@@ -173,7 +173,7 @@ fn a_launch_reports_the_exit_code_and_keeps_the_output_in_the_vault_logs() {
         .map(|entry| entry.expect("log entry").path())
         .collect();
     assert_eq!(logs.len(), 1);
-    assert!(logs[0].to_string_lossy().ends_with("_verify.log"));
+    assert!(logs[0].to_string_lossy().ends_with("_verify_0.log"));
     assert!(!fs::read(&logs[0]).expect("read log").is_empty());
 }
 
@@ -218,4 +218,35 @@ fn a_backup_started_by_the_web_panel_counts_while_fresh() {
 
     age(&status, 13);
     assert!(!backup_running(&root.0));
+}
+
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link).expect("link a synthetic folder");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("link a synthetic folder");
+}
+
+#[test]
+fn logs_or_index_linked_out_of_the_vault_are_neither_written_nor_read() {
+    let outside = Root::new("outside");
+    outside.write("logs/localvault_backup.lock", "{}");
+    outside.write("db/localvault.sqlite", "");
+    let program = std::env::current_exe().expect("test executable");
+
+    let linked_logs = Root::new("linked-logs");
+    fs::remove_dir(linked_logs.0.join("logs")).expect("make room for the link");
+    linked_logs.write("db/localvault.sqlite", "");
+    link_folder(&outside.0.join("logs"), &linked_logs.0.join("logs"));
+    assert!(launch(&program, &linked_logs.0, BackupChoice::Verify).is_err());
+    assert!(!backup_running(&linked_logs.0));
+
+    let linked_index = Root::new("linked-index");
+    link_folder(&outside.0.join("db"), &linked_index.0.join("db"));
+    assert!(launch(&program, &linked_index.0, BackupChoice::Verify).is_err());
+
+    assert_eq!(
+        fs::read_dir(outside.0.join("logs")).expect("logs").count(),
+        1
+    );
 }

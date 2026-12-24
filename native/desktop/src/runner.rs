@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +22,8 @@ const BACKUP_COMMANDS: [&str; 4] = [
     "backup-gmail-api",
     "ingest-all",
 ];
+// A status file holds a few fields; anything larger is not one.
+const STATUS_SIZE_LIMIT: u64 = 64 * 1024;
 // The web panel looks at the newest status files only.
 const STATUS_FILES_CHECKED: usize = 20;
 
@@ -151,34 +153,87 @@ pub fn launch(
     root: &Path,
     choice: BackupChoice,
 ) -> io::Result<Receiver<Option<i32>>> {
+    launch_with(program, root, choice, |wait| {
+        std::thread::Builder::new()
+            .name("lvault-backup-wait".to_owned())
+            .spawn(wait)
+            .map(drop)
+    })
+}
+
+fn launch_with(
+    program: &Path,
+    root: &Path,
+    choice: BackupChoice,
+    start_monitor: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> io::Result<Receiver<Option<i32>>> {
     // The command line would create an empty vault in a folder that has none.
-    if !root.join("db/localvault.sqlite").is_file() {
+    if !is_inside(root, "db/localvault.sqlite") {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "o índice do cofre não foi encontrado",
+            "o índice do cofre não foi encontrado dentro dele",
         ));
     }
+    // The monitor comes first: once the routine has started, nothing may fail to follow it.
+    let (hand_over, started) = mpsc::channel::<Child>();
+    let (sender, receiver) = mpsc::channel();
+    start_monitor(Box::new(move || {
+        if let Ok(mut child) = started.recv() {
+            let _ = sender.send(child.wait().ok().and_then(|status| status.code()));
+        }
+    }))?;
+
     let logs = root.join("logs");
-    fs::create_dir_all(&logs)?;
+    if fs::symlink_metadata(&logs).is_err() {
+        fs::create_dir(&logs)?;
+    }
+    if !is_inside(root, "logs") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a pasta logs aponta para fora do cofre",
+        ));
+    }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
-    let log = File::create(logs.join(format!("manual_{stamp}_{}.log", choice.command())))?;
-    let mut child = command_for(program, root, choice)
+    let log = create_log(&logs, &format!("manual_{stamp}_{}", choice.command()))?;
+    let child = command_for(program, root, choice)
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("lvault-backup-wait".to_owned())
-        .spawn(move || {
-            let _ = sender.send(child.wait().ok().and_then(|status| status.code()));
-        })?;
+    // The monitor is waiting for exactly this.
+    let _ = hand_over.send(child);
     Ok(receiver)
+}
+
+// Whether the entry, with every link followed, is still inside the vault.
+fn is_inside(root: &Path, relative: &str) -> bool {
+    match (
+        fs::canonicalize(root),
+        fs::canonicalize(root.join(relative)),
+    ) {
+        (Ok(root), Ok(entry)) => entry.starts_with(root),
+        _ => false,
+    }
+}
+
+// Always a new file: an existing one, or a link planted under the name, is never written to.
+fn create_log(logs: &Path, stem: &str) -> io::Result<File> {
+    for attempt in 0..100 {
+        match File::create_new(logs.join(format!("{stem}_{attempt}.log"))) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 /// Whether the command line holds its backup lock, or the web panel has just started a backup.
 pub fn backup_running(root: &Path) -> bool {
+    // Nothing is read through a link out of the vault.
+    if !is_inside(root, "logs") {
+        return false;
+    }
     let logs = root.join("logs");
     if is_fresh(&logs.join("localvault_backup.lock")) {
         return true;
@@ -211,6 +266,11 @@ fn is_fresh(path: &Path) -> bool {
 
 // The status file is JSON, which is also YAML; PowerShell writes it with a byte order mark.
 fn says_backup_running(path: &Path) -> bool {
+    let plain = fs::symlink_metadata(path)
+        .is_ok_and(|entry| entry.is_file() && entry.len() <= STATUS_SIZE_LIMIT);
+    if !plain {
+        return false;
+    }
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
@@ -223,4 +283,51 @@ fn says_backup_running(path: &Path) -> bool {
                 .as_str()
                 .is_some_and(|command| BACKUP_COMMANDS.contains(&command))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    fn test_root(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("lvault-runner-unit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("db")).expect("create disposable test root");
+        fs::write(root.join("db/localvault.sqlite"), "").expect("synthetic index");
+        root
+    }
+
+    #[test]
+    fn nothing_is_started_when_it_could_not_be_followed() {
+        let root = test_root("monitor");
+        let program = std::env::current_exe().expect("test executable");
+
+        let launched = launch_with(&program, &root, BackupChoice::Verify, |_| {
+            Err(io::Error::other("no thread"))
+        });
+
+        assert!(launched.is_err());
+        // The log is opened right before the program starts, so neither happened.
+        assert!(!root.join("logs").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_log_never_overwrites_an_existing_file() {
+        let root = test_root("log");
+        create_log(&root, "manual_1_verify")
+            .expect("first log")
+            .write_all(b"first")
+            .expect("write the first log");
+
+        create_log(&root, "manual_1_verify").expect("second log");
+
+        let first = fs::read(root.join("manual_1_verify_0.log")).expect("first log");
+        assert_eq!(first, b"first");
+        assert!(root.join("manual_1_verify_1.log").is_file());
+        let _ = fs::remove_dir_all(root);
+    }
 }
