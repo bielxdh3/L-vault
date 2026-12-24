@@ -2402,7 +2402,7 @@ mod tests {
     }
 
     #[test]
-    fn history_screens_have_a_1280_pixel_render() {
+    fn each_history_screen_has_a_1280_pixel_render() {
         for (screen, name) in [
             (Screen::Backups, "backups-dark-1280x800.png"),
             (Screen::Reports, "reports-dark-1280x800.png"),

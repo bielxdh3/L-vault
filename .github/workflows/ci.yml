@@ -195,10 +195,15 @@ jobs:
 
       - name: Render the screen evidence screenshots
         run: |
+          # Committed copies must not stand in for a render that did not run.
+          rm -f ../../docs/desktop-evidence/issue-99/*.png
           cargo test --locked --manifest-path Cargo.toml --lib _has_a_1280_pixel_render
           mkdir "$RUNNER_TEMP/screens"
           mv ../../docs/desktop-evidence/issue-99/*-1280x800.png "$RUNNER_TEMP/screens/"
           git checkout -- ../../docs/desktop-evidence
+          for screen in dashboard-dark health-dark backups-dark timeline-light timeline-dark reports-dark; do
+            test -f "$RUNNER_TEMP/screens/$screen-1280x800.png" || { echo "Missing render: $screen" >&2; exit 1; }
+          done
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/lvault-desktop-target
           LV_DESKTOP_CAPTURE: "1"
