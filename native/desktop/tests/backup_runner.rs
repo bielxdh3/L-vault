@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use lvault_desktop::runner::{BackupChoice, backup_running, command_for, launch, resolve_program};
+use lvault_desktop::runner::{BackupChoice, backup_running, command_for, find_program, launch};
 
 struct Root(PathBuf);
 
@@ -77,30 +77,73 @@ fn the_program_gets_the_command_and_the_vault_without_a_shell() {
     assert!(command.get_envs().any(|(name, value)| {
         name == OsStr::new("PYTHONIOENCODING") && value == Some(OsStr::new("utf-8"))
     }));
+    assert!(command.get_envs().any(|(name, value)| {
+        name == OsStr::new("NoDefaultCurrentDirectoryInExePath") && value == Some(OsStr::new("1"))
+    }));
+}
+
+const INSTALLED: &str = if cfg!(windows) {
+    ".venv/Scripts/localvault.exe"
+} else {
+    ".venv/bin/localvault"
+};
+const NAME: &str = if cfg!(windows) {
+    "localvault.exe"
+} else {
+    "localvault"
+};
+
+#[test]
+fn the_command_line_is_the_configured_one_then_the_paths_then_the_apps() {
+    let root = Root::new("program");
+    let on_path = root.write(&format!("tools/{NAME}"), "");
+    let system_path = Some(root.0.join("tools").into_os_string());
+    root.write(&format!("repo/{INSTALLED}"), "");
+    let built = root
+        .0
+        .join("repo")
+        .join("native/desktop/target/release/lvault-desktop.exe");
+    let configured = root.0.join("chosen-cli");
+
+    assert_eq!(
+        find_program(
+            Some(configured.clone().into_os_string()),
+            system_path.clone(),
+            Some(&built)
+        ),
+        Some(configured)
+    );
+    assert_eq!(
+        find_program(Some(OsString::new()), system_path, Some(&built)),
+        Some(on_path)
+    );
+    assert!(
+        find_program(None, None, Some(&built))
+            .is_some_and(|program| program.starts_with(root.0.join("repo")))
+    );
+
+    root.write(&format!("app/{INSTALLED}"), "");
+    let beside = root.0.join("app").join("lvault-desktop.exe");
+    assert!(
+        find_program(None, None, Some(&beside))
+            .is_some_and(|program| program.starts_with(root.0.join("app")))
+    );
 }
 
 #[test]
-fn the_command_line_is_the_configured_one_then_the_vaults_then_the_systems() {
-    let root = Root::new("program");
-    assert_eq!(resolve_program(&root.0, None), Path::new("localvault"));
-    assert_eq!(
-        resolve_program(&root.0, Some(OsString::new())),
-        Path::new("localvault")
-    );
+fn relative_entries_and_other_parents_of_the_app_are_never_searched() {
+    let root = Root::new("untrusted");
+    root.write(INSTALLED, "");
 
-    let installed = root.write(
-        if cfg!(windows) {
-            ".venv/Scripts/localvault.exe"
-        } else {
-            ".venv/bin/localvault"
-        },
-        "",
-    );
-    assert_eq!(resolve_program(&root.0, None), installed);
     assert_eq!(
-        resolve_program(&root.0, Some(OsString::from("other-cli"))),
-        Path::new("other-cli")
+        find_program(Some(OsString::from(INSTALLED)), None, None),
+        None
     );
+    let relative = std::env::join_paths(["", ".", ".venv/Scripts", ".venv/bin"]).expect("path");
+    assert_eq!(find_program(None, Some(relative), None), None);
+    // A folder above the app that is not the source tree may be writable by others.
+    let elsewhere = root.0.join("programs/lvault/lvault-desktop.exe");
+    assert_eq!(find_program(None, None, Some(&elsewhere)), None);
 }
 
 #[test]

@@ -67,22 +67,59 @@ impl BackupChoice {
     }
 }
 
-/// The command line to run: the one set in `LOCALVAULT_CLI`, else the vault's own virtual
-/// environment (as the scheduled tasks do), else `localvault` from the system path.
-pub fn resolve_program(root: &Path, configured: Option<OsString>) -> PathBuf {
+/// The command line to run: the one set in `LOCALVAULT_CLI`, else `localvault` from the system
+/// path, else the one installed with the app. The opened vault is never searched: a folder from
+/// someone else could bring its own program. Relative entries are ignored for the same reason, as
+/// the command runs inside the vault.
+pub fn find_program(
+    configured: Option<OsString>,
+    system_path: Option<OsString>,
+    app_exe: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(program) = configured.filter(|program| !program.is_empty()) {
-        return PathBuf::from(program);
+        return Some(PathBuf::from(program)).filter(|program| program.is_absolute());
     }
-    let installed = root.join(if cfg!(windows) {
-        ".venv/Scripts/localvault.exe"
+    let name = if cfg!(windows) {
+        "localvault.exe"
     } else {
-        ".venv/bin/localvault"
-    });
-    if installed.is_file() {
-        installed
+        "localvault"
+    };
+    let scripts = if cfg!(windows) {
+        ".venv/Scripts"
     } else {
-        PathBuf::from("localvault")
+        ".venv/bin"
+    };
+    system_path
+        .iter()
+        .flat_map(std::env::split_paths)
+        .filter(|folder| folder.is_absolute())
+        .chain(
+            app_exe
+                .filter(|exe| exe.is_absolute())
+                .into_iter()
+                .flat_map(installed_with)
+                .map(|folder| folder.join(scripts)),
+        )
+        .map(|folder| folder.join(name))
+        .find(|program| program.is_file())
+}
+
+// The app's own folder and, for a build inside the source tree
+// (`native/desktop/target/<profile>/`), the tree that `install.ps1` sets up. No other parents:
+// some of them may be writable by other users.
+fn installed_with(exe: &Path) -> Vec<&Path> {
+    let folders: Vec<&Path> = exe.ancestors().skip(1).take(5).collect();
+    let mut found: Vec<&Path> = folders.iter().take(1).copied().collect();
+    let named = |index: usize, name: &str| {
+        folders
+            .get(index)
+            .and_then(|folder| folder.file_name())
+            .is_some_and(|found| found == name)
+    };
+    if named(1, "target") && named(2, "desktop") && named(3, "native") {
+        found.extend(folders.get(4));
     }
+    found
 }
 
 /// The arguments go straight to the program, never through a shell.
@@ -95,6 +132,8 @@ pub fn command_for(program: &Path, root: &Path, choice: BackupChoice) -> Command
         .current_dir(root)
         // Redirected output would otherwise use the legacy code page and fail on accents.
         .env("PYTHONIOENCODING", "utf-8")
+        // Keeps Windows from taking `powershell` or `git` from the vault, the current folder.
+        .env("NoDefaultCurrentDirectoryInExePath", "1")
         .stdin(Stdio::null());
     #[cfg(windows)]
     {

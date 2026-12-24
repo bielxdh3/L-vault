@@ -7,7 +7,7 @@ use eframe::egui::{self, WidgetInfo, accesskit::Role};
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
 use crate::health::{HealthData, read_health};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
-use crate::runner::{BackupChoice, backup_running, launch, resolve_program};
+use crate::runner::{BackupChoice, backup_running, find_program, launch};
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
@@ -18,6 +18,17 @@ const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
 // How often the runs are read again while a backup is running.
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
+
+const NO_PROGRAM: &str = "Não encontrei a linha de comando do L-Vault. Defina LOCALVAULT_CLI com \
+                          o caminho completo ou coloque localvault no PATH.";
+
+fn installed_program() -> Option<PathBuf> {
+    find_program(
+        std::env::var_os("LOCALVAULT_CLI"),
+        std::env::var_os("PATH"),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
 
 // Program, vault and routine; the result arrives with the exit code. The tests replace it.
 type Launcher =
@@ -116,6 +127,8 @@ pub struct DesktopApp {
     timeline_draft: TimelineQuery,
     timeline_query: TimelineQuery,
     launcher: Launcher,
+    // Where the command line is. The tests replace it.
+    program: fn() -> Option<PathBuf>,
     request: Option<Request>,
     running: Option<Running>,
     // How the last routine started here ended, and in which vault.
@@ -153,6 +166,7 @@ impl Default for DesktopApp {
             timeline_draft: TimelineQuery::default(),
             timeline_query: TimelineQuery::default(),
             launcher: Box::new(launch),
+            program: installed_program,
             request: None,
             running: None,
             notice: None,
@@ -447,14 +461,18 @@ impl DesktopApp {
                         .add_enabled(free, egui::Button::new(choice.label()))
                         .clicked()
                     {
-                        let absolute = std::path::absolute(&root).unwrap_or_else(|_| root.clone());
                         self.notice = None;
-                        self.request = Some(Request {
-                            choice,
-                            program: resolve_program(&absolute, std::env::var_os("LOCALVAULT_CLI")),
-                            root: root.clone(),
-                            focus: true,
-                        });
+                        match (self.program)() {
+                            Some(program) => {
+                                self.request = Some(Request {
+                                    choice,
+                                    program,
+                                    root: root.clone(),
+                                    focus: true,
+                                });
+                            }
+                            None => self.notice = Some((root.clone(), NO_PROGRAM.to_owned())),
+                        }
                         ui.ctx().request_repaint();
                     }
                 }
@@ -2791,6 +2809,7 @@ mod tests {
             dashboard_root: Some(root),
             dashboard: DashboardState::Loaded(DashboardData::default()),
             history: Some(synthetic_history(2)),
+            program: || Some(PathBuf::from("synthetic-localvault")),
             launcher: Box::new(move |_, root, choice| {
                 seen.borrow_mut().push((root.to_owned(), choice));
                 let (sender, receiver) = mpsc::channel();
@@ -2902,6 +2921,42 @@ mod tests {
         assert!(disabled(&harness, "Somente Gmail"));
         assert!(!disabled(&harness, "Verificar cofre"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_program_inside_the_opened_vault_is_never_offered() {
+        let (mut app, launches, _) = vault_app(Screen::Backups, "planted");
+        app.program = installed_program;
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        for planted in [".venv/Scripts/localvault.exe", ".venv/bin/localvault"] {
+            let planted = root.join(planted);
+            std::fs::create_dir_all(planted.parent().expect("parent")).expect("synthetic venv");
+            std::fs::write(planted, "").expect("synthetic program");
+        }
+        let mut harness = harness_for(app);
+
+        press(&mut harness, "Somente Gmail");
+
+        let offered = harness.state().request.as_ref();
+        assert!(
+            offered.is_none_or(|request| !request.program.starts_with(&root)),
+            "the vault's own program was offered"
+        );
+        assert!(launches.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_missing_command_line_is_said_instead_of_asking() {
+        let (mut app, launches, _) = vault_app(Screen::Backups, "no-program");
+        app.program = || None;
+        let mut harness = harness_for(app);
+
+        press(&mut harness, "Somente Gmail");
+
+        harness.get_by_role_and_label(Role::Status, NO_PROGRAM);
+        assert!(harness.state().request.is_none());
+        assert!(launches.borrow().is_empty());
     }
 
     #[test]
