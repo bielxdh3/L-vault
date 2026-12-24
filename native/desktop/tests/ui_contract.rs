@@ -31,6 +31,7 @@ fn dashboard_open_action_is_keyboard_reachable() {
         "Backups",
         "Linha do tempo",
         "Relatórios",
+        "Configuração",
         "Abrir cofre",
     ] {
         harness.key_press(eframe::egui::Key::Tab);
