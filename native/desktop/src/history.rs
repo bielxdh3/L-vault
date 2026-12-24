@@ -41,10 +41,20 @@ pub struct HistoryError {
 }
 
 pub fn read_history(root: &Path) -> Result<HistoryData, DashboardError> {
+    read_history_with(root, || {})
+}
+
+fn read_history_with(
+    root: &Path,
+    between_queries: impl FnOnce(),
+) -> Result<HistoryData, DashboardError> {
     let (_, _, connection) = open_index(root)?;
     let unreadable = |_| DashboardError::IndexUnreadable;
 
-    let mut statement = connection
+    // One read transaction: a run is finished and its errors recorded in one commit, so the two
+    // queries must see the same snapshot.
+    let snapshot = connection.unchecked_transaction().map_err(unreadable)?;
+    let mut statement = snapshot
         .prepare(
             "SELECT id, source, mode, status, started_at, finished_at, imported_count,
                     skipped_duplicates, failed_count, storage_added, warnings
@@ -56,8 +66,9 @@ pub fn read_history(root: &Path) -> Result<HistoryData, DashboardError> {
         .map_err(unreadable)?
         .collect::<Result<_, _>>()
         .map_err(unreadable)?;
+    between_queries();
 
-    let mut statement = connection
+    let mut statement = snapshot
         .prepare("SELECT source, item_path, error FROM import_errors ORDER BY id DESC LIMIT ?1")
         .map_err(unreadable)?;
     let errors = statement
@@ -102,5 +113,59 @@ fn warnings_from(recorded: Option<String>) -> Vec<String> {
     {
         Some(Yaml::Array(items)) => items.into_iter().filter_map(Yaml::into_string).collect(),
         _ => vec![recorded],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::*;
+
+    #[test]
+    fn a_run_finishing_during_the_read_does_not_mix_snapshots() {
+        let root =
+            std::env::temp_dir().join(format!("lvault-history-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("db")).expect("create disposable test root");
+        let writer =
+            Connection::open(root.join("db/localvault.sqlite")).expect("create synthetic index");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE backup_runs (
+                     id INTEGER PRIMARY KEY, source TEXT, mode TEXT, status TEXT,
+                     started_at TEXT, finished_at TEXT, imported_count INTEGER,
+                     skipped_duplicates INTEGER, failed_count INTEGER, storage_added INTEGER,
+                     warnings TEXT
+                 );
+                 CREATE TABLE import_errors (
+                     id INTEGER PRIMARY KEY, source TEXT, item_path TEXT, error TEXT
+                 );
+                 INSERT INTO backup_runs VALUES
+                     (1, 'gmail', 'api', 'running', '2026-01-02', NULL, 0, 0, 0, 0, NULL);",
+            )
+            .expect("create synthetic schema");
+
+        // As `finish_run` does: the run's result and its errors are committed together.
+        let during = read_history_with(&root, || {
+            writer
+                .execute_batch(
+                    "BEGIN;
+                     UPDATE backup_runs SET status = 'warning', failed_count = 1 WHERE id = 1;
+                     INSERT INTO import_errors VALUES (1, 'gmail', 'a.eml', 'falha');
+                     COMMIT;",
+                )
+                .expect("finish the run");
+        });
+        let after = read_history(&root);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let during = during.expect("read while the run finishes");
+        assert_eq!(during.runs[0].status, "running");
+        assert!(during.errors.is_empty());
+        let after = after.expect("read after the run finished");
+        assert_eq!(after.runs[0].status, "warning");
+        assert_eq!(after.errors.len(), 1);
     }
 }
