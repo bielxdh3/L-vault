@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
 use crate::health::{HealthData, read_health};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
+use crate::runner::{BackupChoice, backup_running, launch, resolve_program};
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
@@ -15,6 +16,27 @@ const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
+// How often the runs are read again while a backup is running.
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
+
+// Program, vault and routine; the result arrives with the exit code. The tests replace it.
+type Launcher =
+    Box<dyn FnMut(&Path, &Path, BackupChoice) -> std::io::Result<Receiver<Option<i32>>>>;
+
+// A routine waiting for the user's confirmation.
+struct Request {
+    choice: BackupChoice,
+    root: PathBuf,
+    program: PathBuf,
+    focus: bool,
+}
+
+// A routine this window started.
+struct Running {
+    choice: BackupChoice,
+    root: PathBuf,
+    done: Receiver<Option<i32>>,
+}
 
 type Read<T> = Receiver<Result<T, DashboardError>>;
 type Job<T> = Box<dyn FnOnce() -> Result<T, DashboardError> + Send>;
@@ -93,6 +115,15 @@ pub struct DesktopApp {
     // The filters in the form, and the ones last applied to the list.
     timeline_draft: TimelineQuery,
     timeline_query: TimelineQuery,
+    launcher: Launcher,
+    request: Option<Request>,
+    running: Option<Running>,
+    // How the last routine started here ended, and in which vault.
+    notice: Option<(PathBuf, String)>,
+    // A backup is running on the open vault, whoever started it.
+    busy: bool,
+    busy_read: Reader<bool>,
+    followed_at: Instant,
     // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
     open_requested: bool,
 }
@@ -121,6 +152,13 @@ impl Default for DesktopApp {
             timeline_reset_scroll: false,
             timeline_draft: TimelineQuery::default(),
             timeline_query: TimelineQuery::default(),
+            launcher: Box::new(launch),
+            request: None,
+            running: None,
+            notice: None,
+            busy: false,
+            busy_read: Reader::new("lvault-activity-read"),
+            followed_at: Instant::now(),
             open_requested: false,
         }
     }
@@ -179,7 +217,10 @@ impl DesktopApp {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
             Screen::Health => self.health_read.pending(),
             Screen::Timeline => self.timeline_read.pending(),
-            Screen::Backups | Screen::Reports => self.history_read.pending(),
+            // Following a run reads again behind the list, which stays on screen.
+            Screen::Backups | Screen::Reports => {
+                self.history.is_none() && self.history_read.pending()
+            }
         };
 
         ui.horizontal_top(|ui| {
@@ -239,8 +280,9 @@ impl DesktopApp {
         self.header(
             ui,
             "Backups",
-            "Execuções recentes. Esta versão ainda não inicia backups.",
+            "Inicie rotinas locais e acompanhe as execuções.",
         );
+        self.backup_actions(ui, &BackupChoice::ALL);
         if let Some(history) = self.history_or_card(ui) {
             render_backups(ui, history);
         }
@@ -259,7 +301,7 @@ impl DesktopApp {
 
     // The history, or a card saying why there is none to show.
     fn history_or_card(&self, ui: &mut egui::Ui) -> Option<&HistoryData> {
-        if self.history_read.pending() {
+        if self.history.is_none() && self.history_read.pending() {
             loading_card(ui);
             return None;
         }
@@ -345,6 +387,7 @@ impl DesktopApp {
             "Visão geral",
             "Resumo local do cofre e das atividades recentes.",
         );
+        self.backup_actions(ui, &BackupChoice::DASHBOARD);
         match &self.dashboard {
             DashboardState::NotLoaded => {
                 message_card(
@@ -361,6 +404,162 @@ impl DesktopApp {
             ),
             DashboardState::Loaded(data) => render_dashboard_data(ui, data),
         }
+    }
+
+    // The web buttons, their confirmation and what is running. Shown only for a vault that was read.
+    fn backup_actions(&mut self, ui: &mut egui::Ui, choices: &[BackupChoice]) {
+        let Some(root) = self.dashboard_root.clone() else {
+            return;
+        };
+        if let Some(request) = &mut self.request {
+            let mut answer = None;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let title = format!("Iniciar {}?", request.choice.label());
+                let response = ui.heading(&title);
+                response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &title));
+                ui.label(format!("Cofre: {}", request.root.display()));
+                ui.label(format!("Programa: {}", request.program.display()));
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancelar");
+                    if std::mem::take(&mut request.focus) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                        answer = Some(false);
+                    } else if ui.button("Iniciar").clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if let Some(confirmed) = answer {
+                let request = self.request.take();
+                if let Some(request) = request.filter(|_| confirmed) {
+                    self.start_backup(request);
+                }
+                ui.ctx().request_repaint();
+            }
+        } else if matches!(self.dashboard, DashboardState::Loaded(_)) {
+            ui.horizontal_wrapped(|ui| {
+                for &choice in choices {
+                    let free = self.running.is_none() && !(self.busy && choice.is_backup());
+                    if ui
+                        .add_enabled(free, egui::Button::new(choice.label()))
+                        .clicked()
+                    {
+                        let absolute = std::path::absolute(&root).unwrap_or_else(|_| root.clone());
+                        self.notice = None;
+                        self.request = Some(Request {
+                            choice,
+                            program: resolve_program(&absolute, std::env::var_os("LOCALVAULT_CLI")),
+                            root: root.clone(),
+                            focus: true,
+                        });
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        }
+
+        let status = match &self.running {
+            Some(running) if running.root == root => Some(format!(
+                "Em execução: {}. Fechar a janela não interrompe.",
+                running.choice.label()
+            )),
+            Some(running) => Some(format!(
+                "{} ainda está em execução em outro cofre.",
+                running.choice.label()
+            )),
+            None if self.busy => Some(
+                "Há um backup em andamento neste cofre. Aguarde para iniciar outro.".to_owned(),
+            ),
+            None => self
+                .notice
+                .as_ref()
+                .filter(|(vault, _)| *vault == root)
+                .map(|(_, notice)| notice.clone()),
+        };
+        if let Some(status) = status {
+            let response = ui.label(&status);
+            response.widget_info(|| WidgetInfo::labeled(Role::Status, true, &status));
+        }
+        ui.add_space(16.0);
+    }
+
+    fn start_backup(&mut self, request: Request) {
+        let Request {
+            choice,
+            root,
+            program,
+            ..
+        } = request;
+        // Checked again here: another run may have started while the question was open.
+        if choice.is_backup() && backup_running(&root) {
+            self.busy = true;
+            return;
+        }
+        let absolute = std::path::absolute(&root).unwrap_or_else(|_| root.clone());
+        match (self.launcher)(&program, &absolute, choice) {
+            Ok(done) => {
+                self.followed_at = Instant::now();
+                self.running = Some(Running { choice, root, done });
+            }
+            Err(error) => {
+                self.notice = Some((
+                    root,
+                    format!(
+                        "Não foi possível iniciar {}: {error}. Confira a instalação da linha de \
+                         comando do L-Vault.",
+                        choice.label()
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Publishes the end of a run and reads the runs again while one is going on.
+    fn follow_runs(&mut self, context: &egui::Context) {
+        if let Some(busy) = self.busy_read.poll(context) {
+            self.busy = busy.unwrap_or(false);
+        }
+        if let Some(running) = &self.running {
+            let ended = match running.done.try_recv() {
+                Ok(code) => Some(code),
+                Err(TryRecvError::Disconnected) => Some(None),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(code) = ended {
+                let label = running.choice.label();
+                // The command line also exits with success when the run records failures.
+                let notice = match code {
+                    Some(0) => format!("{label} terminou. Confira a situação nas execuções."),
+                    Some(code) => format!(
+                        "{label} terminou com erro (código {code}). Veja o registro na pasta logs."
+                    ),
+                    None => format!("{label} terminou sem informar o resultado."),
+                };
+                let root = running.root.clone();
+                self.running = None;
+                if self.dashboard_root.as_ref() == Some(&root) {
+                    self.reload_dashboard();
+                }
+                self.notice = Some((root, notice));
+                context.request_repaint();
+                return;
+            }
+        }
+        if self.running.is_none() && !self.busy {
+            return;
+        }
+        if self.followed_at.elapsed() >= FOLLOW_INTERVAL {
+            self.followed_at = Instant::now();
+            if let Some(root) = self.dashboard_root.clone() {
+                let history_root = root.clone();
+                self.history_read.start(move || read_history(&history_root));
+                self.busy_read.start(move || Ok(backup_running(&root)));
+            }
+        }
+        context.request_repaint_after(FOLLOW_INTERVAL);
     }
 
     fn choose_root(&mut self, parent: &eframe::Frame) {
@@ -394,7 +593,12 @@ impl DesktopApp {
         if self.dashboard_root.as_ref() != Some(&root) {
             self.timeline_draft = TimelineQuery::default();
             self.timeline_query = TimelineQuery::default();
+            self.request = None;
+            self.busy = false;
         }
+        let activity_root = root.clone();
+        self.busy_read
+            .start(move || Ok(backup_running(&activity_root)));
         self.dashboard_root = Some(root.clone());
         self.health = None;
         self.history = None;
@@ -418,6 +622,7 @@ impl DesktopApp {
     }
 
     fn poll_reads(&mut self, context: &egui::Context) {
+        self.follow_runs(context);
         if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard = result.map_or(DashboardState::Unavailable, DashboardState::Loaded);
         }
@@ -425,7 +630,8 @@ impl DesktopApp {
             self.health = result.ok();
         }
         if let Some(result) = self.history_read.poll(context) {
-            self.history = result.ok();
+            // The index can be locked for a moment during a backup; keep the list already shown.
+            self.history = result.ok().or_else(|| self.history.take());
         }
         if let Some(result) = self.timeline_read.poll(context) {
             if !self.timeline_invalidated {
@@ -2547,6 +2753,8 @@ mod tests {
             let mut app = history_app(screen, 3);
             let history = app.history.as_mut().expect("synthetic history");
             history.errors[0].item = format!("C:/{}fim.eml", "pasta/".repeat(100));
+            app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
+            app.dashboard = DashboardState::Loaded(DashboardData::default());
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(1280.0, 800.0))
                 .with_theme(egui::Theme::Dark)
@@ -2564,6 +2772,196 @@ mod tests {
                 image.save(path).expect("save desktop screenshot evidence");
             }
         }
+    }
+
+    type Launches = std::rc::Rc<std::cell::RefCell<Vec<(PathBuf, BackupChoice)>>>;
+    type Finish = std::rc::Rc<std::cell::RefCell<Option<mpsc::Sender<Option<i32>>>>>;
+
+    // A loaded vault in an empty disposable folder, with a launcher that starts nothing.
+    fn vault_app(screen: Screen, name: &str) -> (DesktopApp, Launches, Finish) {
+        let root =
+            std::env::temp_dir().join(format!("lvault-actions-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("logs")).expect("create disposable test root");
+        let launches = Launches::default();
+        let finish = Finish::default();
+        let (seen, sender_slot) = (launches.clone(), finish.clone());
+        let app = DesktopApp {
+            screen,
+            dashboard_root: Some(root),
+            dashboard: DashboardState::Loaded(DashboardData::default()),
+            history: Some(synthetic_history(2)),
+            launcher: Box::new(move |_, root, choice| {
+                seen.borrow_mut().push((root.to_owned(), choice));
+                let (sender, receiver) = mpsc::channel();
+                *sender_slot.borrow_mut() = Some(sender);
+                Ok(receiver)
+            }),
+            ..DesktopApp::default()
+        };
+        (app, launches, finish)
+    }
+
+    fn harness_for(app: DesktopApp) -> Harness<'static, DesktopApp> {
+        Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app)
+    }
+
+    fn press(harness: &mut Harness<'_, DesktopApp>, label: &str) {
+        harness.get_by_role_and_label(Role::Button, label).click();
+        // Not `run`: a running backup keeps asking for another frame.
+        harness.step();
+        harness.step();
+    }
+
+    fn disabled(harness: &Harness<'_, DesktopApp>, label: &str) -> bool {
+        harness
+            .get_by_role_and_label(Role::Button, label)
+            .accesskit_node()
+            .is_disabled()
+    }
+
+    #[test]
+    fn a_backup_is_confirmed_first_and_cancel_starts_nothing() {
+        let (app, launches, _) = vault_app(Screen::Backups, "cancel");
+        let mut harness = harness_for(app);
+
+        press(&mut harness, "Somente Gmail");
+        harness.get_by_role_and_label(Role::Heading, "Iniciar Somente Gmail?");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Cancelar")
+                .is_focused()
+        );
+        assert!(launches.borrow().is_empty());
+
+        press(&mut harness, "Cancelar");
+        assert!(launches.borrow().is_empty());
+        assert!(!disabled(&harness, "Somente Gmail"));
+    }
+
+    #[test]
+    fn a_confirmed_backup_starts_once_is_followed_and_reports_its_end() {
+        let (app, launches, finish) = vault_app(Screen::Backups, "confirm");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let mut harness = harness_for(app);
+
+        press(&mut harness, "Verificar cofre");
+        press(&mut harness, "Iniciar");
+
+        assert_eq!(*launches.borrow(), [(root.clone(), BackupChoice::Verify)]);
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Em execução: Verificar cofre. Fechar a janela não interrompe.",
+        );
+        for choice in BackupChoice::ALL {
+            assert!(disabled(&harness, choice.label()), "{}", choice.label());
+        }
+
+        // The runs are read again behind the list, which stays on screen.
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        harness.step();
+        assert!(harness.state().history.is_some());
+        harness.get_by_label_contains("Execução 2: gmail");
+
+        finish
+            .borrow()
+            .as_ref()
+            .expect("started run")
+            .send(Some(3))
+            .expect("end the run");
+        harness.step();
+        harness.step();
+        assert!(harness.state().running.is_none());
+        assert_eq!(
+            harness
+                .state()
+                .notice
+                .as_ref()
+                .map(|(_, notice)| notice.as_str()),
+            Some("Verificar cofre terminou com erro (código 3). Veja o registro na pasta logs.")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_backup_is_not_started_while_another_one_holds_the_lock() {
+        let (app, launches, _) = vault_app(Screen::Backups, "busy");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let mut harness = harness_for(app);
+
+        press(&mut harness, "Somente Gmail");
+        // The lock appears while the question is open.
+        std::fs::write(root.join("logs/localvault_backup.lock"), "{}").expect("synthetic lock");
+        press(&mut harness, "Iniciar");
+
+        assert!(launches.borrow().is_empty());
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Há um backup em andamento neste cofre. Aguarde para iniciar outro.",
+        );
+        assert!(disabled(&harness, "Somente Gmail"));
+        assert!(!disabled(&harness, "Verificar cofre"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_reported() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "failure");
+        app.launcher = Box::new(|_, _, _| Err(std::io::Error::other("sem programa")));
+        let mut harness = harness_for(app);
+
+        press(&mut harness, "Somente Gmail");
+        press(&mut harness, "Iniciar");
+
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Não foi possível iniciar Somente Gmail: sem programa. Confira a instalação da linha \
+             de comando do L-Vault.",
+        );
+    }
+
+    #[test]
+    fn the_dashboard_offers_the_three_web_backups_only_for_a_loaded_vault() {
+        let (app, _, _) = vault_app(Screen::Dashboard, "dashboard");
+        let harness = harness_for(app);
+        for choice in BackupChoice::DASHBOARD {
+            harness.get_by_role_and_label(Role::Button, choice.label());
+        }
+        assert!(harness.query_by_label("Verificar cofre").is_none());
+
+        for dashboard in [DashboardState::Unavailable, DashboardState::NotLoaded] {
+            let (mut app, _, _) = vault_app(Screen::Dashboard, "unloaded");
+            app.dashboard = dashboard;
+            let harness = harness_for(app);
+            assert!(harness.query_by_label("Somente Gmail").is_none());
+        }
+    }
+
+    #[test]
+    fn a_backup_can_be_chosen_and_confirmed_from_the_keyboard() {
+        let (app, launches, _) = vault_app(Screen::Backups, "keyboard");
+        let mut harness = harness_for(app);
+
+        // Five navigation buttons, refresh, open and then the first routine.
+        for _ in 0..8 {
+            harness.key_press(egui::Key::Tab);
+            harness.step();
+        }
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Importar Takeout/Fotos")
+                .is_focused()
+        );
+        harness.key_press(egui::Key::Space);
+        harness.step();
+        harness.step();
+        harness.key_press(egui::Key::Tab);
+        harness.step();
+        harness.key_press(egui::Key::Space);
+        harness.step();
+
+        assert_eq!(launches.borrow().len(), 1);
+        assert_eq!(launches.borrow()[0].1, BackupChoice::PhotosTakeout);
     }
 
     // Where CI asks the render tests to leave their screenshots.
