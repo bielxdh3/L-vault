@@ -1427,7 +1427,7 @@ mod tests {
         ] {
             harness.get_by_role_and_label(Role::TextInput, label);
         }
-        for day in ["2026-01-02 UTC", "2026-01-03 UTC", "Data não identificada"] {
+        for day in ["2026-01-02", "2026-01-03 UTC", "Data não identificada"] {
             harness.get_by_role_and_label(Role::Heading, day);
         }
         harness.get_by_role_and_label(
@@ -1472,12 +1472,12 @@ mod tests {
         harness.get_by_role_and_label(Role::Heading, "2026-01-02 UTC");
         harness.get_by_role_and_label(
             Role::Label,
-            "Grupos por dia UTC; filtros usam o dia escrito na data original da origem.",
+            "Grupos por dia; horários confirmados usam UTC; filtros usam o dia escrito na data original da origem.",
         );
     }
 
     #[test]
-    fn timeline_groups_by_utc_day_and_keeps_each_original_date_visible() {
+    fn timeline_groups_confirmed_instants_by_utc_day_and_keeps_day_precision() {
         let event = |title: &str, value: &str, instant| TimelineItem {
             source: "gmail".to_owned(),
             identity: title.to_owned(),
@@ -1505,6 +1505,21 @@ mod tests {
                 event("UTC second", original_dates[1].1, 1_767_312_900_000_000),
                 event("Offset third", original_dates[2].1, 1_767_315_600_000_000),
                 TimelineItem {
+                    source: "photos".to_owned(),
+                    identity: "unknown-zone".to_owned(),
+                    media_type: "photo".to_owned(),
+                    title: "Unknown zone".to_owned(),
+                    timestamp: Some(crate::timeline::Timestamp {
+                        value: "2026-01-03T23:30:00-00:00".to_owned(),
+                        field: "exif_date",
+                        source: "exif",
+                        confidence: Confidence::Medium,
+                        has_time: false,
+                        instant: 1_767_398_400_000_000,
+                    }),
+                    ..TimelineItem::default()
+                },
+                TimelineItem {
                     source: "gmail".to_owned(),
                     identity: "Undated".to_owned(),
                     media_type: "email".to_owned(),
@@ -1512,7 +1527,7 @@ mod tests {
                     ..TimelineItem::default()
                 },
             ],
-            total: 4,
+            total: 5,
             page: 1,
             ..TimelineData::default()
         });
@@ -1523,7 +1538,10 @@ mod tests {
             .filter_map(|heading| heading.accesskit_node().label())
             .filter(|label| label.starts_with("2026-"))
             .collect();
-        assert_eq!(day_headings, ["2026-01-01 UTC", "2026-01-02 UTC"]);
+        assert_eq!(
+            day_headings,
+            ["2026-01-01 UTC", "2026-01-02 UTC", "2026-01-03"]
+        );
         harness.get_by_role_and_label(Role::Heading, "Data não identificada");
         for (title, value) in original_dates {
             harness.get_by_role_and_label(
@@ -1534,6 +1552,11 @@ mod tests {
                 ),
             );
         }
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Unknown zone. Foto · 2026-01-03. . Campo da data: exif_date · Origem: exif · \
+             Confiança: média · Precisão: data",
+        );
     }
 
     #[test]

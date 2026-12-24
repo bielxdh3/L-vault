@@ -684,6 +684,7 @@ mod tests {
         for (value, utc_day) in [
             ("2026-01-01T23:30:00Z", "2026-01-01"),
             ("2026-01-02T00:15:00Z", "2026-01-02"),
+            ("2026-01-02T00:15:00+00:00", "2026-01-02"),
             ("2026-01-01T22:00:00-03:00", "2026-01-02"),
         ] {
             let timestamp = evidence(
@@ -696,6 +697,7 @@ mod tests {
 
             assert_eq!(timestamp.utc_day(), utc_day);
             assert_eq!(timestamp.value, value);
+            assert!(timestamp.has_time);
         }
     }
 }

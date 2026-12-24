@@ -234,6 +234,68 @@ fn date_filter_uses_the_source_day_when_the_utc_heading_shows_the_next_day() {
 }
 
 #[test]
+fn unknown_exif_offset_without_takeout_time_uses_only_its_source_day() {
+    let vault = Vault::new("unknown-exif-offset");
+    vault.sql(
+        "INSERT INTO photo_items (filename, media_type, google_metadata_date, exif_date,
+                                 creation_date)
+         VALUES ('unknown-zone.jpg', 'photo', NULL,
+                 '2024-01-02T23:59:00-00:00', '2024-01-02T23:59:00-00:00'),
+                ('takeout.jpg', 'photo', '2024-01-02T04:00:00Z',
+                 '2024-01-02T23:59:00-00:00', '2024-01-02T04:00:00Z'),
+                ('confirmed.jpg', 'photo', '2024-01-02T12:00:00Z', NULL,
+                 '2024-01-02T12:00:00Z'),
+                ('creation-only.jpg', 'photo', NULL, NULL,
+                 '2024-01-02T23:59:00-00:00');",
+    );
+
+    let items = vault.read(&TimelineQuery::default()).items;
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "unknown-zone.jpg",
+            "creation-only.jpg",
+            "takeout.jpg",
+            "confirmed.jpg"
+        ]
+    );
+
+    let unknown = items
+        .iter()
+        .find(|item| item.title == "unknown-zone.jpg")
+        .and_then(|item| item.timestamp.as_ref())
+        .expect("unknown-zone EXIF date");
+    assert_eq!(unknown.value, "2024-01-02T23:59:00-00:00");
+    assert_eq!((unknown.field, unknown.source), ("exif_date", "exif"));
+    assert!(
+        !unknown.has_time,
+        "-00:00 does not confirm an absolute time"
+    );
+
+    let takeout = items
+        .iter()
+        .find(|item| item.title == "takeout.jpg")
+        .and_then(|item| item.timestamp.as_ref())
+        .expect("Takeout capture time");
+    assert_eq!(takeout.field, "google_metadata_date");
+    assert!(takeout.has_time);
+
+    let creation_only = items
+        .iter()
+        .find(|item| item.title == "creation-only.jpg")
+        .and_then(|item| item.timestamp.as_ref())
+        .expect("creation date evidence");
+    assert_eq!(
+        (creation_only.field, creation_only.source),
+        ("creation_date", "photo_index")
+    );
+    assert!(!creation_only.has_time);
+}
+
+#[test]
 fn person_filter_matches_unicode_case_folded_names() {
     let vault = Vault::new("unicode-casefold");
     let archived_name = "Gro\u{00df}";
