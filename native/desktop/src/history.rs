@@ -11,8 +11,6 @@ use crate::dashboard::{DashboardError, open_index};
 pub const RECENT_RUN_LIMIT: usize = 20;
 const RUN_LIMIT: usize = 50;
 const ERROR_LIMIT: usize = 100;
-const WARNING_LIMIT: usize = 20;
-const TEXT_LIMIT: usize = 500;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HistoryData {
@@ -33,8 +31,6 @@ pub struct HistoryRun {
     pub failed: i64,
     pub storage_added: i64,
     pub warnings: Vec<String>,
-    /// Warnings recorded beyond the ones kept in `warnings`.
-    pub hidden_warnings: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,9 +63,9 @@ pub fn read_history(root: &Path) -> Result<HistoryData, DashboardError> {
     let errors = statement
         .query_map([ERROR_LIMIT as i64], |row| {
             Ok(HistoryError {
-                source: clipped(&row.get::<_, Option<String>>(0)?.unwrap_or_default()),
-                item: clipped(&row.get::<_, Option<String>>(1)?.unwrap_or_default()),
-                error: clipped(&row.get::<_, String>(2)?),
+                source: row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                item: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                error: row.get(2)?,
             })
         })
         .map_err(unreadable)?
@@ -80,7 +76,6 @@ pub fn read_history(root: &Path) -> Result<HistoryData, DashboardError> {
 }
 
 fn run_from(row: &Row<'_>) -> rusqlite::Result<HistoryRun> {
-    let (warnings, hidden_warnings) = warnings_from(row.get::<_, Option<String>>(10)?);
     Ok(HistoryRun {
         id: row.get(0)?,
         source: row.get(1)?,
@@ -92,32 +87,20 @@ fn run_from(row: &Row<'_>) -> rusqlite::Result<HistoryRun> {
         duplicates: row.get(7)?,
         failed: row.get(8)?,
         storage_added: row.get(9)?,
-        warnings,
-        hidden_warnings,
+        warnings: warnings_from(row.get(10)?),
     })
 }
 
 // The column holds a JSON list, which is also YAML. Anything else is shown as it was written.
-fn warnings_from(recorded: Option<String>) -> (Vec<String>, usize) {
+fn warnings_from(recorded: Option<String>) -> Vec<String> {
     let Some(recorded) = recorded.filter(|text| !text.trim().is_empty()) else {
-        return (Vec::new(), 0);
+        return Vec::new();
     };
-    let all: Vec<String> = match YamlLoader::load_from_str(&recorded)
+    match YamlLoader::load_from_str(&recorded)
         .ok()
         .and_then(|documents| documents.into_iter().next())
     {
         Some(Yaml::Array(items)) => items.into_iter().filter_map(Yaml::into_string).collect(),
         _ => vec![recorded],
-    };
-    let hidden = all.len().saturating_sub(WARNING_LIMIT);
-    let shown = all.iter().take(WARNING_LIMIT).map(|text| clipped(text));
-    (shown.collect(), hidden)
-}
-
-// A traceback or a huge path must not take over the list.
-fn clipped(text: &str) -> String {
-    match text.char_indices().nth(TEXT_LIMIT) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
     }
 }

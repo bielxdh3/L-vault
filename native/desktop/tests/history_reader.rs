@@ -97,7 +97,6 @@ fn a_run_is_read_with_its_counts_and_warnings() {
         (7, 3, 1, 2_097_152)
     );
     assert_eq!(run.warnings, ["Arquivo \"a\" não lido.", "C:\\pasta"]);
-    assert_eq!(run.hidden_warnings, 0);
 }
 
 #[test]
@@ -118,7 +117,7 @@ fn runs_are_the_fifty_newest_first() {
 }
 
 #[test]
-fn warnings_are_bounded_and_unexpected_text_is_kept() {
+fn every_warning_is_kept_whole_and_unexpected_text_too() {
     let root = TestRoot::new();
     let index = create_index(root.path());
     let many = (0..23)
@@ -132,11 +131,28 @@ fn warnings_are_bounded_and_unexpected_text_is_kept() {
 
     let runs = read_history(root.path()).expect("read history").runs;
 
-    assert_eq!(runs[0].warnings, [format!("{}…", "é".repeat(500))]);
-    assert_eq!(runs[1].warnings.len(), 20);
-    assert_eq!(runs[1].hidden_warnings, 3);
+    assert_eq!(runs[0].warnings, ["é".repeat(600)]);
+    assert_eq!(runs[1].warnings.len(), 23);
     assert!(runs[2].warnings.is_empty());
     assert_eq!(runs[3].warnings, ["texto solto: sem lista"]);
+}
+
+#[test]
+fn a_long_error_keeps_its_whole_path_and_message() {
+    let root = TestRoot::new();
+    let index = create_index(root.path());
+    let item = format!("C:/{}fim.eml", "pasta/".repeat(200));
+    let message = format!("{}causa real", "rastro ".repeat(200));
+    index
+        .execute(
+            "INSERT INTO import_errors (source, item_path, error) VALUES ('gmail', ?1, ?2)",
+            [&item, &message],
+        )
+        .expect("insert synthetic error");
+
+    let errors = read_history(root.path()).expect("read history").errors;
+
+    assert_eq!((&errors[0].item, &errors[0].error), (&item, &message));
 }
 
 #[test]

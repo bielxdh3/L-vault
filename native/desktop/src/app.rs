@@ -12,6 +12,9 @@ use crate::timeline::{
 };
 
 const NAVIGATION_WIDTH: f32 = 224.0;
+// How much of the recorded diagnostics a report row shows before its details are opened.
+const WARNING_LIMIT: usize = 20;
+const EXCERPT_LIMIT: usize = 500;
 
 type Read<T> = Receiver<Result<T, DashboardError>>;
 type Job<T> = Box<dyn FnOnce() -> Result<T, DashboardError> + Send>;
@@ -777,10 +780,12 @@ fn render_reports(ui: &mut egui::Ui, history: &HistoryData) {
                 let mut warnings: Vec<String> = run
                     .warnings
                     .iter()
-                    .map(|warning| format!("Aviso: {warning}"))
+                    .take(WARNING_LIMIT)
+                    .map(|warning| format!("Aviso: {}", excerpt(warning)))
                     .collect();
-                if run.hidden_warnings > 0 {
-                    warnings.push(format!("Mais {} aviso(s).", run.hidden_warnings));
+                let hidden = run.warnings.len().saturating_sub(WARNING_LIMIT);
+                if hidden > 0 {
+                    warnings.push(format!("Mais {hidden} aviso(s)."));
                 }
                 let spoken = format!(
                     "{title}. {status}. {times}. {counts}. {}",
@@ -797,6 +802,14 @@ fn render_reports(ui: &mut egui::Ui, history: &HistoryData) {
                         ui.label(warning);
                     }
                 });
+                if hidden > 0 || run.warnings.iter().any(|warning| is_long(warning)) {
+                    full_text(
+                        ui,
+                        &format!("Todos os avisos da execução {}", run.id),
+                        "Copiar avisos",
+                        &run.warnings.join("\n"),
+                    );
+                }
             }
 
             ui.add_space(20.0);
@@ -808,13 +821,52 @@ fn render_reports(ui: &mut egui::Ui, history: &HistoryData) {
             for (index, error) in history.errors.iter().enumerate() {
                 let title = format!("Erro {}: {}", index + 1, or_unknown(&error.source));
                 let item = or_unknown(&error.item);
-                let spoken = format!("{title}. {item}. {}", error.error);
+                let (short_item, message) = (excerpt(item), excerpt(&error.error));
+                let spoken = format!("{title}. {short_item}. {message}");
                 focusable_row(ui, &title, &spoken, |ui| {
-                    ui.label(item);
-                    ui.label(&error.error);
+                    ui.label(&short_item);
+                    ui.label(&message);
                 });
+                if is_long(item) || is_long(&error.error) {
+                    full_text(
+                        ui,
+                        &format!("Detalhes completos do erro {}", index + 1),
+                        "Copiar caminho e mensagem",
+                        &format!("{item}\n{}", error.error),
+                    );
+                }
             }
         });
+}
+
+fn is_long(text: &str) -> bool {
+    text.chars().nth(EXCERPT_LIMIT).is_some()
+}
+
+// A traceback or a huge path must not take over the list.
+fn excerpt(text: &str) -> String {
+    match text.char_indices().nth(EXCERPT_LIMIT) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+// What an excerpt left out: opened from the keyboard, then read or copied.
+fn full_text(ui: &mut egui::Ui, title: &str, copy: &str, text: &str) {
+    let details = ui.collapsing(title, |ui| {
+        let button = ui.button(copy);
+        if button.gained_focus() {
+            button.scroll_to_me(None);
+        }
+        if button.clicked() {
+            ui.ctx().copy_text(text.to_owned());
+        }
+        ui.label(text);
+    });
+    if details.header_response.gained_focus() {
+        details.header_response.scroll_to_me(None);
+    }
+    ui.add_space(4.0);
 }
 
 // The id keeps two runs of the same kind apart.
@@ -2383,6 +2435,65 @@ mod tests {
     }
 
     #[test]
+    fn a_long_error_can_be_opened_read_and_copied_from_the_keyboard() {
+        let item = format!("C:/{}fim.eml", "pasta/".repeat(100));
+        let message = format!("{}causa real", "rastro ".repeat(100));
+        let mut app = history_app(Screen::Reports, 1);
+        let error = &mut app.history.as_mut().expect("synthetic history").errors[0];
+        error.item = item.clone();
+        error.error = message.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+        assert!(harness.query_by_label_contains("causa real").is_none());
+
+        // Five navigation buttons, the open action, one run, one error and then its details.
+        for _ in 0..9 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        assert!(
+            harness
+                .get_by_label("Detalhes completos do erro 1")
+                .is_focused()
+        );
+        harness.key_press(egui::Key::Space);
+        harness.run();
+        let full = format!("{item}\n{message}");
+        harness.get_by_label(&full);
+
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Copiar caminho e mensagem")
+                .is_focused()
+        );
+        harness.key_press(egui::Key::Space);
+        let mut copied = None;
+        for _ in 0..4 {
+            harness.step();
+            for command in &harness.output().platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    copied = Some(text.clone());
+                }
+            }
+        }
+        assert_eq!(copied, Some(full));
+    }
+
+    #[test]
+    fn warnings_left_out_of_a_row_are_offered_in_full() {
+        let mut app = history_app(Screen::Reports, 1);
+        app.history.as_mut().expect("synthetic history").runs[0].warnings =
+            (1..=23).map(|number| format!("aviso {number}")).collect();
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        harness.get_by_label("Mais 3 aviso(s).");
+        harness.get_by_label("Todos os avisos da execução 1");
+    }
+
+    #[test]
     fn history_screens_say_why_they_are_empty() {
         for screen in [Screen::Backups, Screen::Reports] {
             let closed = DesktopApp {
@@ -2430,6 +2541,10 @@ mod tests {
             (Screen::Backups, "backups-dark-1280x800.png"),
             (Screen::Reports, "reports-dark-1280x800.png"),
         ] {
+            // Fewer runs than the list test, so a long error shows in the reports render.
+            let mut app = history_app(screen, 3);
+            let history = app.history.as_mut().expect("synthetic history");
+            history.errors[0].item = format!("C:/{}fim.eml", "pasta/".repeat(100));
             let mut harness = Harness::builder()
                 .with_size(egui::vec2(1280.0, 800.0))
                 .with_theme(egui::Theme::Dark)
@@ -2437,7 +2552,7 @@ mod tests {
                     |ui, app: &mut DesktopApp| {
                         egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
                     },
-                    history_app(screen, 6),
+                    app,
                 );
             harness.run();
 
