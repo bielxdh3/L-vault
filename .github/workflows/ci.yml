@@ -10,7 +10,6 @@ on:
       - gptop02/rust-integrity-foundation
       - gptop02/rust-catalog-projection
       - gptop02/rust-package-prototype
-      - bielxdh3/l99e
 
 permissions:
   contents: read
