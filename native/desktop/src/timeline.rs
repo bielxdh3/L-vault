@@ -162,11 +162,12 @@ pub fn read_timeline(root: &Path, query: &TimelineQuery) -> Result<TimelineData,
     })
 }
 
-// Dated events first, oldest to newest; the rest only makes the order stable.
-fn sort_key(item: &TimelineItem) -> (bool, i64, &str, &str, &str) {
+// Precision keeps day-only and confirmed-time headings contiguous on a midnight tie.
+fn sort_key(item: &TimelineItem) -> (bool, i64, bool, &str, &str, &str) {
     (
         item.timestamp.is_none(),
         item.timestamp.as_ref().map_or(0, |time| time.order_key),
+        item.timestamp.as_ref().is_some_and(|time| time.has_time),
         &item.source,
         &item.media_type,
         &item.identity,

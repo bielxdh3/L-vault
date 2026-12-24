@@ -85,13 +85,14 @@ fn foundation_does_not_expose_unimplemented_operations() {
 }
 
 #[test]
-fn minimum_window_keeps_both_screens_reachable() {
+fn minimum_window_keeps_all_screens_reachable() {
     let harness = Harness::builder()
         .with_size(eframe::egui::vec2(900.0, 620.0))
         .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
 
     harness.get_by_role_and_label(Role::Button, "Dashboard");
     harness.get_by_role_and_label(Role::Button, "Saúde");
+    harness.get_by_role_and_label(Role::Button, "Linha do tempo");
 }
 
 #[test]

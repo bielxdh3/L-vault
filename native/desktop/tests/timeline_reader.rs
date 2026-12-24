@@ -109,6 +109,37 @@ fn events_are_ordered_by_instant_with_undated_ones_last() {
 }
 
 #[test]
+fn same_day_events_sort_by_precision_before_identity() {
+    let vault = Vault::new("same-day-precision-order");
+    vault.sql(
+        "INSERT INTO photo_items (filename, media_type, google_metadata_date)
+         VALUES ('date-only-first.jpg', 'photo', '2026-01-02'),
+                ('confirmed-midnight.jpg', 'photo', '2026-01-02T00:00:00Z'),
+                ('date-only-last.jpg', 'photo', '2026-01-02');",
+    );
+
+    let items = vault.read(&TimelineQuery::default()).items;
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "date-only-first.jpg",
+            "date-only-last.jpg",
+            "confirmed-midnight.jpg"
+        ]
+    );
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.timestamp.as_ref().is_some_and(|time| time.has_time))
+            .collect::<Vec<_>>(),
+        [false, false, true]
+    );
+}
+
+#[test]
 fn each_event_states_where_its_date_came_from() {
     let vault = mixed_vault("evidence");
     let items = vault.read(&TimelineQuery::default()).items;
