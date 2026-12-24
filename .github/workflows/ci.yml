@@ -7,6 +7,8 @@ on:
   pull_request:
     branches:
       - main
+      # Temporary, for the stacked #109: remove when its base becomes main.
+      - bielxdh3/l99f
       - gptop02/rust-integrity-foundation
       - gptop02/rust-catalog-projection
       - gptop02/rust-package-prototype
