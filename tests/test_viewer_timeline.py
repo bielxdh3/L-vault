@@ -88,6 +88,33 @@ def test_timeline_is_authenticated_and_renders_paged_items_with_timestamp_proven
     assert beyond_last_page.headers["location"] == "/timeline?page=2"
 
 
+def test_timeline_filters_email_dates_with_attached_numeric_offsets(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    with db.connect(p.db) as conn:
+        conn.executemany(
+            """INSERT INTO gmail_messages
+               (gmail_id, subject, message_date, eml_path, raw_sha256, source)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [
+                ("negative-offset", "Negative offset", "Fri, 21 Nov 1997 09:55:06-0600",
+                 str(tmp_path / "private" / "negative.eml"), "synthetic-negative", "gmail_api"),
+                ("positive-offset", "Positive offset", "Fri, 21 Nov 1997 09:55:06+0530",
+                 str(tmp_path / "private" / "positive.eml"), "synthetic-positive", "gmail_api"),
+            ],
+        )
+
+    response = client.get("/timeline?date_from=1997-11-21&date_to=1997-11-21")
+
+    assert response.status_code == 200
+    assert "Itens 1-2 de 2" in response.text
+    assert "Negative offset" in response.text
+    assert "Positive offset" in response.text
+    assert "1997-11-21T09:55:06-06:00" in response.text
+    assert "1997-11-21T09:55:06+05:30" in response.text
+
+
 def test_timeline_filters_sources_media_dates_and_preserves_filters_across_pages(tmp_path: Path):
     client, p = _client(tmp_path)
     client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)

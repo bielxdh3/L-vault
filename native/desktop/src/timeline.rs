@@ -637,8 +637,18 @@ fn email_date(header: &str) -> Option<String> {
         (_, year) => year,
     };
     days_from_civil(year, month, day)?;
-    let clock = parse_clock(parts.next()?)?;
-    let zone = match parts.next() {
+    let time = parts.next()?;
+    let (clock, attached_zone) = match time.find(['+', '-']) {
+        Some(sign) => (&time[..sign], Some(&time[sign..])),
+        None => (time, None),
+    };
+    let clock = parse_clock(clock)?;
+    let zone = match (attached_zone, parts.next()) {
+        (Some(_), Some(_)) => return None,
+        (Some(zone), None) => Some(zone),
+        (None, zone) => zone,
+    };
+    let zone = match zone {
         // `-0000` states that the zone is unknown.
         Some("-0000") | None => String::new(),
         Some(zone) => {

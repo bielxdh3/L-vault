@@ -143,6 +143,55 @@ fn each_event_states_where_its_date_came_from() {
 }
 
 #[test]
+fn email_date_headers_keep_attached_numeric_offsets_and_remain_filterable() {
+    let vault = Vault::new("attached-email-offsets");
+    vault.sql(
+        "INSERT INTO gmail_messages (gmail_id, subject, message_date)
+         VALUES ('negative-offset', 'Negative offset',
+                 'Fri, 21 Nov 1997 09:55:06-0600'),
+                ('positive-offset', 'Positive offset',
+                 'Fri, 21 Nov 1997 09:55:06+0530');",
+    );
+    let items = vault.read(&TimelineQuery::default()).items;
+
+    let negative = items
+        .iter()
+        .find(|item| item.title == "Negative offset")
+        .expect("negative-offset mail");
+    assert_eq!(
+        negative.timestamp.as_ref().map(|date| date.value.as_str()),
+        Some("1997-11-21T09:55:06-06:00")
+    );
+    assert_eq!(
+        negative.timestamp.as_ref().map(|date| date.has_time),
+        Some(true)
+    );
+
+    let positive = items
+        .iter()
+        .find(|item| item.title == "Positive offset")
+        .expect("positive-offset mail");
+    assert_eq!(
+        positive.timestamp.as_ref().map(|date| date.value.as_str()),
+        Some("1997-11-21T09:55:06+05:30")
+    );
+    assert_eq!(
+        positive.timestamp.as_ref().map(|date| date.has_time),
+        Some(true)
+    );
+
+    let day_filter = TimelineQuery {
+        date_from: "1997-11-21".to_owned(),
+        date_to: "1997-11-21".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(
+        vault.titles(day_filter),
+        ["Positive offset", "Negative offset"]
+    );
+}
+
+#[test]
 fn copies_are_one_event_represented_by_the_best_evidence() {
     let vault = mixed_vault("copies");
     let data = vault.read(&TimelineQuery::default());
