@@ -25,7 +25,14 @@ fn dashboard_open_action_is_keyboard_reachable() {
     let mut harness =
         Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), DesktopApp::default());
 
-    for label in ["Dashboard", "Saúde", "Linha do tempo", "Abrir cofre"] {
+    for label in [
+        "Dashboard",
+        "Saúde",
+        "Backups",
+        "Linha do tempo",
+        "Relatórios",
+        "Abrir cofre",
+    ] {
         harness.key_press(eframe::egui::Key::Tab);
         harness.run();
         assert!(
@@ -93,6 +100,8 @@ fn minimum_window_keeps_all_screens_reachable() {
     harness.get_by_role_and_label(Role::Button, "Dashboard");
     harness.get_by_role_and_label(Role::Button, "Saúde");
     harness.get_by_role_and_label(Role::Button, "Linha do tempo");
+    harness.get_by_role_and_label(Role::Button, "Backups");
+    harness.get_by_role_and_label(Role::Button, "Relatórios");
 }
 
 #[test]

@@ -23,6 +23,7 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - Health results are written as text ("OK" or "Atenção"), not signalled by color alone. The focused row's accessible name includes its result. Tab walks the checks, indicators, runs and the not-yet-evaluated note at 900×620 and scrolls the focused row into view.
 - Timeline filters are labelled text fields and lists. An unusable date disables "Filtrar" and states why in a Status message. Each event's accessible name includes its kind, date and date origin.
 - Tab walks a full timeline page at 900×620 and scrolls the focused event into view.
+- Backups and Relatórios list runs and errors as focusable rows whose accessible names carry status, times, counts and warnings; Tab reaches the last error at 900×620. Their 1280×800 renders are in the CI artifact and are not committed.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 
 ## Validation limits
