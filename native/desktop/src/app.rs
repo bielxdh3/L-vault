@@ -1493,7 +1493,7 @@ mod tests {
 
     #[test]
     fn timeline_groups_confirmed_instants_by_utc_day_and_keeps_day_precision() {
-        let event = |title: &str, value: &str, instant| TimelineItem {
+        let event = |title: &str, value: &str, order_key| TimelineItem {
             source: "gmail".to_owned(),
             identity: title.to_owned(),
             media_type: "email".to_owned(),
@@ -1504,7 +1504,7 @@ mod tests {
                 source: "email_date_header",
                 confidence: Confidence::Medium,
                 has_time: true,
-                instant,
+                order_key,
             }),
             ..TimelineItem::default()
         };

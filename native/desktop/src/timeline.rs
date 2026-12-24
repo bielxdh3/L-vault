@@ -717,5 +717,6 @@ mod tests {
         assert_eq!(timestamp.group_day(), "2026-01-03");
         assert_eq!(timestamp.value, value);
         assert!(!timestamp.has_time);
+        assert_eq!(timestamp.order_key, 1_767_398_400_000_000);
     }
 }
