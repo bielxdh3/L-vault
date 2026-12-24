@@ -6,6 +6,7 @@ use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
 use crate::health::{HealthData, read_health};
+use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
@@ -64,7 +65,9 @@ impl<T: Send + 'static> Reader<T> {
 pub enum Screen {
     Dashboard,
     Health,
+    Backups,
     Timeline,
+    Reports,
 }
 
 pub struct DesktopApp {
@@ -76,6 +79,9 @@ pub struct DesktopApp {
     // Each read publishes on its own, so a slow one does not hold the other screen back.
     dashboard_read: Reader<DashboardData>,
     health_read: Reader<HealthData>,
+    // Shared by backups and reports. `None` with no read pending means it could not be read.
+    history: Option<HistoryData>,
+    history_read: Reader<HistoryData>,
     // `None` with no timeline read pending means the catalog could not be read.
     timeline: Option<TimelineData>,
     timeline_read: Reader<TimelineData>,
@@ -104,6 +110,8 @@ impl Default for DesktopApp {
             health: None,
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
+            history: None,
+            history_read: Reader::new("lvault-history-read"),
             timeline: None,
             timeline_read: Reader::new("lvault-timeline-read"),
             timeline_invalidated: false,
@@ -154,7 +162,9 @@ impl DesktopApp {
         match self.screen {
             Screen::Dashboard => self.dashboard_content(ui),
             Screen::Health => self.health_content(ui),
+            Screen::Backups => self.backups_content(ui),
             Screen::Timeline => self.timeline_content(ui),
+            Screen::Reports => self.reports_content(ui),
         }
     }
 
@@ -166,6 +176,7 @@ impl DesktopApp {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
             Screen::Health => self.health_read.pending(),
             Screen::Timeline => self.timeline_read.pending(),
+            Screen::Backups | Screen::Reports => self.history_read.pending(),
         };
 
         ui.horizontal_top(|ui| {
@@ -219,6 +230,52 @@ impl DesktopApp {
                 "Não foi possível ler os registros de saúde do índice local.",
             ),
         }
+    }
+
+    fn backups_content(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Backups",
+            "Execuções recentes. Esta versão ainda não inicia backups.",
+        );
+        if let Some(history) = self.history_or_card(ui) {
+            render_backups(ui, history);
+        }
+    }
+
+    fn reports_content(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Relatórios",
+            "Histórico limitado de execuções e erros locais.",
+        );
+        if let Some(history) = self.history_or_card(ui) {
+            render_reports(ui, history);
+        }
+    }
+
+    // The history, or a card saying why there is none to show.
+    fn history_or_card(&self, ui: &mut egui::Ui) -> Option<&HistoryData> {
+        if self.history_read.pending() {
+            loading_card(ui);
+            return None;
+        }
+        if self.history.is_none() {
+            if self.dashboard_root.is_none() {
+                message_card(
+                    ui,
+                    "Nenhum cofre aberto",
+                    "Abra um cofre para ver o histórico.",
+                );
+            } else {
+                message_card(
+                    ui,
+                    "Histórico indisponível",
+                    "Não foi possível ler as execuções do índice local.",
+                );
+            }
+        }
+        self.history.as_ref()
     }
 
     fn timeline_content(&mut self, ui: &mut egui::Ui) {
@@ -337,6 +394,7 @@ impl DesktopApp {
         }
         self.dashboard_root = Some(root.clone());
         self.health = None;
+        self.history = None;
         self.timeline = None;
         self.timeline_invalidated = true;
         if self.screen == Screen::Timeline {
@@ -344,6 +402,8 @@ impl DesktopApp {
         } else {
             self.timeline_read.queued = None;
         }
+        let history_root = root.clone();
+        self.history_read.start(move || read_history(&history_root));
         let health_root = root.clone();
         self.health_read.start(move || read_health(&health_root));
         self.dashboard_read.start(move || read_dashboard(&root));
@@ -360,6 +420,9 @@ impl DesktopApp {
         }
         if let Some(result) = self.health_read.poll(context) {
             self.health = result.ok();
+        }
+        if let Some(result) = self.history_read.poll(context) {
+            self.history = result.ok();
         }
         if let Some(result) = self.timeline_read.poll(context) {
             if !self.timeline_invalidated {
@@ -401,6 +464,16 @@ impl DesktopApp {
         if ui
             .add_sized(
                 [NAVIGATION_WIDTH - 28.0, 42.0],
+                egui::Button::new("Backups").selected(self.screen == Screen::Backups),
+            )
+            .clicked()
+        {
+            self.screen = Screen::Backups;
+        }
+
+        if ui
+            .add_sized(
+                [NAVIGATION_WIDTH - 28.0, 42.0],
                 egui::Button::new("Linha do tempo").selected(self.screen == Screen::Timeline),
             )
             .clicked()
@@ -411,6 +484,16 @@ impl DesktopApp {
             {
                 self.load_timeline();
             }
+        }
+
+        if ui
+            .add_sized(
+                [NAVIGATION_WIDTH - 28.0, 42.0],
+                egui::Button::new("Relatórios").selected(self.screen == Screen::Reports),
+            )
+            .clicked()
+        {
+            self.screen = Screen::Reports;
         }
     }
 }
@@ -645,6 +728,111 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             let missing = "Réplica, ensaio de restauração, agendador do Windows e clone de dados.";
             focusable_row(ui, missing, missing, |_| {});
         });
+}
+
+fn render_backups(ui: &mut egui::Ui, history: &HistoryData) {
+    egui::ScrollArea::vertical()
+        .id_salt("backups")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            heading(ui, "Execuções recentes");
+            ui.add_space(8.0);
+            if history.runs.is_empty() {
+                ui.label("Nenhuma execução registrada.");
+            }
+            for run in history.runs.iter().take(RECENT_RUN_LIMIT) {
+                let title = run_title(run);
+                let status = format!("Situação: {}", run.status);
+                let times = run_times(run);
+                let spoken = format!("{title}. {status}. {times}");
+                focusable_row(ui, &title, &spoken, |ui| {
+                    ui.label(&status);
+                    ui.label(&times);
+                });
+            }
+        });
+}
+
+fn render_reports(ui: &mut egui::Ui, history: &HistoryData) {
+    egui::ScrollArea::vertical()
+        .id_salt("reports")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            heading(ui, "Histórico de execuções");
+            ui.add_space(8.0);
+            if history.runs.is_empty() {
+                ui.label("Nenhuma execução registrada.");
+            }
+            for run in &history.runs {
+                let title = run_title(run);
+                let status = format!("Situação: {}", run.status);
+                let times = run_times(run);
+                let counts = format!(
+                    "Importados: {} · Duplicados ignorados: {} · Falhas: {} · Adicionado: {:.2} MiB",
+                    run.imported,
+                    run.duplicates,
+                    run.failed,
+                    run.storage_added as f64 / 1_048_576.0
+                );
+                let mut warnings: Vec<String> = run
+                    .warnings
+                    .iter()
+                    .map(|warning| format!("Aviso: {warning}"))
+                    .collect();
+                if run.hidden_warnings > 0 {
+                    warnings.push(format!("Mais {} aviso(s).", run.hidden_warnings));
+                }
+                let spoken = format!(
+                    "{title}. {status}. {times}. {counts}. {}",
+                    warnings.join(" ")
+                );
+                focusable_row(ui, &title, &spoken, |ui| {
+                    ui.label(&status);
+                    ui.label(&times);
+                    ui.label(&counts);
+                    for warning in &warnings {
+                        ui.label(warning);
+                    }
+                });
+            }
+
+            ui.add_space(20.0);
+            heading(ui, "Erros recentes");
+            ui.add_space(8.0);
+            if history.errors.is_empty() {
+                ui.label("Nenhum erro recente registrado.");
+            }
+            for (index, error) in history.errors.iter().enumerate() {
+                let title = format!("Erro {}: {}", index + 1, or_unknown(&error.source));
+                let item = or_unknown(&error.item);
+                let spoken = format!("{title}. {item}. {}", error.error);
+                focusable_row(ui, &title, &spoken, |ui| {
+                    ui.label(item);
+                    ui.label(&error.error);
+                });
+            }
+        });
+}
+
+// The id keeps two runs of the same kind apart.
+fn run_title(run: &HistoryRun) -> String {
+    format!("Execução {}: {} · {}", run.id, run.source, run.mode)
+}
+
+fn run_times(run: &HistoryRun) -> String {
+    format!(
+        "Início: {} · Fim: {}",
+        run.started_at,
+        run.finished_at.as_deref().unwrap_or("não registrado")
+    )
+}
+
+fn or_unknown(text: &str) -> &str {
+    if text.is_empty() {
+        "não informado"
+    } else {
+        text
+    }
 }
 
 fn source_name(source: &str) -> &str {
@@ -1151,8 +1339,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Three navigation buttons and the open action come before the 25 rows.
-        for _ in 0..29 {
+        // Five navigation buttons and the open action come before the 25 rows.
+        for _ in 0..31 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -1285,8 +1473,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Three navigation buttons, the open action, six checks, four indicators and one run.
-        for _ in 0..15 {
+        // Five navigation buttons, the open action, six checks, four indicators and one run.
+        for _ in 0..17 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -1309,8 +1497,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // One stop past the last run, which the test above reaches with 15.
-        for _ in 0..16 {
+        // One stop past the last run, which the test above reaches with 17.
+        for _ in 0..18 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2023,7 +2211,7 @@ mod tests {
         let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
 
         // Navigation, header actions, filters and paging come first.
-        for _ in 0..40 {
+        for _ in 0..42 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             if harness
@@ -2064,6 +2252,173 @@ mod tests {
             harness.run();
 
             let image = harness.render().expect("render the timeline screen");
+            assert_eq!(image.dimensions(), (1280, 800));
+            if let Some(path) = evidence_path(name) {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
+    }
+
+    fn synthetic_history(runs: i64) -> HistoryData {
+        HistoryData {
+            runs: (1..=runs)
+                .rev()
+                .map(|id| HistoryRun {
+                    id,
+                    source: "gmail".to_owned(),
+                    mode: "api".to_owned(),
+                    status: "warning".to_owned(),
+                    started_at: "2026-01-02T03:04:05+00:00".to_owned(),
+                    imported: 4,
+                    duplicates: 2,
+                    failed: 1,
+                    storage_added: 1_572_864,
+                    warnings: vec!["aviso sintético".to_owned()],
+                    ..HistoryRun::default()
+                })
+                .collect(),
+            errors: vec![crate::history::HistoryError {
+                source: "gmail".to_owned(),
+                item: String::new(),
+                error: "falha sintética".to_owned(),
+            }],
+        }
+    }
+
+    fn history_app(screen: Screen, runs: i64) -> DesktopApp {
+        DesktopApp {
+            screen,
+            history: Some(synthetic_history(runs)),
+            ..DesktopApp::default()
+        }
+    }
+
+    #[test]
+    fn backups_screen_lists_only_the_twenty_newest_runs() {
+        let harness = Harness::new_ui_state(
+            |ui, app: &mut DesktopApp| app.ui(ui),
+            history_app(Screen::Backups, 21),
+        );
+
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Execução 21: gmail · api. Situação: warning. \
+             Início: 2026-01-02T03:04:05+00:00 · Fim: não registrado",
+        );
+        harness.get_by_label_contains("Execução 2: gmail");
+        assert!(
+            harness
+                .query_by_label_contains("Execução 1: gmail")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reports_screen_speaks_counts_warnings_and_errors() {
+        let harness = Harness::new_ui_state(
+            |ui, app: &mut DesktopApp| app.ui(ui),
+            history_app(Screen::Reports, 1),
+        );
+
+        harness.get_by_role_and_label(Role::Heading, "Histórico de execuções");
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Execução 1: gmail · api. Situação: warning. \
+             Início: 2026-01-02T03:04:05+00:00 · Fim: não registrado. \
+             Importados: 4 · Duplicados ignorados: 2 · Falhas: 1 · Adicionado: 1.50 MiB. \
+             Aviso: aviso sintético",
+        );
+        harness.get_by_role_and_label(Role::Heading, "Erros recentes");
+        harness.get_by_role_and_label(Role::Label, "Erro 1: gmail. não informado. falha sintética");
+    }
+
+    #[test]
+    fn keyboard_focus_scrolls_the_reports_to_the_last_error() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| app.ui(ui),
+                history_app(Screen::Reports, 12),
+            );
+
+        // Five navigation buttons, the open action, twelve runs and one error.
+        for _ in 0..19 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+
+        let last = harness.get_by_label_contains("Erro 1: gmail. ");
+        assert!(
+            last.is_focused(),
+            "the error row should be reachable by Tab"
+        );
+        assert!(
+            last.rect().bottom() <= 620.0,
+            "the focused row should be scrolled into view: {:?}",
+            last.rect()
+        );
+    }
+
+    #[test]
+    fn history_screens_say_why_they_are_empty() {
+        for screen in [Screen::Backups, Screen::Reports] {
+            let closed = DesktopApp {
+                screen,
+                ..DesktopApp::default()
+            };
+            let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), closed);
+            harness.get_by_role_and_label(Role::Heading, "Nenhum cofre aberto");
+
+            let unreadable = DesktopApp {
+                screen,
+                dashboard_root: Some(PathBuf::from("C:/synthetic-vault")),
+                ..DesktopApp::default()
+            };
+            let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), unreadable);
+            harness.get_by_role_and_label(Role::Heading, "Histórico indisponível");
+        }
+    }
+
+    #[test]
+    fn opening_a_vault_reads_its_history() {
+        let mut app = DesktopApp {
+            screen: Screen::Reports,
+            history: Some(synthetic_history(1)),
+            ..DesktopApp::default()
+        };
+        app.load_root_with(
+            PathBuf::from("C:/synthetic-missing-vault"),
+            |_| Ok(DashboardData::default()),
+            |_| Ok(synthetic_health()),
+        );
+        assert!(app.history.is_none(), "another vault's history must go");
+        assert!(app.history_read.pending());
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        step_until(&mut harness, |app| !app.history_read.pending());
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Heading, "Histórico indisponível");
+    }
+
+    #[test]
+    fn history_screens_have_a_1280_pixel_render() {
+        for (screen, name) in [
+            (Screen::Backups, "backups-dark-1280x800.png"),
+            (Screen::Reports, "reports-dark-1280x800.png"),
+        ] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .with_theme(egui::Theme::Dark)
+                .build_ui_state(
+                    |ui, app: &mut DesktopApp| {
+                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                    },
+                    history_app(screen, 6),
+                );
+            harness.run();
+
+            let image = harness.render().expect("render a history screen");
             assert_eq!(image.dimensions(), (1280, 800));
             if let Some(path) = evidence_path(name) {
                 image.save(path).expect("save desktop screenshot evidence");
