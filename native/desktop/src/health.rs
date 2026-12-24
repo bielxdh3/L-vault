@@ -57,6 +57,14 @@ pub struct Run {
     pub started_at: String,
 }
 
+/// Indexed files grouped by where they came from, as recorded in the index.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SourceTotal {
+    pub source: String,
+    pub files: u64,
+    pub bytes: i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HealthData {
     pub free_bytes: Option<u64>,
@@ -76,6 +84,7 @@ pub struct HealthData {
     pub import_errors: u64,
     pub stale_runs: u64,
     pub runs: Vec<Run>,
+    pub sources: Vec<SourceTotal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -158,10 +167,12 @@ pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
     let daily_backup = daily_backup(&snapshot).map_err(unreadable)?;
     let full_verification = full_verification(&snapshot).map_err(unreadable)?;
     let runs = read_runs(&snapshot).map_err(unreadable)?;
+    let sources = read_sources(&snapshot).map_err(unreadable)?;
     let mut health = HealthData {
         daily_backup,
         full_verification,
         runs,
+        sources,
         duplicate_groups: count(&snapshot, "SELECT COUNT(*) FROM duplicate_groups")?,
         duplicate_bytes: snapshot
             .query_row(
@@ -313,6 +324,21 @@ fn read_runs(connection: &Connection) -> rusqlite::Result<Vec<Run>> {
         runs.extend(run);
     }
     Ok(runs)
+}
+
+fn read_sources(connection: &Connection) -> rusqlite::Result<Vec<SourceTotal>> {
+    let mut statement = connection.prepare(
+        "SELECT COALESCE(source, 'unknown') AS origin, COUNT(*), COALESCE(SUM(size), 0)
+         FROM files GROUP BY origin ORDER BY origin",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(SourceTotal {
+            source: row.get(0)?,
+            files: row.get::<_, i64>(1)?.max(0) as u64,
+            bytes: row.get(2)?,
+        })
+    })?;
+    rows.collect()
 }
 
 // A storage folder of the vault; links that leave the vault are not followed.

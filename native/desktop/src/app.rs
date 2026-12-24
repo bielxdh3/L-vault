@@ -956,6 +956,32 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             }
 
             ui.add_space(20.0);
+            heading(ui, "Origem dos arquivos indexados");
+            ui.add_space(8.0);
+            if health.sources.is_empty() {
+                ui.label("Nenhum arquivo no índice.");
+            }
+            for (index, total) in health.sources.iter().enumerate() {
+                let name = excerpt(&total.source);
+                let value = format!(
+                    "{} arquivo(s) · {:.2} MiB",
+                    total.files,
+                    total.bytes as f64 / 1_048_576.0
+                );
+                focusable_row(ui, &name, &format!("{name}: {value}"), |ui| {
+                    ui.label(&value);
+                });
+                if is_long(&total.source) {
+                    full_text(
+                        ui,
+                        &format!("Nome completo da origem {}", index + 1),
+                        "Copiar nome da origem",
+                        &total.source,
+                    );
+                }
+            }
+
+            ui.add_space(20.0);
             heading(ui, "Ainda não avaliado nesta versão");
             ui.add_space(8.0);
             // Focusable, or the keyboard never scrolls down to what is missing from the screen.
@@ -1711,6 +1737,11 @@ mod tests {
                 status: "ok".to_owned(),
                 started_at: "2026-01-02T03:04:05+00:00".to_owned(),
             }],
+            sources: vec![crate::health::SourceTotal {
+                source: "google_photos_takeout".to_owned(),
+                files: 4,
+                bytes: 2_097_152,
+            }],
             ..HealthData::default()
         }
     }
@@ -1739,6 +1770,17 @@ mod tests {
             "Verificação completa: Atenção. A última evidência tem mais de 30 dias",
         );
         harness.get_by_role_and_label(Role::Heading, "Ainda não avaliado nesta versão");
+    }
+
+    #[test]
+    fn health_screen_says_where_the_indexed_files_came_from() {
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
+
+        harness.get_by_role_and_label(Role::Heading, "Origem dos arquivos indexados");
+        harness.get_by_role_and_label(
+            Role::Label,
+            "google_photos_takeout: 4 arquivo(s) · 2.00 MiB",
+        );
     }
 
     #[test]
@@ -1783,8 +1825,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // One stop past the last run, which the test above reaches with 17.
-        for _ in 0..18 {
+        // Past the last run, which the test above reaches, and the one indexed origin.
+        for _ in 0..19 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }

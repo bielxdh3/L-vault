@@ -34,7 +34,7 @@ fn create_index(root: &Path) -> Connection {
     let connection = Connection::open(db).expect("create synthetic index");
     connection
         .execute_batch(
-            "CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, size INTEGER);
+            "CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, size INTEGER, source TEXT);
              CREATE TABLE backup_runs (
                  id INTEGER PRIMARY KEY, source TEXT, mode TEXT, status TEXT,
                  started_at TEXT, finished_at TEXT
@@ -280,4 +280,26 @@ fn a_missing_index_is_an_error_and_is_not_created() {
 
     assert!(read_health(root.path()).is_err());
     assert!(!root.path().join("db").exists());
+}
+
+#[test]
+fn indexed_files_are_totalled_by_origin() {
+    let root = TestRoot::new();
+    let index = create_index(root.path());
+    index
+        .execute_batch(
+            "INSERT INTO files (size, source) VALUES (10, 'gmail_api');
+             INSERT INTO files (size, source) VALUES (NULL, 'gmail_api');
+             INSERT INTO files (size, source) VALUES (7, NULL);",
+        )
+        .expect("insert files");
+
+    let health = read_health(root.path()).expect("read synthetic health");
+
+    let totals: Vec<_> = health
+        .sources
+        .iter()
+        .map(|total| (total.source.as_str(), total.files, total.bytes))
+        .collect();
+    assert_eq!(totals, [("gmail_api", 2, 10), ("unknown", 1, 7)]);
 }
