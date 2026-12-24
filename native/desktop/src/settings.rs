@@ -281,6 +281,35 @@ fn parse_tasks(configured: Option<&Yaml>) -> Option<Vec<Task>> {
 
 // Only folders on a local drive are looked at: merely resolving a network path contacts it.
 fn source_state(value: &str, home: Option<&Path>) -> FolderState {
+    source_state_with(value, home, is_network_drive)
+}
+
+// A drive letter mapped to a share looks local in the path; Windows knows what is behind it.
+#[cfg(windows)]
+fn is_network_drive(letter: u8) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated string that outlives the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn is_network_drive(_letter: u8) -> bool {
+    false
+}
+
+// The tests replace the drive lookup.
+fn source_state_with(
+    value: &str,
+    home: Option<&Path>,
+    is_network_drive: impl Fn(u8) -> bool,
+) -> FolderState {
     let expanded = match value.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             let Some(home) = home else {
@@ -298,7 +327,11 @@ fn source_state(value: &str, home: Option<&Path>) -> FolderState {
     for component in expanded.components() {
         match component {
             Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => base.push(component),
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)
+                    if !is_network_drive(letter) =>
+                {
+                    base.push(component);
+                }
                 _ => return FolderState::NotChecked,
             },
             Component::RootDir => base.push(component),
@@ -343,6 +376,19 @@ fn display(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_letter_mapped_to_a_share_is_not_looked_up() {
+        let folder = std::env::temp_dir();
+        let folder = folder.to_str().expect("temp path");
+
+        let mapped = source_state_with(folder, None, |_| true);
+        let local = source_state_with(folder, None, |_| false);
+
+        assert_eq!(mapped, FolderState::NotChecked);
+        assert_eq!(local, FolderState::Found);
+    }
 
     #[test]
     fn a_tilde_source_and_the_default_downloads_are_looked_up_in_the_home_folder() {
