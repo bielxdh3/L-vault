@@ -11,7 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use yaml_rust2::YamlLoader;
+use yaml_rust2::{Yaml, YamlLoader};
+
+use crate::timeline::parse_instant;
 
 // Same limit as the lock and the web panel: older than this is a leftover, not a running backup.
 const STALE_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
@@ -22,8 +24,8 @@ const BACKUP_COMMANDS: [&str; 4] = [
     "backup-gmail-api",
     "ingest-all",
 ];
-// A status file holds a few fields; anything larger is not one.
-const STATUS_SIZE_LIMIT: u64 = 64 * 1024;
+// Lock and status files hold a few fields; anything larger is not one.
+const RECORD_SIZE_LIMIT: u64 = 64 * 1024;
 // The web panel looks at the newest status files only.
 const STATUS_FILES_CHECKED: usize = 20;
 
@@ -257,27 +259,43 @@ pub fn backup_running(root: &Path) -> bool {
         .any(|path| says_backup_running(path) && is_fresh(path))
 }
 
-// Both files are written once, when the run starts.
+// The age counts from the `started_at` the run recorded, and from the file's own time only when it
+// records none, as `locks.py` and the web panel do. A copied or restored vault has new file times.
 fn is_fresh(path: &Path) -> bool {
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .is_ok_and(|written| written.elapsed().map_or(true, |age| age <= STALE_AFTER))
+    recorded_start(path)
+        .or_else(|| {
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        })
+        .is_some_and(|started| started.elapsed().map_or(true, |age| age <= STALE_AFTER))
 }
 
-// The status file is JSON, which is also YAML; PowerShell writes it with a byte order mark.
-fn says_backup_running(path: &Path) -> bool {
-    let plain = fs::symlink_metadata(path)
-        .is_ok_and(|entry| entry.is_file() && entry.len() <= STATUS_SIZE_LIMIT);
-    if !plain {
-        return false;
+fn recorded_start(path: &Path) -> Option<SystemTime> {
+    let record = read_record(path)?;
+    let text = record["started_at"].as_str()?.replacen(' ', "T", 1);
+    // Python reads `-00:00`, or no zone at all, as UTC.
+    let text = text.strip_suffix("-00:00").unwrap_or(&text);
+    let (micros, _) = parse_instant(text).or_else(|| parse_instant(&format!("{text}Z")))?;
+    Some(UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).unwrap_or(0)))
+}
+
+// Lock and status files are JSON, which is also YAML; PowerShell writes them with a byte order
+// mark. Only a small plain file is read.
+fn read_record(path: &Path) -> Option<Yaml> {
+    let entry = fs::symlink_metadata(path).ok()?;
+    if !entry.is_file() || entry.len() > RECORD_SIZE_LIMIT {
+        return None;
     }
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(documents) = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')) else {
-        return false;
-    };
-    documents.first().is_some_and(|status| {
+    let text = fs::read_to_string(path).ok()?;
+    YamlLoader::load_from_str(text.trim_start_matches('\u{feff}'))
+        .ok()?
+        .into_iter()
+        .next()
+}
+
+fn says_backup_running(path: &Path) -> bool {
+    read_record(path).is_some_and(|status| {
         status["status"].as_str() == Some("running")
             && status["command"]
                 .as_str()

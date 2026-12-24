@@ -118,6 +118,8 @@ pub struct DesktopApp {
     // Shared by backups and reports. `None` with no read pending means it could not be read.
     history: Option<HistoryData>,
     history_read: Reader<HistoryData>,
+    // The last read failed, so reading again must not bring the loading card back.
+    history_failed: bool,
     // `None` with no timeline read pending means the catalog could not be read.
     timeline: Option<TimelineData>,
     timeline_read: Reader<TimelineData>,
@@ -159,6 +161,7 @@ impl Default for DesktopApp {
             health_read: Reader::new("lvault-health-read"),
             history: None,
             history_read: Reader::new("lvault-history-read"),
+            history_failed: false,
             timeline: None,
             timeline_read: Reader::new("lvault-timeline-read"),
             timeline_invalidated: false,
@@ -232,9 +235,7 @@ impl DesktopApp {
             Screen::Health => self.health_read.pending(),
             Screen::Timeline => self.timeline_read.pending(),
             // Following a run reads again behind the list, which stays on screen.
-            Screen::Backups | Screen::Reports => {
-                self.history.is_none() && self.history_read.pending()
-            }
+            Screen::Backups | Screen::Reports => self.history_loading(),
         };
 
         ui.horizontal_top(|ui| {
@@ -313,9 +314,14 @@ impl DesktopApp {
         }
     }
 
+    // Only the first read of a vault is waited for on screen.
+    fn history_loading(&self) -> bool {
+        self.history.is_none() && !self.history_failed && self.history_read.pending()
+    }
+
     // The history, or a card saying why there is none to show.
     fn history_or_card(&self, ui: &mut egui::Ui) -> Option<&HistoryData> {
-        if self.history.is_none() && self.history_read.pending() {
+        if self.history_loading() {
             loading_card(ui);
             return None;
         }
@@ -566,20 +572,30 @@ impl DesktopApp {
                 return;
             }
         }
-        // A run may be started elsewhere at any moment, and may end between two looks.
+        // A run may be started elsewhere at any moment, and may end between two looks. A read that
+        // failed, as one can while a backup writes the index, is tried again here too.
         let watching = matches!(
             self.screen,
             Screen::Dashboard | Screen::Backups | Screen::Reports
-        ) && matches!(self.dashboard, DashboardState::Loaded(_));
+        ) && !matches!(self.dashboard, DashboardState::Loading);
         if watching && self.followed_at.elapsed() >= FOLLOW_INTERVAL {
             self.followed_at = Instant::now();
             if let Some(root) = self.dashboard_root.clone() {
-                // Only behind a list already shown, so nothing blinks.
-                if self.history.is_some() {
+                // One read of each at a time: a queued one would discard the result under way.
+                if !self.history_read.pending() {
                     let history_root = root.clone();
                     self.history_read.start(move || read_history(&history_root));
                 }
-                self.busy_read.start(move || Ok(backup_running(&root)));
+                if matches!(self.dashboard, DashboardState::Unavailable)
+                    && !self.dashboard_read.pending()
+                {
+                    let dashboard_root = root.clone();
+                    self.dashboard_read
+                        .start(move || read_dashboard(&dashboard_root));
+                }
+                if !self.busy_read.pending() {
+                    self.busy_read.start(move || Ok(backup_running(&root)));
+                }
             }
         }
         if watching || self.running.is_some() {
@@ -627,6 +643,7 @@ impl DesktopApp {
         self.dashboard_root = Some(root.clone());
         self.health = None;
         self.history = None;
+        self.history_failed = false;
         self.timeline = None;
         self.timeline_invalidated = true;
         if self.screen == Screen::Timeline {
@@ -655,6 +672,7 @@ impl DesktopApp {
             self.health = result.ok();
         }
         if let Some(result) = self.history_read.poll(context) {
+            self.history_failed = result.is_err();
             // The index can be locked for a moment during a backup; keep the list already shown.
             self.history = result.ok().or_else(|| self.history.take());
         }
@@ -2930,17 +2948,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn a_backup_started_elsewhere_is_noticed_and_the_runs_are_read_after_it() {
-        let (app, _, _) = vault_app(Screen::Backups, "external");
-        let root = app.dashboard_root.clone().expect("synthetic root");
-        let lock = root.join("logs/localvault_backup.lock");
+    // The tables the dashboard and history reads need, all empty.
+    fn synthetic_index(root: &Path) -> rusqlite::Connection {
         std::fs::create_dir_all(root.join("db")).expect("synthetic index folder");
         let index = rusqlite::Connection::open(root.join("db/localvault.sqlite"))
             .expect("create synthetic index");
         index
             .execute_batch(
-                "CREATE TABLE backup_runs (
+                "BEGIN;
+                 CREATE TABLE gmail_messages (eml_path TEXT);
+                 CREATE TABLE gmail_attachments (path TEXT);
+                 CREATE TABLE photo_items (path TEXT, media_type TEXT);
+                 CREATE TABLE files (
+                     id INTEGER PRIMARY KEY, path TEXT, size INTEGER, media_type TEXT,
+                     source TEXT, first_seen_at TEXT
+                 );
+                 CREATE TABLE backup_runs (
                      id INTEGER PRIMARY KEY, source TEXT, mode TEXT, status TEXT,
                      started_at TEXT, finished_at TEXT, imported_count INTEGER,
                      skipped_duplicates INTEGER, failed_count INTEGER, storage_added INTEGER,
@@ -2948,9 +2971,51 @@ mod tests {
                  );
                  CREATE TABLE import_errors (
                      id INTEGER PRIMARY KEY, source TEXT, item_path TEXT, error TEXT
-                 );",
+                 );
+                 COMMIT;",
             )
             .expect("create synthetic schema");
+        index
+    }
+
+    #[test]
+    fn a_failed_first_read_is_tried_again_without_the_user() {
+        let (mut app, _, _) = vault_app(Screen::Backups, "retry");
+        app.history = None;
+        app.dashboard = DashboardState::Unavailable;
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let mut harness = harness_for(app);
+
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        step_until(&mut harness, |app| app.history_failed);
+        harness.step();
+        harness.get_by_role_and_label(Role::Heading, "Histórico indisponível");
+
+        let index = synthetic_index(&root);
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        harness.step();
+        // Trying again neither brings the loading card back nor disables the actions.
+        assert!(
+            harness
+                .query_by_label("Carregando dados do cofre…")
+                .is_none()
+        );
+        assert!(!disabled(&harness, "Atualizar"));
+        step_until(&mut harness, |app| {
+            app.history.is_some() && matches!(app.dashboard, DashboardState::Loaded(_))
+        });
+        harness.step();
+        harness.get_by_role_and_label(Role::Button, "Somente Gmail");
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_backup_started_elsewhere_is_noticed_and_the_runs_are_read_after_it() {
+        let (app, _, _) = vault_app(Screen::Backups, "external");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let lock = root.join("logs/localvault_backup.lock");
+        let index = synthetic_index(&root);
         let mut harness = harness_for(app);
         assert!(!disabled(&harness, "Somente Gmail"));
 
@@ -3073,6 +3138,87 @@ mod tests {
 
         assert_eq!(launches.borrow().len(), 1);
         assert_eq!(launches.borrow()[0].1, BackupChoice::PhotosTakeout);
+    }
+
+    #[test]
+    fn each_backup_state_has_a_1280_pixel_render_and_one_at_the_minimum_window() {
+        let root = PathBuf::from("C:/synthetic-vault/a-folder-with-a-long-name/another-one/cofre");
+        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+            for state in ["idle", "confirm", "running", "failed"] {
+                let (_sender, done) = mpsc::channel();
+                let mut app = DesktopApp {
+                    dashboard_root: Some(root.clone()),
+                    dashboard: DashboardState::Loaded(DashboardData {
+                        recent_files: (0..8)
+                            .map(|index| crate::dashboard::DashboardFile {
+                                name: format!("synthetic-photo-{index:02}.jpg"),
+                                source: "Fotos".to_owned(),
+                                media_type: "photo".to_owned(),
+                                size_bytes: 4096,
+                                exists: true,
+                            })
+                            .collect(),
+                        ..DashboardData::default()
+                    }),
+                    ..DesktopApp::default()
+                };
+                let choice = BackupChoice::Everything;
+                let expected = match state {
+                    "confirm" => {
+                        app.request = Some(Request {
+                            choice,
+                            root: root.clone(),
+                            program: root.join("app/.venv/Scripts/localvault.exe"),
+                            focus: true,
+                        });
+                        "Iniciar".to_owned()
+                    }
+                    "running" => {
+                        app.running = Some(Running {
+                            choice,
+                            root: root.clone(),
+                            done,
+                        });
+                        format!(
+                            "Em execução: {}. Fechar a janela não interrompe.",
+                            choice.label()
+                        )
+                    }
+                    "failed" => {
+                        let notice = format!(
+                            "{} terminou com erro (código 1). Veja o registro na pasta logs.",
+                            choice.label()
+                        );
+                        app.notice = Some((root.clone(), notice.clone()));
+                        notice
+                    }
+                    _ => choice.label().to_owned(),
+                };
+                let size = egui::vec2(f32::from(width), f32::from(height));
+                let mut harness = Harness::builder()
+                    .with_size(size)
+                    .with_theme(egui::Theme::Dark)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        app,
+                    );
+                harness.run_steps(4);
+
+                let shown = harness.get_by_label(&expected).rect();
+                assert!(
+                    shown.right() <= size.x && shown.bottom() <= size.y,
+                    "{state} is cut off at {width}x{height}: {shown:?}"
+                );
+                let image = harness.render().expect("render a backup state");
+                assert_eq!(image.dimensions(), (width.into(), height.into()));
+                let name = format!("backup-{state}-dark-{width}x{height}.png");
+                if let Some(path) = evidence_path(&name) {
+                    image.save(path).expect("save desktop screenshot evidence");
+                }
+            }
+        }
     }
 
     // Where CI asks the render tests to leave their screenshots.
