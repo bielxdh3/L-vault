@@ -789,8 +789,11 @@ fn render_reports(ui: &mut egui::Ui, history: &HistoryData) {
                 focusable_row(ui, &title, &spoken, |ui| {
                     ui.label(&status);
                     ui.label(&times);
+                    // Own lines, so a figure is never wrapped away from its unit.
+                    ui.end_row();
                     ui.label(&counts);
                     for warning in &warnings {
+                        ui.end_row();
                         ui.label(warning);
                     }
                 });
@@ -2330,6 +2333,26 @@ mod tests {
         );
         harness.get_by_role_and_label(Role::Heading, "Erros recentes");
         harness.get_by_role_and_label(Role::Label, "Erro 1: gmail. não informado. falha sintética");
+    }
+
+    #[test]
+    fn reports_counts_stay_on_one_line_at_the_initial_width() {
+        let harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| app.ui(ui),
+                history_app(Screen::Reports, 1),
+            );
+
+        let counts = harness.get_by_role_and_label(
+            Role::Label,
+            "Importados: 4 · Duplicados ignorados: 2 · Falhas: 1 · Adicionado: 1.50 MiB",
+        );
+        assert!(
+            counts.rect().height() < 24.0,
+            "the counts wrapped: {:?}",
+            counts.rect()
+        );
     }
 
     #[test]
