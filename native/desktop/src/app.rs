@@ -8,6 +8,7 @@ use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
 use crate::health::{HealthData, read_health};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
+use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TASK_LIMIT, read_settings};
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
@@ -104,6 +105,7 @@ pub enum Screen {
     Backups,
     Timeline,
     Reports,
+    Settings,
 }
 
 pub struct DesktopApp {
@@ -118,6 +120,9 @@ pub struct DesktopApp {
     // Shared by backups and reports. `None` with no read pending means it could not be read.
     history: Option<HistoryData>,
     history_read: Reader<HistoryData>,
+    // `None` with no read pending means the vault folder could not be read.
+    settings: Option<SettingsData>,
+    settings_read: Reader<SettingsData>,
     // `None` with no timeline read pending means the catalog could not be read.
     timeline: Option<TimelineData>,
     timeline_read: Reader<TimelineData>,
@@ -159,6 +164,8 @@ impl Default for DesktopApp {
             health_read: Reader::new("lvault-health-read"),
             history: None,
             history_read: Reader::new("lvault-history-read"),
+            settings: None,
+            settings_read: Reader::new("lvault-settings-read"),
             timeline: None,
             timeline_read: Reader::new("lvault-timeline-read"),
             timeline_invalidated: false,
@@ -220,6 +227,7 @@ impl DesktopApp {
             Screen::Backups => self.backups_content(ui),
             Screen::Timeline => self.timeline_content(ui),
             Screen::Reports => self.reports_content(ui),
+            Screen::Settings => self.settings_content(ui),
         }
     }
 
@@ -231,6 +239,7 @@ impl DesktopApp {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
             Screen::Health => self.health_read.pending(),
             Screen::Timeline => self.timeline_read.pending(),
+            Screen::Settings => self.settings_read.pending(),
             // Following a run reads again behind the list, which stays on screen.
             Screen::Backups | Screen::Reports => {
                 self.history.is_none() && self.history_read.pending()
@@ -310,6 +319,31 @@ impl DesktopApp {
         );
         if let Some(history) = self.history_or_card(ui) {
             render_reports(ui, history);
+        }
+    }
+
+    fn settings_content(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Configuração",
+            "Somente leitura. Alterações continuam sendo feitas pela linha de comando.",
+        );
+        if self.settings_read.pending() {
+            loading_card(ui);
+            return;
+        }
+        match &self.settings {
+            Some(settings) => render_settings(ui, settings),
+            None if self.dashboard_root.is_none() => message_card(
+                ui,
+                "Nenhum cofre aberto",
+                "Abra um cofre para ver a configuração.",
+            ),
+            None => message_card(
+                ui,
+                "Configuração indisponível",
+                "Não foi possível ler a pasta do cofre.",
+            ),
         }
     }
 
@@ -627,6 +661,7 @@ impl DesktopApp {
         self.dashboard_root = Some(root.clone());
         self.health = None;
         self.history = None;
+        self.settings = None;
         self.timeline = None;
         self.timeline_invalidated = true;
         if self.screen == Screen::Timeline {
@@ -636,6 +671,9 @@ impl DesktopApp {
         }
         let history_root = root.clone();
         self.history_read.start(move || read_history(&history_root));
+        let settings_root = root.clone();
+        self.settings_read
+            .start(move || read_settings(&settings_root));
         let health_root = root.clone();
         self.health_read.start(move || read_health(&health_root));
         self.dashboard_read.start(move || read_dashboard(&root));
@@ -657,6 +695,9 @@ impl DesktopApp {
         if let Some(result) = self.history_read.poll(context) {
             // The index can be locked for a moment during a backup; keep the list already shown.
             self.history = result.ok().or_else(|| self.history.take());
+        }
+        if let Some(result) = self.settings_read.poll(context) {
+            self.settings = result.ok();
         }
         if let Some(result) = self.timeline_read.poll(context) {
             if !self.timeline_invalidated {
@@ -728,6 +769,16 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Reports;
+        }
+
+        if ui
+            .add_sized(
+                [NAVIGATION_WIDTH - 28.0, 42.0],
+                egui::Button::new("Configuração").selected(self.screen == Screen::Settings),
+            )
+            .clicked()
+        {
+            self.screen = Screen::Settings;
         }
     }
 }
@@ -988,6 +1039,138 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             let missing = "Réplica, ensaio de restauração, agendador do Windows e clone de dados.";
             focusable_row(ui, missing, missing, |_| {});
         });
+}
+
+// A named value; what does not fit a row is offered in full below it.
+fn setting_row(ui: &mut egui::Ui, id: &str, name: &str, value: &str, note: &str) {
+    let title = excerpt(name);
+    let shown = excerpt(value);
+    let spoken = format!("{title}: {shown}. {note}");
+    focusable_row(ui, &title, &spoken, |ui| {
+        ui.label(&shown);
+        ui.label(note);
+    });
+    if is_long(name) || is_long(value) {
+        full_text(
+            ui,
+            &format!("Texto completo de {id}"),
+            &format!("Copiar {id}"),
+            &format!("{name}\n{value}"),
+        );
+    }
+}
+
+fn folder_note(state: FolderState) -> &'static str {
+    match state {
+        FolderState::Found => "Encontrada",
+        FolderState::Missing => "Ausente",
+        FolderState::NotChecked => "Não verificada: rede, caminho relativo, atalho ou sem acesso",
+    }
+}
+
+fn folder_row(ui: &mut egui::Ui, id: &str, name: &str, folder: &Folder) {
+    setting_row(ui, id, name, &folder.path, folder_note(folder.state));
+}
+
+fn render_settings(ui: &mut egui::Ui, settings: &SettingsData) {
+    egui::ScrollArea::vertical()
+        .id_salt("settings")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            heading(ui, "Acesso do painel web");
+            ui.add_space(8.0);
+            let password = match settings.password_configured {
+                Some(true) => "Configurado",
+                Some(false) => "Configuração manual necessária",
+                None => "Não verificado",
+            };
+            setting_row(ui, "senha", "Senha", password, "A senha nunca é exibida.");
+            if let Some(config) = &settings.config {
+                render_config(ui, config);
+            } else {
+                ui.add_space(20.0);
+                message_card(
+                    ui,
+                    "Arquivo de configuração não lido",
+                    "O config/config.yaml do cofre não pôde ser entendido ou é um atalho. Nenhum \
+                     valor padrão é mostrado no lugar.",
+                );
+            }
+            ui.add_space(20.0);
+            heading(ui, "Entrada do cofre");
+            ui.add_space(8.0);
+            folder_row(ui, "entrada", "Inbox Google Takeout", &settings.inbox);
+        });
+}
+
+fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
+    let local = matches!(config.host.as_str(), "127.0.0.1" | "localhost");
+    let network = if local {
+        "Loopback local em HTTP por padrão."
+    } else if config.tls_enabled {
+        "LAN com TLS indicado na configuração; a linha de comando valida certificado e chave."
+    } else {
+        "Atenção: exposição não-loopback sem TLS será recusada."
+    };
+    let address = format!("{}:{}", config.host, config.port);
+    setting_row(ui, "rede", "Rede", &address, network);
+    let lan = if config.allow_lan {
+        "Permitida"
+    } else {
+        "Não permitida"
+    };
+    setting_row(
+        ui,
+        "acesso pela rede local",
+        "Acesso pela rede local",
+        lan,
+        "",
+    );
+
+    ui.add_space(20.0);
+    heading(ui, "Gmail");
+    ui.add_space(8.0);
+    let gmail = if config.gmail_api_enabled {
+        "API habilitada"
+    } else {
+        "API desabilitada"
+    };
+    setting_row(
+        ui,
+        "Gmail",
+        "API do Gmail",
+        gmail,
+        "Autorização, credencial e token permanecem manuais e não são lidos.",
+    );
+
+    ui.add_space(20.0);
+    heading(ui, "Fontes do Takeout");
+    ui.add_space(8.0);
+    if config.sources.is_empty() {
+        ui.label("Nenhuma fonte configurada.");
+    }
+    for (index, folder) in config.sources.iter().enumerate() {
+        let name = format!("Fonte {}", index + 1);
+        folder_row(ui, &format!("fonte {}", index + 1), &name, folder);
+    }
+
+    ui.add_space(20.0);
+    heading(ui, "Agendamento configurado");
+    ui.add_space(8.0);
+    ui.label("Esta tela não consulta nem instala tarefas do Windows.");
+    if config.tasks.is_empty() {
+        ui.label("Nenhuma tarefa habilitada na configuração.");
+    }
+    for (index, task) in config.tasks.iter().take(TASK_LIMIT).enumerate() {
+        let when = format!("{} às {}", task.frequency, task.time);
+        setting_row(ui, &format!("tarefa {}", index + 1), &task.name, &when, "");
+    }
+    if config.tasks.len() > TASK_LIMIT {
+        ui.label(format!(
+            "Mais {} tarefa(s) não mostrada(s).",
+            config.tasks.len() - TASK_LIMIT
+        ));
+    }
 }
 
 fn render_backups(ui: &mut egui::Ui, history: &HistoryData) {
@@ -1651,8 +1834,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Five navigation buttons and the open action come before the 25 rows.
-        for _ in 0..31 {
+        // Six navigation buttons and the open action come before the 25 rows.
+        for _ in 0..32 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -1801,8 +1984,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Five navigation buttons, the open action, six checks, four indicators and one run.
-        for _ in 0..17 {
+        // Six navigation buttons, the open action, six checks, four indicators and one run.
+        for _ in 0..18 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -1826,7 +2009,7 @@ mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
         // Past the last run, which the test above reaches, and the one indexed origin.
-        for _ in 0..19 {
+        for _ in 0..20 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2539,7 +2722,7 @@ mod tests {
         let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
 
         // Navigation, header actions, filters and paging come first.
-        for _ in 0..42 {
+        for _ in 0..43 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             if harness
@@ -2689,8 +2872,8 @@ mod tests {
                 history_app(Screen::Reports, 12),
             );
 
-        // Five navigation buttons, the open action, twelve runs and one error.
-        for _ in 0..19 {
+        // Six navigation buttons, the open action, twelve runs and one error.
+        for _ in 0..20 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2720,8 +2903,8 @@ mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
         assert!(harness.query_by_label_contains("causa real").is_none());
 
-        // Five navigation buttons, the open action, one run, one error and then its details.
-        for _ in 0..9 {
+        // Six navigation buttons, the open action, one run, one error and then its details.
+        for _ in 0..10 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3095,8 +3278,8 @@ mod tests {
         let (app, launches, _) = vault_app(Screen::Backups, "keyboard");
         let mut harness = harness_for(app);
 
-        // Five navigation buttons, refresh, open and then the first routine.
-        for _ in 0..8 {
+        // Six navigation buttons, refresh, open and then the first routine.
+        for _ in 0..9 {
             harness.key_press(egui::Key::Tab);
             harness.step();
         }
@@ -3115,6 +3298,142 @@ mod tests {
 
         assert_eq!(launches.borrow().len(), 1);
         assert_eq!(launches.borrow()[0].1, BackupChoice::PhotosTakeout);
+    }
+
+    fn synthetic_settings() -> SettingsData {
+        let folder = |path: &str, state| Folder {
+            path: path.to_owned(),
+            state,
+        };
+        SettingsData {
+            password_configured: Some(true),
+            config: Some(ConfigData {
+                host: "127.0.0.1".to_owned(),
+                port: 8787,
+                tls_enabled: false,
+                allow_lan: false,
+                gmail_api_enabled: true,
+                sources: vec![folder("C:/synthetic/Downloads", FolderState::Found)],
+                tasks: vec![crate::settings::Task {
+                    name: "Daily Backup".to_owned(),
+                    frequency: "daily".to_owned(),
+                    time: "02:00".to_owned(),
+                }],
+            }),
+            inbox: folder(
+                "C:/synthetic-vault/inbox/google_takeout",
+                FolderState::Missing,
+            ),
+        }
+    }
+
+    fn settings_app(settings: SettingsData) -> DesktopApp {
+        DesktopApp {
+            screen: Screen::Settings,
+            dashboard_root: Some(PathBuf::from("C:/synthetic-vault")),
+            settings: Some(settings),
+            ..DesktopApp::default()
+        }
+    }
+
+    const INBOX_ROW: &str =
+        "Inbox Google Takeout: C:/synthetic-vault/inbox/google_takeout. Ausente";
+
+    #[test]
+    fn settings_screen_speaks_each_value_with_its_note() {
+        let harness = harness_for(settings_app(synthetic_settings()));
+
+        for row in [
+            "Senha: Configurado. A senha nunca é exibida.",
+            "Rede: 127.0.0.1:8787. Loopback local em HTTP por padrão.",
+            "Fonte 1: C:/synthetic/Downloads. Encontrada",
+            "Daily Backup: daily às 02:00. ",
+            INBOX_ROW,
+        ] {
+            harness.get_by_role_and_label(Role::Label, row);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_configuration_shows_no_default_in_its_place() {
+        let mut settings = synthetic_settings();
+        settings.config = None;
+        let harness = harness_for(settings_app(settings));
+
+        harness.get_by_role_and_label(Role::Heading, "Arquivo de configuração não lido");
+        assert!(harness.query_by_label_contains("127.0.0.1").is_none());
+    }
+
+    #[test]
+    fn a_long_source_path_is_offered_in_full() {
+        let mut settings = synthetic_settings();
+        let path = format!("C:/{}fim", "pasta/".repeat(100));
+        settings.config.as_mut().expect("config").sources[0].path = path;
+        let harness = harness_for(settings_app(settings));
+
+        harness.get_by_label("Texto completo de fonte 1");
+    }
+
+    #[test]
+    fn keyboard_focus_scrolls_the_settings_to_the_last_row() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| app.ui(ui),
+                settings_app(synthetic_settings()),
+            );
+
+        for _ in 0..30 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+            if harness
+                .get_by_role_and_label(Role::Label, INBOX_ROW)
+                .is_focused()
+            {
+                break;
+            }
+        }
+
+        let row = harness.get_by_role_and_label(Role::Label, INBOX_ROW);
+        assert!(row.is_focused(), "the last row should be reachable by Tab");
+        assert!(row.rect().bottom() <= 620.0, "{:?}", row.rect());
+    }
+
+    #[test]
+    fn opening_a_vault_reads_its_settings() {
+        let mut app = settings_app(synthetic_settings());
+        app.load_root_with(
+            PathBuf::from("C:/synthetic-missing-vault"),
+            |_| Ok(DashboardData::default()),
+            |_| Ok(synthetic_health()),
+        );
+        assert!(app.settings.is_none(), "another vault's settings must go");
+        let mut harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        step_until(&mut harness, |app| !app.settings_read.pending());
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Heading, "Configuração indisponível");
+    }
+
+    #[test]
+    fn settings_screen_has_a_1280_pixel_render() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_theme(egui::Theme::Dark)
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| {
+                    egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                },
+                settings_app(synthetic_settings()),
+            );
+        harness.run();
+
+        let image = harness.render().expect("render the settings screen");
+        assert_eq!(image.dimensions(), (1280, 800));
+        if let Some(path) = evidence_path("settings-dark-1280x800.png") {
+            image.save(path).expect("save desktop screenshot evidence");
+        }
     }
 
     // Where CI asks the render tests to leave their screenshots.

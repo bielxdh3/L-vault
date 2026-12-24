@@ -201,7 +201,7 @@ jobs:
           mkdir "$RUNNER_TEMP/screens"
           mv ../../docs/desktop-evidence/issue-99/*-1280x800.png "$RUNNER_TEMP/screens/"
           git checkout -- ../../docs/desktop-evidence
-          for screen in dashboard-dark health-dark backups-dark timeline-light timeline-dark reports-dark; do
+          for screen in dashboard-dark health-dark backups-dark timeline-light timeline-dark reports-dark settings-dark; do
             test -f "$RUNNER_TEMP/screens/$screen-1280x800.png" || { echo "Missing render: $screen" >&2; exit 1; }
           done
         env:

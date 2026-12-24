@@ -102,6 +102,7 @@ fn minimum_window_keeps_all_screens_reachable() {
     harness.get_by_role_and_label(Role::Button, "Linha do tempo");
     harness.get_by_role_and_label(Role::Button, "Backups");
     harness.get_by_role_and_label(Role::Button, "Relatórios");
+    harness.get_by_role_and_label(Role::Button, "Configuração");
 }
 
 #[test]

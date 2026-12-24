@@ -1,0 +1,362 @@
+//! Read-only port of the web `/setup` page and of the monitored sources of `/control`.
+//!
+//! The vault may come from someone else: its files are only read, never through a link, and no
+//! value of the password record is kept.
+
+use std::fs;
+use std::io::{ErrorKind, Read as _};
+use std::path::{Component, Path, PathBuf, Prefix};
+
+use yaml_rust2::{Yaml, YamlLoader};
+
+use crate::dashboard::DashboardError;
+
+const FILE_LIMIT: u64 = 1_048_576;
+/// As the web page, which lists the first enabled tasks only.
+pub const TASK_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FolderState {
+    Found,
+    Missing,
+    /// A network or relative path, a link on the way or a failed lookup: nothing was followed.
+    NotChecked,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Folder {
+    pub path: String,
+    pub state: FolderState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Task {
+    pub name: String,
+    pub frequency: String,
+    pub time: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigData {
+    pub host: String,
+    pub port: i64,
+    pub tls_enabled: bool,
+    pub allow_lan: bool,
+    pub gmail_api_enabled: bool,
+    pub sources: Vec<Folder>,
+    /// Enabled tasks, in the order the command line lists them.
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsData {
+    /// `None` when the password record could not be looked at.
+    pub password_configured: Option<bool>,
+    /// `None` when `config.yaml` exists and cannot be understood.
+    pub config: Option<ConfigData>,
+    pub inbox: Folder,
+}
+
+pub fn read_settings(root: &Path) -> Result<SettingsData, DashboardError> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    read_settings_with(root, home.map(PathBuf::from).as_deref())
+}
+
+fn read_settings_with(root: &Path, home: Option<&Path>) -> Result<SettingsData, DashboardError> {
+    let root = fs::canonicalize(root).map_err(|_| DashboardError::RootUnavailable)?;
+    if !root.is_dir() {
+        return Err(DashboardError::RootUnavailable);
+    }
+
+    let password_configured = match vault_text(&root, &["config", "auth.json"]) {
+        VaultFile::Text(text) => Some(is_password_record(&text)),
+        VaultFile::Absent => Some(false),
+        VaultFile::Refused => None,
+    };
+    let config = match vault_text(&root, &["config", "config.yaml"]) {
+        VaultFile::Text(text) => parse_config(&text, home),
+        // No file means every default.
+        VaultFile::Absent => parse_config("", home),
+        VaultFile::Refused => None,
+    };
+    let inbox = root.join("inbox").join("google_takeout");
+    let inbox = Folder {
+        state: folder_state(&root, Path::new("inbox/google_takeout")),
+        path: display(&inbox),
+    };
+
+    Ok(SettingsData {
+        password_configured,
+        config,
+        inbox,
+    })
+}
+
+enum VaultFile {
+    Text(String),
+    Absent,
+    /// A link, not a regular file, too large or unreadable.
+    Refused,
+}
+
+fn vault_text(root: &Path, parts: &[&str]) -> VaultFile {
+    let mut path = root.to_owned();
+    let mut is_file = false;
+    for part in parts {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_symlink() => return VaultFile::Refused,
+            Ok(found) => is_file = found.is_file(),
+            Err(error) if error.kind() == ErrorKind::NotFound => return VaultFile::Absent,
+            Err(_) => return VaultFile::Refused,
+        }
+    }
+    if !is_file {
+        return VaultFile::Refused;
+    }
+    let mut text = String::new();
+    match fs::File::open(path).map(|file| file.take(FILE_LIMIT + 1).read_to_string(&mut text)) {
+        Ok(Ok(length)) if length as u64 <= FILE_LIMIT => VaultFile::Text(text),
+        _ => VaultFile::Refused,
+    }
+}
+
+// Only whether the four fields are there; the values are dropped with the document.
+fn is_password_record(text: &str) -> bool {
+    let Ok(documents) = YamlLoader::load_from_str(text) else {
+        return false;
+    };
+    documents.first().is_some_and(|record| {
+        ["salt", "password_hash", "session_secret", "session_version"]
+            .iter()
+            .all(|key| !record[*key].is_badvalue())
+    })
+}
+
+// `Ok(None)` is an absent value; a merge key may hide one, so it is not understood.
+fn value<'a>(mapping: Option<&'a Yaml>, key: &str) -> Option<Option<&'a Yaml>> {
+    let Some(mapping) = mapping else {
+        return Some(None);
+    };
+    mapping.as_hash()?;
+    match &mapping[key] {
+        Yaml::BadValue if mapping["<<"].is_badvalue() => Some(None),
+        Yaml::BadValue => None,
+        found => Some(Some(found)),
+    }
+}
+
+fn text_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> {
+    match value(mapping, key)? {
+        None => Some(default.to_owned()),
+        Some(Yaml::String(text) | Yaml::Real(text)) => Some(text.clone()),
+        Some(Yaml::Integer(number)) => Some(number.to_string()),
+        Some(_) => None,
+    }
+}
+
+// The product reads YAML 1.1, where these words are also booleans.
+fn flag_or(mapping: Option<&Yaml>, key: &str, default: bool) -> Option<bool> {
+    match value(mapping, key)? {
+        None => Some(default),
+        Some(Yaml::Boolean(flag)) => Some(*flag),
+        Some(Yaml::String(word)) => match word.as_str() {
+            "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Some(true),
+            "no" | "No" | "NO" | "off" | "Off" | "OFF" => Some(false),
+            _ => None,
+        },
+        Some(_) => None,
+    }
+}
+
+fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
+    let documents = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let config = match documents.as_slice() {
+        [] | [Yaml::Null] => None,
+        [config @ Yaml::Hash(_)] => Some(config),
+        _ => return None,
+    };
+    let viewer = value(config, "viewer")?;
+    let port: i64 = text_or(viewer, "port", "8787")?.parse().ok()?;
+    let sources = match value(value(config, "source_sync")?, "google_takeout_sources")? {
+        None => home
+            .map(|home| vec![display(&home.join("Downloads"))])
+            .unwrap_or_default(),
+        Some(Yaml::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+        Some(_) => return None,
+    };
+
+    Some(ConfigData {
+        host: text_or(viewer, "host", "127.0.0.1")?,
+        port,
+        tls_enabled: flag_or(viewer, "tls_enabled", false)?,
+        allow_lan: flag_or(viewer, "allow_lan", false)?,
+        gmail_api_enabled: flag_or(value(config, "gmail")?, "api_enabled", false)?,
+        sources: sources
+            .into_iter()
+            .map(|path| Folder {
+                state: source_state(&path, home),
+                path,
+            })
+            .collect(),
+        tasks: parse_tasks(value(value(config, "automation")?, "tasks")?)?,
+    })
+}
+
+// The defaults of `config.py`, changed or extended by what the vault configures.
+fn parse_tasks(configured: Option<&Yaml>) -> Option<Vec<Task>> {
+    let mut tasks: Vec<(String, bool, Task)> = [
+        ("daily_backup", true, "Daily Backup", "daily", "02:00"),
+        (
+            "weekly_takeout",
+            true,
+            "Weekly Takeout Import",
+            "weekly",
+            "03:00",
+        ),
+        ("verify_weekly", true, "Verify Weekly", "weekly", "04:00"),
+        (
+            "restore_drill",
+            false,
+            "Weekly Restore Drill",
+            "weekly",
+            "05:00",
+        ),
+        (
+            "disk_clone",
+            false,
+            "Legacy Bootable Disk Clone",
+            "daily",
+            "03:00",
+        ),
+    ]
+    .into_iter()
+    .map(|(key, enabled, name, frequency, time)| {
+        let task = Task {
+            name: name.to_owned(),
+            frequency: frequency.to_owned(),
+            time: time.to_owned(),
+        };
+        (key.to_owned(), enabled, task)
+    })
+    .collect();
+
+    if let Some(configured) = configured {
+        for (key, changes) in configured.as_hash()? {
+            let key = key.as_str()?;
+            if key == "<<" {
+                return None;
+            }
+            let index = tasks
+                .iter()
+                .position(|(known, ..)| known == key)
+                .unwrap_or_else(|| {
+                    let task = Task {
+                        name: key.to_owned(),
+                        frequency: "daily".to_owned(),
+                        time: "03:00".to_owned(),
+                    };
+                    tasks.push((key.to_owned(), true, task));
+                    tasks.len() - 1
+                });
+            let (_, enabled, task) = &mut tasks[index];
+            let changes = Some(changes);
+            *enabled = flag_or(changes, "enabled", *enabled)?;
+            task.name = text_or(changes, "name", &task.name)?;
+            task.frequency = text_or(changes, "frequency", &task.frequency)?;
+            task.time = text_or(changes, "time", &task.time)?;
+        }
+    }
+
+    Some(
+        tasks
+            .into_iter()
+            .filter_map(|(_, enabled, task)| enabled.then_some(task))
+            .collect(),
+    )
+}
+
+// Only folders on a local drive are looked at: merely resolving a network path contacts it.
+fn source_state(value: &str, home: Option<&Path>) -> FolderState {
+    let expanded = match value.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            let Some(home) = home else {
+                return FolderState::NotChecked;
+            };
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(value),
+    };
+    if !expanded.is_absolute() {
+        return FolderState::NotChecked;
+    }
+    let mut base = PathBuf::new();
+    let mut rest = PathBuf::new();
+    for component in expanded.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => base.push(component),
+                _ => return FolderState::NotChecked,
+            },
+            Component::RootDir => base.push(component),
+            _ => rest.push(component),
+        }
+    }
+    folder_state(&base, &rest)
+}
+
+// Looks at each step below `base` without following it, so a link is never resolved.
+fn folder_state(base: &Path, below: &Path) -> FolderState {
+    let mut path = base.to_owned();
+    let mut is_dir = true;
+    for component in below.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return FolderState::NotChecked;
+        }
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_symlink() => return FolderState::NotChecked,
+            Ok(found) => is_dir = found.is_dir(),
+            Err(error) if error.kind() == ErrorKind::NotFound => return FolderState::Missing,
+            Err(_) => return FolderState::NotChecked,
+        }
+    }
+    if is_dir {
+        FolderState::Found
+    } else {
+        FolderState::Missing
+    }
+}
+
+// Without the Windows verbatim prefix that `canonicalize` adds.
+fn display(path: &Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_owned(),
+        _ => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tilde_source_and_the_default_downloads_are_looked_up_in_the_home_folder() {
+        let home =
+            std::env::temp_dir().join(format!("lvault-settings-home-{}", std::process::id()));
+        fs::create_dir_all(home.join("Downloads")).expect("create synthetic home");
+        let home = fs::canonicalize(home).expect("canonical home");
+
+        let tilde = source_state("~/Downloads", Some(&home));
+        let defaults = parse_config("", Some(&home)).expect("defaults");
+        let _ = fs::remove_dir_all(&home);
+
+        assert_eq!(tilde, FolderState::Found);
+        assert_eq!(defaults.sources.len(), 1);
+        assert_eq!(defaults.sources[0].state, FolderState::Found);
+    }
+}

@@ -1,0 +1,181 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lvault_desktop::dashboard::DashboardError;
+use lvault_desktop::settings::{FolderState, read_settings};
+
+static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("lvault-settings-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create disposable test root");
+        Self(root)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let path = self.0.join(relative);
+        std::fs::create_dir_all(path.parent().expect("synthetic file parent"))
+            .expect("create synthetic file directory");
+        std::fs::write(path, contents).expect("write synthetic file");
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_vault_without_configuration_shows_the_defaults() {
+    let root = TestRoot::new();
+
+    let settings = read_settings(root.path()).expect("read settings");
+
+    assert_eq!(settings.password_configured, Some(false));
+    assert_eq!(settings.inbox.state, FolderState::Missing);
+    let config = settings.config.expect("defaults");
+    assert_eq!((config.host.as_str(), config.port), ("127.0.0.1", 8787));
+    assert!(!config.tls_enabled && !config.allow_lan && !config.gmail_api_enabled);
+    let tasks: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
+    assert_eq!(
+        tasks,
+        ["Daily Backup", "Weekly Takeout Import", "Verify Weekly"]
+    );
+}
+
+#[test]
+fn configured_values_replace_the_defaults() {
+    let root = TestRoot::new();
+    root.write("inbox/google_takeout/a.zip", "synthetic");
+    let present = root.path().join("inbox");
+    let absent = root.path().join("absent");
+    root.write(
+        "config/config.yaml",
+        &format!(
+            "viewer: {{host: 0.0.0.0, port: 9000, tls_enabled: yes, allow_lan: true}}\n\
+             gmail: {{api_enabled: true}}\n\
+             source_sync:\n  google_takeout_sources:\n    - '{}'\n    - '{}'\n    \
+             - '\\\\server.invalid\\share'\n    - relative\n\
+             automation:\n  tasks:\n    daily_backup: {{enabled: false}}\n    \
+             verify_weekly: {{time: '06:30'}}\n    extra: {{}}\n",
+            present.display(),
+            absent.display()
+        ),
+    );
+
+    let settings = read_settings(root.path()).expect("read settings");
+
+    assert_eq!(settings.inbox.state, FolderState::Found);
+    let config = settings.config.expect("readable configuration");
+    assert_eq!((config.host.as_str(), config.port), ("0.0.0.0", 9000));
+    assert!(config.tls_enabled && config.allow_lan && config.gmail_api_enabled);
+    let states: Vec<_> = config.sources.iter().map(|source| source.state).collect();
+    assert_eq!(
+        states,
+        [
+            FolderState::Found,
+            FolderState::Missing,
+            FolderState::NotChecked,
+            FolderState::NotChecked
+        ]
+    );
+    let tasks: Vec<_> = config
+        .tasks
+        .iter()
+        .map(|task| format!("{} {} {}", task.name, task.frequency, task.time))
+        .collect();
+    assert_eq!(
+        tasks,
+        [
+            "Weekly Takeout Import weekly 03:00",
+            "Verify Weekly weekly 06:30",
+            "extra daily 03:00"
+        ]
+    );
+}
+
+#[test]
+fn a_configuration_that_cannot_be_understood_is_not_replaced_by_defaults() {
+    for text in [
+        "viewer: [",
+        "viewer:\n",
+        "viewer: {port: many}",
+        "base: &base {host: 0.0.0.0}\nviewer: {<<: *base}",
+        &"#".repeat(1_100_000),
+    ] {
+        let root = TestRoot::new();
+        root.write("config/config.yaml", text);
+
+        let settings = read_settings(root.path()).expect("read settings");
+
+        assert!(settings.config.is_none(), "{:.40}", text);
+    }
+}
+
+#[test]
+fn only_the_presence_of_the_password_is_reported() {
+    let root = TestRoot::new();
+    root.write(
+        "config/auth.json",
+        r#"{"salt": "s", "password_hash": "synthetic-hash", "session_secret": "synthetic-secret",
+            "session_version": "v"}"#,
+    );
+
+    let settings = read_settings(root.path()).expect("read settings");
+
+    assert_eq!(settings.password_configured, Some(true));
+    assert!(!format!("{settings:?}").contains("synthetic-"));
+
+    root.write("config/auth.json", r#"{"salt": "s"}"#);
+    let settings = read_settings(root.path()).expect("read settings");
+    assert_eq!(settings.password_configured, Some(false));
+}
+
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("run mklink");
+    assert!(made.status.success(), "create junction: {made:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn links_are_never_followed() {
+    let outside = TestRoot::new();
+    outside.write("config.yaml", "viewer: {host: from-outside}");
+    outside.write("auth.json", "{}");
+    let root = TestRoot::new();
+    junction(&root.path().join("config"), outside.path());
+    std::fs::create_dir(root.path().join("inbox")).expect("create inbox");
+    junction(&root.path().join("inbox/google_takeout"), outside.path());
+
+    let settings = read_settings(root.path()).expect("read settings");
+
+    assert_eq!(settings.password_configured, None);
+    assert!(settings.config.is_none());
+    assert_eq!(settings.inbox.state, FolderState::NotChecked);
+}
+
+#[test]
+fn a_missing_vault_is_an_error() {
+    let root = TestRoot::new();
+
+    assert_eq!(
+        read_settings(&root.path().join("absent")),
+        Err(DashboardError::RootUnavailable)
+    );
+}
