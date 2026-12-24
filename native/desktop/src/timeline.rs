@@ -104,6 +104,7 @@ struct Candidate {
     item: TimelineItem,
     digest: Option<String>,
     people: Vec<String>,
+    display_names: Vec<String>,
     location: Option<String>,
 }
 
@@ -182,11 +183,20 @@ fn matches(entry: &Candidate, query: &TimelineQuery) -> bool {
         .and_then(|time| time.value.get(..10));
     let (from, to) = (query.date_from.trim(), query.date_to.trim());
     let person = casefold(query.person.trim());
+    let display_name = casefold(
+        &query
+            .person
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     exact(&query.source, &item.source)
         && exact(&query.media_type, &item.media_type)
         && (from.is_empty() || day.is_some_and(|day| day >= from))
         && (to.is_empty() || day.is_some_and(|day| day <= to))
-        && (person.is_empty() || entry.people.contains(&person))
+        && (person.is_empty()
+            || entry.people.contains(&person)
+            || entry.display_names.contains(&display_name))
         && (query.location.trim().is_empty()
             || entry.location.as_deref() == Some(query.location.trim()))
 }
@@ -270,11 +280,12 @@ fn read_emails(connection: &Connection) -> Result<Vec<Candidate>, DashboardError
         |row| {
             let sender = text(row, 3)?;
             let mut people = Vec::new();
+            let mut display_names = Vec::new();
             for header in [sender.clone(), text(row, 4)?, text(row, 5)?, text(row, 6)?]
                 .into_iter()
                 .flatten()
             {
-                add_people(&header, &mut people);
+                add_people(&header, &mut people, &mut display_names);
             }
             let timestamp = text(row, 7)?.and_then(|header| {
                 let value = email_date(&header).unwrap_or(header);
@@ -300,6 +311,7 @@ fn read_emails(connection: &Connection) -> Result<Vec<Candidate>, DashboardError
                 },
                 digest: digest(text(row, 8)?),
                 people,
+                display_names,
                 location: None,
             })
         },
@@ -365,6 +377,7 @@ fn read_photos(
                 },
                 digest: digest(text(row, 6)?),
                 people: Vec::new(),
+                display_names: Vec::new(),
                 location: text(row, 7)?,
             })
         },
@@ -378,7 +391,7 @@ fn digest(value: Option<String>) -> Option<String> {
 }
 
 // Names and addresses use the same Unicode case folding as the person filter.
-fn add_people(header: &str, people: &mut Vec<String>) {
+fn add_people(header: &str, people: &mut Vec<String>, display_names: &mut Vec<String>) {
     let (mut name, mut address, mut comment, mut bare_address) =
         (String::new(), String::new(), String::new(), String::new());
     let (mut quoted, mut angle, mut literal, mut depth, mut escaped) =
@@ -454,7 +467,11 @@ fn add_people(header: &str, people: &mut Vec<String>) {
                     }
                 }
                 let display_name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-                for part in [&name, &display_name, &address] {
+                let display_name = casefold(&display_name);
+                if !display_name.is_empty() && !display_names.contains(&display_name) {
+                    display_names.push(display_name);
+                }
+                for part in [&name, &address] {
                     let part = casefold(part.trim());
                     if !part.is_empty() && !people.contains(&part) {
                         people.push(part);
@@ -649,15 +666,16 @@ mod tests {
 
     #[test]
     fn add_people_normalizes_display_name_spaces_without_changing_local_part_spaces() {
-        let mut people = Vec::new();
+        let (mut people, mut display_names) = (Vec::new(), Vec::new());
         add_people(
             "\"Alice  Smith\" <alice@example.invalid>, \"Bob\t Smith\" <bob@example.invalid>, \
              Carol <\"first  last\"@example.invalid>",
             &mut people,
+            &mut display_names,
         );
 
-        assert!(people.contains(&"alice smith".to_owned()));
-        assert!(people.contains(&"bob smith".to_owned()));
+        assert!(display_names.contains(&"alice smith".to_owned()));
+        assert!(display_names.contains(&"bob smith".to_owned()));
         assert!(people.contains(&"\"first  last\"@example.invalid".to_owned()));
     }
 

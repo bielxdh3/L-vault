@@ -314,6 +314,22 @@ fn person_filter_matches_original_and_collapsed_display_name_whitespace() {
 }
 
 #[test]
+fn person_filter_normalizes_query_whitespace_for_display_names() {
+    let vault = Vault::new("query-display-name-whitespace");
+    vault.sql(
+        "INSERT INTO gmail_messages (gmail_id, subject, sender)
+         VALUES ('single-space-name', 'Single-space display name',
+                 'Alice Smith <alice@example.invalid>');",
+    );
+
+    let repeated_spaces = TimelineQuery {
+        person: "Alice  Smith".to_owned(),
+        ..TimelineQuery::default()
+    };
+    assert_eq!(vault.titles(repeated_spaces), ["Single-space display name"]);
+}
+
+#[test]
 fn person_filter_discards_comments_and_syntactic_whitespace() {
     let vault = Vault::new("commented-address");
     vault.sql(
