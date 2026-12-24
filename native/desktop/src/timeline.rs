@@ -70,14 +70,14 @@ pub struct Timestamp {
     pub confidence: Confidence,
     /// A time of day with a time zone, not only a date.
     pub has_time: bool,
-    // Microseconds since 1970 in UTC; a date alone counts as its first instant.
-    pub(crate) instant: i64,
+    // Ordering key in microseconds since 1970; day-only evidence uses its written day's start.
+    pub(crate) order_key: i64,
 }
 
 impl Timestamp {
-    /// Calendar day in the same UTC time base as `instant` and timeline ordering.
-    pub(crate) fn utc_day(&self) -> String {
-        let days = self.instant.div_euclid(86_400_000_000);
+    /// Exact times use UTC; day-only evidence keeps the calendar day written by its source.
+    pub(crate) fn group_day(&self) -> String {
+        let days = self.order_key.div_euclid(86_400_000_000);
         let shifted = days + 719_468;
         let era = shifted.div_euclid(146_097);
         let day_of_era = shifted - era * 146_097;
@@ -166,7 +166,7 @@ pub fn read_timeline(root: &Path, query: &TimelineQuery) -> Result<TimelineData,
 fn sort_key(item: &TimelineItem) -> (bool, i64, &str, &str, &str) {
     (
         item.timestamp.is_none(),
-        item.timestamp.as_ref().map_or(0, |time| time.instant),
+        item.timestamp.as_ref().map_or(0, |time| time.order_key),
         &item.source,
         &item.media_type,
         &item.identity,
@@ -512,14 +512,14 @@ pub(crate) fn evidence(
     source: &'static str,
     confidence: Confidence,
 ) -> Option<Timestamp> {
-    let (instant, has_time) = parse_instant(&value)?;
+    let (order_key, has_time) = parse_instant(&value)?;
     Some(Timestamp {
         value,
         field,
         source,
         confidence,
         has_time,
-        instant,
+        order_key,
     })
 }
 
@@ -529,6 +529,7 @@ fn parse_instant(value: &str) -> Option<(i64, bool)> {
         return Some((parse_date(value)? * 86_400_000_000, false));
     };
     let days = parse_date(date)?;
+    let unknown_offset = time.ends_with("-00:00");
     let (clock, offset) = match time.strip_suffix('Z') {
         Some(clock) => (clock, 0),
         None => {
@@ -541,8 +542,11 @@ fn parse_instant(value: &str) -> Option<(i64, bool)> {
         return None;
     }
     let micros: i64 = format!("{fraction:0<6}").get(..6)?.parse().ok()?;
-    let seconds = days * 86_400 + parse_clock(clock)? - offset;
-    Some((seconds * 1_000_000 + micros, true))
+    let seconds = parse_clock(clock)?;
+    if unknown_offset {
+        return Some((days * 86_400_000_000, false));
+    }
+    Some(((days * 86_400 + seconds - offset) * 1_000_000 + micros, true))
 }
 
 // Days since 1970-01-01 of a strict `YYYY-MM-DD`.
@@ -680,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_group_day_uses_utc_and_preserves_original_evidence() {
+    fn timestamp_group_day_uses_utc_for_confirmed_times_and_preserves_evidence() {
         for (value, utc_day) in [
             ("2026-01-01T23:30:00Z", "2026-01-01"),
             ("2026-01-02T00:15:00Z", "2026-01-02"),
@@ -695,9 +699,25 @@ mod tests {
             )
             .expect("timestamp with a valid time zone");
 
-            assert_eq!(timestamp.utc_day(), utc_day);
+            assert_eq!(timestamp.group_day(), utc_day);
             assert_eq!(timestamp.value, value);
             assert!(timestamp.has_time);
         }
+    }
+
+    #[test]
+    fn unknown_offset_keeps_the_source_day_without_time_precision() {
+        let value = "2026-01-03T23:30:00-00:00";
+        let timestamp = evidence(
+            value.to_owned(),
+            "exif_date",
+            "exif",
+            Confidence::Medium,
+        )
+        .expect("valid EXIF date with unknown timezone");
+
+        assert_eq!(timestamp.group_day(), "2026-01-03");
+        assert_eq!(timestamp.value, value);
+        assert!(!timestamp.has_time);
     }
 }

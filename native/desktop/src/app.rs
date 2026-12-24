@@ -225,7 +225,7 @@ impl DesktopApp {
         self.header(
             ui,
             "Linha do tempo",
-            "Grupos por dia UTC; filtros usam o dia escrito na data original da origem.",
+            "Grupos por dia; horários confirmados usam UTC; filtros usam o dia escrito na data original da origem.",
         );
         let loading = self.timeline_read.pending();
         let Some(data) = &self.timeline else {
@@ -836,14 +836,23 @@ fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
         scroll_area
     };
     scroll_area.show(ui, |ui| {
-        let mut shown_day: Option<Option<String>> = None;
+        let mut shown_day: Option<Option<(String, bool)>> = None;
         for (index, item) in data.items.iter().enumerate() {
-            let day = item.timestamp.as_ref().map(|time| time.utc_day());
+            let day = item
+                .timestamp
+                .as_ref()
+                .map(|time| (time.group_day(), time.has_time));
             if shown_day.as_ref() != Some(&day) {
                 ui.add_space(8.0);
-                let text = day.as_deref().map_or_else(
+                let text = day.as_ref().map_or_else(
                     || "Data não identificada".to_owned(),
-                    |day| format!("{day} UTC"),
+                    |(day, has_time)| {
+                        if *has_time {
+                            format!("{day} UTC")
+                        } else {
+                            day.clone()
+                        }
+                    },
                 );
                 let response = ui.heading(&text);
                 response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &text));
@@ -858,7 +867,16 @@ fn timeline_event(ui: &mut egui::Ui, item: &TimelineItem) {
     let when = item
         .timestamp
         .as_ref()
-        .map_or("Data não identificada", |time| time.value.as_str());
+        .map_or_else(
+            || "Data não identificada".to_owned(),
+            |time| {
+                if time.has_time {
+                    time.value.clone()
+                } else {
+                    time.value.get(..10).unwrap_or(&time.value).to_owned()
+                }
+            },
+        );
     let kind = format!("{} · {when}", media_name(&item.media_type));
     let evidence = match &item.timestamp {
         Some(time) => {
@@ -1515,7 +1533,7 @@ mod tests {
                         source: "exif",
                         confidence: Confidence::Medium,
                         has_time: false,
-                        instant: 1_767_398_400_000_000,
+                        order_key: 1_767_398_400_000_000,
                     }),
                     ..TimelineItem::default()
                 },

@@ -292,6 +292,7 @@ fn unknown_exif_offset_without_takeout_time_uses_only_its_source_day() {
         (creation_only.field, creation_only.source),
         ("creation_date", "photo_index")
     );
+    assert_eq!(creation_only.value, "2024-01-02T23:59:00-00:00");
     assert!(!creation_only.has_time);
 }
 
