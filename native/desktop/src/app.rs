@@ -2469,16 +2469,18 @@ mod tests {
                 .get_by_role_and_label(Role::Button, "Copiar caminho e mensagem")
                 .is_focused()
         );
-        harness.key_press(egui::Key::Space);
-        let mut copied = None;
-        for _ in 0..4 {
-            harness.step();
-            for command in &harness.output().platform_output.commands {
-                if let egui::OutputCommand::CopyText(text) = command {
-                    copied = Some(text.clone());
-                }
-            }
-        }
+        // One frame for the press alone: the next frame's output would replace the command.
+        harness.key_down(egui::Key::Space);
+        harness.step();
+        let copied = harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
         assert_eq!(copied, Some(full));
     }
 
