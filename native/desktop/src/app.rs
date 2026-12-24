@@ -864,19 +864,16 @@ fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
 }
 
 fn timeline_event(ui: &mut egui::Ui, item: &TimelineItem) {
-    let when = item
-        .timestamp
-        .as_ref()
-        .map_or_else(
-            || "Data não identificada".to_owned(),
-            |time| {
-                if time.has_time {
-                    time.value.clone()
-                } else {
-                    time.value.get(..10).unwrap_or(&time.value).to_owned()
-                }
-            },
-        );
+    let when = item.timestamp.as_ref().map_or_else(
+        || "Data não identificada".to_owned(),
+        |time| {
+            if time.has_time {
+                time.value.clone()
+            } else {
+                time.value.get(..10).unwrap_or(&time.value).to_owned()
+            }
+        },
+    );
     let kind = format!("{} · {when}", media_name(&item.media_type));
     let evidence = match &item.timestamp {
         Some(time) => {

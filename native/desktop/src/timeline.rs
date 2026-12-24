@@ -546,7 +546,10 @@ fn parse_instant(value: &str) -> Option<(i64, bool)> {
     if unknown_offset {
         return Some((days * 86_400_000_000, false));
     }
-    Some(((days * 86_400 + seconds - offset) * 1_000_000 + micros, true))
+    Some((
+        (days * 86_400 + seconds - offset) * 1_000_000 + micros,
+        true,
+    ))
 }
 
 // Days since 1970-01-01 of a strict `YYYY-MM-DD`.
@@ -708,13 +711,8 @@ mod tests {
     #[test]
     fn unknown_offset_keeps_the_source_day_without_time_precision() {
         let value = "2026-01-03T23:30:00-00:00";
-        let timestamp = evidence(
-            value.to_owned(),
-            "exif_date",
-            "exif",
-            Confidence::Medium,
-        )
-        .expect("valid EXIF date with unknown timezone");
+        let timestamp = evidence(value.to_owned(), "exif_date", "exif", Confidence::Medium)
+            .expect("valid EXIF date with unknown timezone");
 
         assert_eq!(timestamp.group_day(), "2026-01-03");
         assert_eq!(timestamp.value, value);
