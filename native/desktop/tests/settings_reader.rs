@@ -161,7 +161,9 @@ fn links_are_never_followed() {
     let root = TestRoot::new();
     junction(&root.path().join("config"), outside.path());
     std::fs::create_dir(root.path().join("inbox")).expect("create inbox");
-    junction(&root.path().join("inbox/google_takeout"), outside.path());
+    // `mklink` reads a forward slash as a switch.
+    let takeout = root.path().join("inbox").join("google_takeout");
+    junction(&takeout, outside.path());
 
     let settings = read_settings(root.path()).expect("read settings");
 
