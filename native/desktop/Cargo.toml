@@ -9,6 +9,7 @@ publish = false
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 rfd = "=0.18.0"
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+unicode-casefold = "=0.2.0"
 yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [dev-dependencies]

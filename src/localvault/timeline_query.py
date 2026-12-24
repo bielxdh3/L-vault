@@ -54,9 +54,18 @@ def _normalize_exif_timestamp(value: str) -> str:
         return value
 
 
-def _timeline_people(*values: str | None) -> list[str]:
+def _timeline_people(*values: str | None) -> tuple[list[str], list[str]]:
     addresses = getaddresses([value for value in values if value])
-    return sorted({part.strip().casefold() for name, address in addresses for part in (name, address) if part.strip()})
+    people = set()
+    display_names = set()
+    for name, address in addresses:
+        if name.strip():
+            normalized_name = " ".join(name.split()).casefold()
+            people.add(normalized_name)
+            display_names.add(normalized_name)
+        if address.strip():
+            people.add(address.strip().casefold())
+    return sorted(people), sorted(display_names)
 
 
 def _identity(source: str, identity: str, media_type: str, digest: str | None) -> str:
@@ -70,6 +79,9 @@ def _candidate(source: str, payload_text: str) -> str:
     row_id = int(payload["id"])
     if source == "gmail":
         identity = str(payload.get("gmail_id") or row_id)
+        people, display_names = _timeline_people(
+            payload.get("sender"), payload.get("recipients"), payload.get("cc"), payload.get("bcc")
+        )
         evidence: list[dict[str, str]] = []
         if payload.get("message_date"):
             value = str(payload["message_date"])
@@ -92,9 +104,8 @@ def _candidate(source: str, payload_text: str) -> str:
             "timestamp_evidence": evidence,
             "title": str(payload.get("subject") or "(Sem assunto)"),
             "summary": str(payload.get("sender") or ""),
-            "entities": _timeline_people(
-                payload.get("sender"), payload.get("recipients"), payload.get("cc"), payload.get("bcc")
-            ),
+            "entities": people,
+            "_display_names": display_names,
             "kind_label": "E-mail",
             "detail_url": f"/gmail/{row_id}",
         }
@@ -254,7 +265,7 @@ def query_timeline_page(
         ), filtered AS MATERIALIZED (
             SELECT json_remove(
                 json_set(candidate, '$.duplicate_links', json(duplicate_links)),
-                '$._dedupe_key', '$._event_date', '$._sort_key', '$._evidence_rank'
+                '$._dedupe_key', '$._event_date', '$._sort_key', '$._evidence_rank', '$._display_names'
             ) AS item,
                 source, source_identity, source_ref, media_type, event_date, sort_key
             FROM ranked
@@ -267,6 +278,10 @@ def query_timeline_page(
                     :entity IS NULL OR EXISTS (
                         SELECT 1 FROM json_each(candidate, '$.entities') AS entities
                         WHERE entities.type = 'text' AND entities.value = :entity
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM json_each(candidate, '$._display_names') AS display_names
+                        WHERE display_names.type = 'text' AND display_names.value = :display_name
                     )
                 )
                 AND (:location IS NULL OR json_extract(candidate, '$.location') = :location)
@@ -293,6 +308,7 @@ def query_timeline_page(
             "date_from": lower.isoformat() if lower else None,
             "date_to": upper.isoformat() if upper else None,
             "entity": entity,
+            "display_name": " ".join(entity.split()).casefold() if entity is not None else None,
             "location": location,
             "page_size": page_size,
             "offset": (page - 1) * page_size,

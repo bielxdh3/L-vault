@@ -10,6 +10,10 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 
 ![Health screen with synthetic checks, indicators and the latest run](issue-99/health-dark-1280x800.png)
 
+## Timeline screen at 1280×800, dark theme
+
+![Timeline screen with filters, paging and synthetic dated and undated events](issue-99/timeline-dark-1280x800.png)
+
 ## Accessibility and interaction checks
 
 - The UI contract tests find the Dashboard and Saúde buttons by accessible role and name, and use Tab and Space to reach and activate Saúde.
@@ -17,6 +21,8 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - While a read is running, the loading message has the Status role and both actions that would start another read are disabled.
 - Tab walks all 25 recent files at 900×620, and the focused row is outlined and scrolled into view.
 - Health results are written as text ("OK" or "Atenção"), not signalled by color alone. The focused row's accessible name includes its result. Tab walks the checks, indicators, runs and the not-yet-evaluated note at 900×620 and scrolls the focused row into view.
+- Timeline filters are labelled text fields and lists. An unusable date disables "Filtrar" and states why in a Status message. Each event's accessible name includes its kind, date and date origin.
+- Tab walks a full timeline page at 900×620 and scrolls the focused event into view.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 
 ## Validation limits

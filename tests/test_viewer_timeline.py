@@ -88,6 +88,33 @@ def test_timeline_is_authenticated_and_renders_paged_items_with_timestamp_proven
     assert beyond_last_page.headers["location"] == "/timeline?page=2"
 
 
+def test_timeline_filters_email_dates_with_attached_numeric_offsets(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    with db.connect(p.db) as conn:
+        conn.executemany(
+            """INSERT INTO gmail_messages
+               (gmail_id, subject, message_date, eml_path, raw_sha256, source)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [
+                ("negative-offset", "Negative offset", "Fri, 21 Nov 1997 09:55:06-0600",
+                 str(tmp_path / "private" / "negative.eml"), "synthetic-negative", "gmail_api"),
+                ("positive-offset", "Positive offset", "Fri, 21 Nov 1997 09:55:06+0530",
+                 str(tmp_path / "private" / "positive.eml"), "synthetic-positive", "gmail_api"),
+            ],
+        )
+
+    response = client.get("/timeline?date_from=1997-11-21&date_to=1997-11-21")
+
+    assert response.status_code == 200
+    assert "Itens 1-2 de 2" in response.text
+    assert "Negative offset" in response.text
+    assert "Positive offset" in response.text
+    assert "1997-11-21T09:55:06-06:00" in response.text
+    assert "1997-11-21T09:55:06+05:30" in response.text
+
+
 def test_timeline_filters_sources_media_dates_and_preserves_filters_across_pages(tmp_path: Path):
     client, p = _client(tmp_path)
     client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
@@ -139,6 +166,15 @@ def test_timeline_person_filter_matches_email_address_without_exposing_archive_p
         )
         conn.execute(
             """INSERT INTO gmail_messages
+               (gmail_id, subject, sender, recipients, message_date, eml_path, raw_sha256, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("quoted-local-message", "Quoted local note",
+             'Alice <"first  last"@example.invalid>', '"bare local"@example.invalid',
+             "Thu, 02 Feb 2023 03:00:00 +0000", str(tmp_path / "private" / "quoted-local.eml"),
+             "quoted-local-message-hash", "gmail_takeout"),
+        )
+        conn.execute(
+            """INSERT INTO gmail_messages
                (gmail_id, subject, sender, message_date, eml_path, raw_sha256, source)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             ("bob-message", "Bob note", "Bob <bob@example.invalid>", "Thu, 02 Feb 2023 00:00:00 +0000",
@@ -153,6 +189,70 @@ def test_timeline_person_filter_matches_email_address_without_exposing_archive_p
     assert "alice@example.invalid" in response.text
     assert str(tmp_path / "private") not in response.text
     assert "Nenhum evento disponível" not in response.text
+
+    for address in ('"first  last"@example.invalid', '"bare local"@example.invalid'):
+        exact = client.get("/timeline", params={"source": "gmail", "person": address})
+        assert exact.status_code == 200
+        assert "Quoted local note" in exact.text
+        assert "Alice note" not in exact.text
+        assert "Bob note" not in exact.text
+
+    collapsed_local_part = client.get(
+        "/timeline",
+        params={"source": "gmail", "person": '"first last"@example.invalid'},
+    )
+    assert collapsed_local_part.status_code == 200
+    assert "Quoted local note" not in collapsed_local_part.text
+
+
+def test_timeline_person_filter_discards_comments_and_address_whitespace(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    with db.connect(p.db) as conn:
+        conn.execute(
+            """INSERT INTO gmail_messages (gmail_id, subject, sender)
+               VALUES (?, ?, ?)""",
+            ("commented-email", "Commented address note", "Alice <alice (nota) @example.invalid>"),
+        )
+
+    response = client.get(
+        "/timeline",
+        params={"source": "gmail", "person": "alice@example.invalid"},
+    )
+
+    assert response.status_code == 200
+    assert "Commented address note" in response.text
+
+
+def test_timeline_person_filter_matches_original_and_collapsed_display_name_whitespace(tmp_path: Path):
+    client, p = _client(tmp_path)
+    client.post("/login", data={"password": "synthetic-password"}, follow_redirects=False)
+
+    with db.connect(p.db) as conn:
+        conn.executemany(
+            """INSERT INTO gmail_messages (gmail_id, subject, sender)
+               VALUES (?, ?, ?)""",
+            [
+                ("display-name-whitespace", "Collapsed display name", '"Alice  Smith" <alice@example.invalid>'),
+                ("display-name-tab", "Tab display name", '"Bob\t Smith" <bob@example.invalid>'),
+            ],
+        )
+
+    for person, title in [
+        ("Alice  Smith", "Collapsed display name"),
+        ("alice  smith", "Collapsed display name"),
+        ("Alice Smith", "Collapsed display name"),
+        ("Bob\t Smith", "Tab display name"),
+        ("Bob Smith", "Tab display name"),
+    ]:
+        response = client.get(
+            "/timeline",
+            params={"source": "gmail", "person": person},
+        )
+
+        assert response.status_code == 200
+        assert title in response.text
 
 
 def test_timeline_rejects_reversed_date_range(tmp_path: Path):
