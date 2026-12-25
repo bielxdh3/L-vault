@@ -525,7 +525,7 @@ pub(crate) fn evidence(
 }
 
 // An ISO date, or an ISO date and time with a time zone. A time without one is not evidence.
-fn parse_instant(value: &str) -> Option<(i64, bool)> {
+pub(crate) fn parse_instant(value: &str) -> Option<(i64, bool)> {
     let Some((date, time)) = value.split_once('T') else {
         return Some((parse_date(value)? * 86_400_000_000, false));
     };

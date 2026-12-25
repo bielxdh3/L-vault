@@ -24,6 +24,7 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - Timeline filters are labelled text fields and lists. An unusable date disables "Filtrar" and states why in a Status message. Each event's accessible name includes its kind, date and date origin.
 - Tab walks a full timeline page at 900×620 and scrolls the focused event into view.
 - Backups and Relatórios list runs and errors as focusable rows whose accessible names carry status, times, counts and warnings; Tab reaches the last error at 900×620. Their 1280×800 renders are in the CI artifact and are not committed.
+- Backup routines started from Dashboard or Backups ask for confirmation (focus starts on Cancelar), can be operated by keyboard, and report running and finished states as Status messages. The tests replace the launcher; no real routine runs.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 
 ## Validation limits
