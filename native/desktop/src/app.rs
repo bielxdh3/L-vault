@@ -9,7 +9,7 @@ use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
 use crate::health::{HealthData, read_health};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
-use crate::settings::{ConfigData, Folder, FolderState, SettingsData, read_settings};
+use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TEXT_LIMIT, read_settings};
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
@@ -19,6 +19,8 @@ const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
+const CUT_TEXT: &str =
+    " Valor cortado por ser longo demais; o completo está em config/config.yaml.";
 // How often the screens that show runs look for changes, whoever started them.
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -1328,18 +1330,29 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
 fn setting_row(ui: &mut egui::Ui, id: &str, name: &str, value: &str, note: &str) {
     let title = excerpt(name);
     let shown = excerpt(value);
-    let spoken = format!("{title}: {shown}. {note}");
+    // The reader cuts what is too long, and only a cut value is longer than the limit.
+    let cut = [name, value]
+        .iter()
+        .any(|text| text.contains('…') && text.chars().count() > TEXT_LIMIT);
+    let warning = if cut { CUT_TEXT } else { "" };
+    let spoken = format!("{title}: {shown}. {note}{warning}");
     focusable_row(ui, &title, &spoken, |ui| {
         ui.label(&shown);
         ui.label(note);
+        if cut {
+            ui.label(CUT_TEXT);
+        }
     });
     if is_long(name) || is_long(value) {
-        full_text(
-            ui,
-            &format!("Texto completo de {id}"),
-            &format!("Copiar {id}"),
-            &format!("{name}\n{value}"),
-        );
+        let (details, copy) = if cut {
+            (
+                format!("Início do texto cortado de {id}"),
+                format!("Copiar só o início de {id}"),
+            )
+        } else {
+            (format!("Texto completo de {id}"), format!("Copiar {id}"))
+        };
+        full_text(ui, &details, &copy, &format!("{name}\n{value}"));
     }
 }
 
@@ -4534,6 +4547,25 @@ mod tests {
         let harness = harness_for(settings_app(settings));
 
         harness.get_by_label("Texto completo de fonte 1");
+    }
+
+    #[test]
+    fn a_cut_source_is_never_offered_as_the_full_value() {
+        let mut settings = synthetic_settings();
+        let path = format!("C:/{}…", "a".repeat(TEXT_LIMIT));
+        settings.config.as_mut().expect("config").sources[0].path = path.clone();
+        let mut harness = harness_for(settings_app(settings));
+
+        let spoken = format!("Fonte 1: {}. Encontrada{CUT_TEXT}", excerpt(&path));
+        harness.get_by_role_and_label(Role::Label, &spoken);
+        assert!(
+            harness
+                .query_by_label("Texto completo de fonte 1")
+                .is_none()
+        );
+        press(&mut harness, "Início do texto cortado de fonte 1");
+        harness.run();
+        harness.get_by_label("Copiar só o início de fonte 1");
     }
 
     #[test]
