@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use rusqlite::Connection;
 
@@ -11,6 +11,9 @@ use crate::dashboard::open_index;
 
 /// The connection asked, the commits it has seen from others, and the backup lock.
 pub(crate) type Version = (u64, i64, Option<SystemTime>);
+
+// The longest wait between tries of a read that keeps failing.
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(0);
 
@@ -71,6 +74,9 @@ impl Held {
 pub(crate) struct Stamp {
     asked: Arc<OnceLock<Option<Version>>>,
     shown: Option<Version>,
+    // How many reads in a row failed, and when the next try is due.
+    failures: u32,
+    retry_at: Option<Instant>,
 }
 
 impl Stamp {
@@ -91,19 +97,75 @@ impl Stamp {
         })
     }
 
-    /// Called only when a read succeeded: a failed one stays outdated and is tried again.
-    pub(crate) fn publish(&mut self) {
-        self.shown = self.asked.get().copied().flatten();
+    /// Every read ends here. A failed one stays outdated until one succeeds, even if the vault is
+    /// back at the version already shown: at once the first time, then after 2, 4, 8 s and so on.
+    pub(crate) fn finish(&mut self, succeeded: bool) {
+        if succeeded {
+            self.shown = self.asked.get().copied().flatten();
+            self.failures = 0;
+            self.retry_at = None;
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            let wait = match self.failures {
+                1 => Duration::ZERO,
+                more => Duration::from_secs(1 << (more - 1).min(5)).min(LONGEST_WAIT),
+            };
+            self.retry_at = Some(Instant::now() + wait);
+        }
     }
 
     pub(crate) fn outdated(&self, current: Option<Version>) -> bool {
-        self.shown.is_none() || (current.is_some() && self.shown != current)
+        self.outdated_at(current, Instant::now())
+    }
+
+    fn outdated_at(&self, current: Option<Version>, now: Instant) -> bool {
+        let changed = |from: Option<Version>| current.is_some() && from != current;
+        match self.retry_at {
+            // A change since the failed try is worth another one without waiting.
+            Some(due) => now >= due || changed(self.asked.get().copied().flatten()),
+            None => self.shown.is_none() || changed(self.shown),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_read_is_due_again_though_the_version_is_the_one_shown() {
+        let before = Some((0, 1, None));
+        let during = Some((0, 2, None));
+        let mut stamp = Stamp::default();
+        let read = |stamp: &mut Stamp, version, succeeded| {
+            stamp.asked = Arc::new(OnceLock::from(version));
+            stamp.finish(succeeded);
+        };
+        read(&mut stamp, before, true);
+        assert!(!stamp.outdated(before));
+
+        // A change that is undone: the read made meanwhile failed.
+        read(&mut stamp, during, false);
+        assert!(stamp.outdated(before));
+
+        // Failing again, the tries move apart, up to the longest wait.
+        for (failures, wait) in [(2, 2), (3, 4), (4, 8), (5, 16), (6, 30), (7, 30)] {
+            read(&mut stamp, before, false);
+            let now = Instant::now();
+            assert!(!stamp.outdated_at(before, now), "failure {failures}");
+            assert!(
+                stamp.outdated_at(before, now + Duration::from_secs(wait)),
+                "failure {failures}"
+            );
+            assert!(
+                stamp.outdated_at(during, now),
+                "a new change is not waited on"
+            );
+        }
+
+        read(&mut stamp, before, true);
+        assert!(!stamp.outdated(before));
+    }
 
     #[test]
     fn a_commit_by_another_connection_outdates_what_was_read_before_it() {
@@ -121,7 +183,7 @@ mod tests {
             let watch = Watch::default();
             let mut stamp = Stamp::default();
             stamp.before(&watch, &root, |_| ())();
-            stamp.publish();
+            stamp.finish(true);
             assert!(!stamp.outdated(watch.version(&root)), "{journal}");
 
             writer

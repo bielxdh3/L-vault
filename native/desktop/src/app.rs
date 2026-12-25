@@ -897,10 +897,10 @@ impl DesktopApp {
         self.follow_runs(context);
         if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard_failed = result.is_err();
+            self.dashboard_stamp.finish(result.is_ok());
             match result {
                 Ok(data) => {
                     self.dashboard = DashboardState::Loaded(data);
-                    self.dashboard_stamp.publish();
                 }
                 // A failed refresh, as while a backup writes, keeps the numbers.
                 Err(_) if matches!(self.dashboard, DashboardState::Loaded(_)) => {}
@@ -909,24 +909,25 @@ impl DesktopApp {
         }
         if let Some(result) = self.health_read.poll(context) {
             self.health_failed = result.is_err();
-            // A partial read stays outdated, and so is tried again, a few times only.
-            if let Ok(health) = &result {
-                if health.protection.partial() && self.health_retries < PARTIAL_RETRIES {
-                    self.health_retries += 1;
-                } else {
-                    if !health.protection.partial() {
-                        self.health_retries = 0;
-                    }
-                    self.health_stamp.publish();
+            // A partial read counts as failed, and so is tried again, a few times only.
+            let complete = match &result {
+                Ok(health) if !health.protection.partial() => {
+                    self.health_retries = 0;
+                    true
                 }
-            }
+                Ok(_) if self.health_retries < PARTIAL_RETRIES => {
+                    self.health_retries += 1;
+                    false
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            self.health_stamp.finish(complete);
             self.health = result.ok().or_else(|| self.health.take());
         }
         if let Some(result) = self.history_read.poll(context) {
             self.history_failed = result.is_err();
-            if result.is_ok() {
-                self.history_stamp.publish();
-            }
+            self.history_stamp.finish(result.is_ok());
             // The index can be locked for a moment during a backup; keep the list already shown.
             self.history = result.ok().or_else(|| self.history.take());
         }
@@ -936,9 +937,7 @@ impl DesktopApp {
             let complete = result.as_ref().is_ok_and(|settings| {
                 settings.config.is_some() && settings.password_configured.is_some()
             });
-            if complete {
-                self.settings_stamp.publish();
-            }
+            self.settings_stamp.finish(complete);
             self.settings_failed = !complete;
             self.settings_old = result.is_err();
             if let Ok(mut read) = result {
@@ -960,9 +959,7 @@ impl DesktopApp {
             let refreshing = std::mem::take(&mut self.timeline_refreshing);
             if !self.timeline_invalidated {
                 self.timeline_failed = result.is_err();
-                if result.is_ok() {
-                    self.timeline_stamp.publish();
-                }
+                self.timeline_stamp.finish(result.is_ok());
                 if !(refreshing && result.is_err()) {
                     self.timeline_reset_scroll = !refreshing && result.is_ok();
                     self.timeline = result.ok();
@@ -4221,6 +4218,60 @@ mod tests {
 
             harness.state_mut().load_root(root.join("another-vault"));
             assert!(!harness.state().shows_an_old_read());
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_is_tried_again_though_the_vault_did_not_change() {
+        for screen in [
+            Screen::Dashboard,
+            Screen::Health,
+            Screen::Backups,
+            Screen::Timeline,
+            Screen::Settings,
+        ] {
+            let (mut app, _, _) = vault_app(screen, "failed-once");
+            let root = app.dashboard_root.clone().expect("synthetic root");
+            let index = synthetic_index(&root);
+            app.load_root(root.clone());
+            let mut harness = harness_for(app);
+            let settled = |app: &DesktopApp| {
+                matches!(app.dashboard, DashboardState::Loaded(_))
+                    && app.health.is_some()
+                    && app.history.is_some()
+                    && app.settings.is_some()
+                    && !app.settings_read.pending()
+                    && (app.screen != Screen::Timeline || app.timeline.is_some())
+                    && !app.dashboard_read.pending()
+                    && !app.health_read.pending()
+                    && !app.history_read.pending()
+                    && !app.timeline_read.pending()
+            };
+            step_until(&mut harness, settled);
+
+            // One read fails while nothing in the vault changes.
+            let failure = DashboardError::IndexUnreadable;
+            let app = harness.state_mut();
+            match screen {
+                Screen::Dashboard => app.dashboard_read.start(move || Err(failure)),
+                Screen::Health => app.health_read.start(move || Err(failure)),
+                Screen::Timeline => app.timeline_read.start(move || Err(failure)),
+                Screen::Backups | Screen::Reports => app.history_read.start(move || Err(failure)),
+                Screen::Settings => app.settings_read.start(move || Err(failure)),
+            }
+            let failed = |app: &DesktopApp| match app.screen {
+                Screen::Dashboard => app.dashboard_failed,
+                Screen::Health => app.health_failed,
+                Screen::Timeline => app.timeline_failed,
+                Screen::Backups | Screen::Reports => app.history_failed,
+                Screen::Settings => app.settings_failed,
+            };
+            step_until(&mut harness, failed);
+            follow_until(&mut harness, |app| !failed(app) && settled(app));
+            harness.step();
+            assert!(harness.query_by_label(NOT_UPDATED).is_none());
+            drop(index);
             let _ = std::fs::remove_dir_all(root);
         }
     }
