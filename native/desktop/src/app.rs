@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TASK_LIMIT,
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
-use crate::watch::{Stamp, Watch};
+use crate::watch::{Stamp, Version, Watch};
 
 const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
@@ -34,7 +35,14 @@ fn installed_program() -> Option<PathBuf> {
 
 // Program, vault and routine; the result arrives with the exit code. The tests replace it.
 type Launcher =
-    Box<dyn FnMut(&Path, &Path, BackupChoice) -> std::io::Result<Receiver<Option<i32>>>>;
+    Arc<dyn Fn(&Path, &Path, BackupChoice) -> std::io::Result<Receiver<Option<i32>>> + Send + Sync>;
+
+// What came of asking to start a routine.
+enum Started {
+    Running(Receiver<Option<i32>>),
+    Busy,
+    Failed(String),
+}
 
 // A routine waiting for the user's confirmation.
 struct Request {
@@ -151,12 +159,18 @@ pub struct DesktopApp {
     // Where the command line is. The tests replace it.
     program: fn() -> Option<PathBuf>,
     request: Option<Request>,
+    // Looking for the command line, then starting it: both touch the disk, away from the screen.
+    preparing: Option<(BackupChoice, PathBuf)>,
+    program_read: Reader<Option<PathBuf>>,
+    starting: Option<(BackupChoice, PathBuf)>,
+    launch_read: Reader<Started>,
     running: Option<Running>,
     // How the last routine started here ended, and in which vault.
     notice: Option<(PathBuf, String)>,
     // A backup is running on the open vault, whoever started it.
     busy: bool,
-    busy_read: Reader<bool>,
+    // Whether a backup runs, and the vault's version.
+    probe: Reader<(bool, Option<Version>)>,
     followed_at: Instant,
     // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
     open_requested: bool,
@@ -198,13 +212,17 @@ impl Default for DesktopApp {
             timeline_reset_scroll: false,
             timeline_draft: TimelineQuery::default(),
             timeline_query: TimelineQuery::default(),
-            launcher: Box::new(launch),
+            launcher: Arc::new(launch),
             program: installed_program,
             request: None,
+            preparing: None,
+            program_read: Reader::new("lvault-program-search"),
+            starting: None,
+            launch_read: Reader::new("lvault-backup-start"),
             running: None,
             notice: None,
             busy: false,
-            busy_read: Reader::new("lvault-activity-read"),
+            probe: Reader::new("lvault-probe"),
             followed_at: Instant::now(),
             open_requested: false,
         }
@@ -466,10 +484,11 @@ impl DesktopApp {
         if let Some(root) = self.dashboard_root.clone() {
             self.timeline_invalidated = false;
             self.timeline_refreshing = false;
-            self.timeline_stamp.ask(self.watch.version(&root));
             let query = self.timeline_query.clone();
-            self.timeline_read
-                .start(move || read_timeline(&root, &query));
+            let read = self
+                .timeline_stamp
+                .before(&self.watch, &root, move |root| read_timeline(root, &query));
+            self.timeline_read.start(read);
         }
     }
 
@@ -534,22 +553,20 @@ impl DesktopApp {
         } else if matches!(self.dashboard, DashboardState::Loaded(_)) {
             ui.horizontal_wrapped(|ui| {
                 for &choice in choices {
-                    let free = self.running.is_none() && !(self.busy && choice.is_backup());
+                    let idle = self.running.is_none()
+                        && self.preparing.is_none()
+                        && self.starting.is_none();
+                    let free = idle && !(self.busy && choice.is_backup());
                     if ui
                         .add_enabled(free, egui::Button::new(choice.label()))
                         .clicked()
                     {
                         self.notice = None;
-                        match (self.program)() {
-                            Some(program) => {
-                                self.request = Some(Request {
-                                    choice,
-                                    program,
-                                    root: root.clone(),
-                                    focus: true,
-                                });
-                            }
-                            None => self.notice = Some((root.clone(), NO_PROGRAM.to_owned())),
+                        self.preparing = Some((choice, root.clone()));
+                        let program = self.program;
+                        self.program_read.start(move || Ok(program()));
+                        if !self.program_read.pending() {
+                            self.preparing = None;
                         }
                         ui.ctx().request_repaint();
                     }
@@ -557,6 +574,7 @@ impl DesktopApp {
             });
         }
 
+        let starting = self.starting.as_ref().filter(|(_, vault)| *vault == root);
         let status = match &self.running {
             Some(running) if running.root == root => Some(format!(
                 "Em execução: {}. Fechar a janela não interrompe.",
@@ -566,6 +584,9 @@ impl DesktopApp {
                 "{} ainda está em execução em outro cofre.",
                 running.choice.label()
             )),
+            None if starting.is_some() => {
+                starting.map(|(choice, _)| format!("Iniciando: {}…", choice.label()))
+            }
             None if self.busy => Some(
                 "Há um backup em andamento neste cofre. Aguarde para iniciar outro.".to_owned(),
             ),
@@ -581,6 +602,7 @@ impl DesktopApp {
         ui.add_space(16.0);
     }
 
+    // Checking for another run and starting one both happen in the background.
     fn start_backup(&mut self, request: Request) {
         let Request {
             choice,
@@ -588,34 +610,83 @@ impl DesktopApp {
             program,
             ..
         } = request;
-        // Checked again here: another run may have started while the question was open.
-        if choice.is_backup() && backup_running(&root) {
-            self.busy = true;
-            return;
-        }
         let absolute = std::path::absolute(&root).unwrap_or_else(|_| root.clone());
-        match (self.launcher)(&program, &absolute, choice) {
-            Ok(done) => {
-                self.followed_at = Instant::now();
-                self.running = Some(Running { choice, root, done });
+        let launcher = self.launcher.clone();
+        self.starting = Some((choice, root));
+        self.launch_read.start(move || {
+            // Checked again here: another run may have started while the question was open.
+            Ok(if choice.is_backup() && backup_running(&absolute) {
+                Started::Busy
+            } else {
+                match launcher(&program, &absolute, choice) {
+                    Ok(done) => Started::Running(done),
+                    Err(error) => Started::Failed(error.to_string()),
+                }
+            })
+        });
+        if !self.launch_read.pending() {
+            self.not_started("o computador não conseguiu criar a tarefa");
+        }
+    }
+
+    fn not_started(&mut self, error: &str) {
+        if let Some((choice, root)) = self.starting.take() {
+            let notice = format!(
+                "Não foi possível iniciar {}: {error}. Confira a instalação da linha de comando \
+                 do L-Vault.",
+                choice.label()
+            );
+            self.notice = Some((root, notice));
+        }
+    }
+
+    // Takes what the background search and start came back with.
+    fn follow_start(&mut self, context: &egui::Context) {
+        if let Some(found) = self.program_read.poll(context) {
+            if let Some((choice, root)) = self.preparing.take() {
+                match found.ok().flatten() {
+                    Some(program) => {
+                        self.request = Some(Request {
+                            choice,
+                            program,
+                            root,
+                            focus: true,
+                        });
+                    }
+                    None => self.notice = Some((root, NO_PROGRAM.to_owned())),
+                }
             }
-            Err(error) => {
-                self.notice = Some((
-                    root,
-                    format!(
-                        "Não foi possível iniciar {}: {error}. Confira a instalação da linha de \
-                         comando do L-Vault.",
-                        choice.label()
-                    ),
-                ));
+        }
+        if let Some(started) = self.launch_read.poll(context) {
+            match started {
+                Ok(Started::Running(done)) => {
+                    if let Some((choice, root)) = self.starting.take() {
+                        self.followed_at = Instant::now();
+                        self.running = Some(Running { choice, root, done });
+                    }
+                }
+                Ok(Started::Busy) => {
+                    self.starting = None;
+                    self.busy = true;
+                }
+                Ok(Started::Failed(error)) => self.not_started(&error),
+                Err(_) => self.not_started("a tarefa terminou sem resposta"),
             }
         }
     }
 
     // Publishes the end of a run and reads the runs again while one is going on.
     fn follow_runs(&mut self, context: &egui::Context) {
-        if let Some(busy) = self.busy_read.poll(context) {
-            self.busy = busy.unwrap_or(false);
+        self.follow_start(context);
+        if let Some(result) = self.probe.poll(context) {
+            let (busy, version) = result.unwrap_or((false, None));
+            self.busy = busy;
+            // What the probe saw decides what to read again.
+            if let Some(root) = self.dashboard_root.clone() {
+                if !matches!(self.dashboard, DashboardState::Loading) {
+                    self.read_outdated(&root, version);
+                }
+            }
         }
         if let Some(running) = &self.running {
             let ended = match running.done.try_recv() {
@@ -649,16 +720,21 @@ impl DesktopApp {
         if watching && self.followed_at.elapsed() >= FOLLOW_INTERVAL {
             self.followed_at = Instant::now();
             if let Some(root) = self.dashboard_root.clone() {
-                self.read_outdated(&root);
-                // One read of each at a time: a queued one would discard the result under way.
-                if !self.busy_read.pending() {
-                    self.busy_read.start(move || Ok(backup_running(&root)));
+                // One probe at a time: a queued one would discard the result under way.
+                if !self.probe.pending() {
+                    self.start_probe(root);
                 }
             }
         }
         if (watching && self.dashboard_root.is_some()) || self.running.is_some() {
             context.request_repaint_after(FOLLOW_INTERVAL);
         }
+    }
+
+    fn start_probe(&mut self, root: PathBuf) {
+        let watch = self.watch.clone();
+        self.probe
+            .start(move || Ok((backup_running(&root), watch.version(&root))));
     }
 
     fn choose_root(&mut self, parent: &eframe::Frame) {
@@ -693,11 +769,10 @@ impl DesktopApp {
             self.timeline_draft = TimelineQuery::default();
             self.timeline_query = TimelineQuery::default();
             self.request = None;
+            self.preparing = None;
             self.busy = false;
         }
-        let activity_root = root.clone();
-        self.busy_read
-            .start(move || Ok(backup_running(&activity_root)));
+        self.start_probe(root.clone());
         self.dashboard_root = Some(root.clone());
         self.health = None;
         self.history = None;
@@ -705,33 +780,31 @@ impl DesktopApp {
         self.history_failed = false;
         self.health_failed = false;
         self.timeline_refreshing = false;
-        self.watch = Watch::default();
-        let version = self.watch.version(&root);
-        self.dashboard_stamp = Stamp::default();
-        self.health_stamp = Stamp::default();
         self.settings_stamp = Stamp::default();
         self.settings_failed = false;
-        self.history_stamp = Stamp::default();
-        self.timeline_stamp = Stamp::default();
-        self.dashboard_stamp.ask(version);
-        self.health_stamp.ask(version);
-        self.settings_stamp.ask(version);
-        self.history_stamp.ask(version);
         self.timeline = None;
         self.timeline_invalidated = true;
+        self.timeline_stamp = Stamp::default();
         if self.screen == Screen::Timeline {
             self.load_timeline();
         } else {
             self.timeline_read.queued = None;
         }
-        let history_root = root.clone();
-        self.history_read.start(move || read_history(&history_root));
-        let settings_root = root.clone();
-        self.settings_read
-            .start(move || read_settings(&settings_root));
-        let health_root = root.clone();
-        self.health_read.start(move || read_health(&health_root));
-        self.dashboard_read.start(move || read_dashboard(&root));
+        self.dashboard_stamp = Stamp::default();
+        self.health_stamp = Stamp::default();
+        self.history_stamp = Stamp::default();
+        let settings = self
+            .settings_stamp
+            .before(&self.watch, &root, read_settings);
+        self.settings_read.start(settings);
+        let history = self.history_stamp.before(&self.watch, &root, read_history);
+        self.history_read.start(history);
+        let health = self.health_stamp.before(&self.watch, &root, read_health);
+        self.health_read.start(health);
+        let dashboard = self
+            .dashboard_stamp
+            .before(&self.watch, &root, read_dashboard);
+        self.dashboard_read.start(dashboard);
         self.dashboard = if self.dashboard_read.pending() {
             DashboardState::Loading
         } else {
@@ -794,27 +867,24 @@ impl DesktopApp {
     }
 
     // Reads again each screen that is behind the vault. The timeline waits until it is on screen.
-    fn read_outdated(&mut self, root: &Path) {
-        let version = self.watch.version(root);
+    fn read_outdated(&mut self, root: &Path, version: Option<Version>) {
         if self.dashboard_stamp.outdated(version) && !self.dashboard_read.pending() {
-            self.dashboard_stamp.ask(version);
-            let root = root.to_owned();
-            self.dashboard_read.start(move || read_dashboard(&root));
+            let read = self
+                .dashboard_stamp
+                .before(&self.watch, root, read_dashboard);
+            self.dashboard_read.start(read);
         }
         if self.health_stamp.outdated(version) && !self.health_read.pending() {
-            self.health_stamp.ask(version);
-            let root = root.to_owned();
-            self.health_read.start(move || read_health(&root));
+            let read = self.health_stamp.before(&self.watch, root, read_health);
+            self.health_read.start(read);
         }
         if self.settings_stamp.outdated(version) && !self.settings_read.pending() {
-            self.settings_stamp.ask(version);
-            let root = root.to_owned();
-            self.settings_read.start(move || read_settings(&root));
+            let read = self.settings_stamp.before(&self.watch, root, read_settings);
+            self.settings_read.start(read);
         }
         if self.history_stamp.outdated(version) && !self.history_read.pending() {
-            self.history_stamp.ask(version);
-            let root = root.to_owned();
-            self.history_read.start(move || read_history(&root));
+            let read = self.history_stamp.before(&self.watch, root, read_history);
+            self.history_read.start(read);
         }
         if self.screen == Screen::Timeline
             && !self.timeline_invalidated
@@ -1736,6 +1806,8 @@ mod tests {
         Harness,
         kittest::{NodeT as _, Queryable as _},
     };
+
+    use std::sync::Mutex;
 
     use super::*;
 
@@ -3149,8 +3221,8 @@ mod tests {
         }
     }
 
-    type Launches = std::rc::Rc<std::cell::RefCell<Vec<(PathBuf, BackupChoice)>>>;
-    type Finish = std::rc::Rc<std::cell::RefCell<Option<mpsc::Sender<Option<i32>>>>>;
+    type Launches = Arc<Mutex<Vec<(PathBuf, BackupChoice)>>>;
+    type Finish = Arc<Mutex<Option<mpsc::Sender<Option<i32>>>>>;
 
     // A loaded vault in an empty disposable folder, with a launcher that starts nothing.
     fn vault_app(screen: Screen, name: &str) -> (DesktopApp, Launches, Finish) {
@@ -3167,10 +3239,12 @@ mod tests {
             dashboard: DashboardState::Loaded(DashboardData::default()),
             history: Some(synthetic_history(2)),
             program: || Some(PathBuf::from("synthetic-localvault")),
-            launcher: Box::new(move |_, root, choice| {
-                seen.borrow_mut().push((root.to_owned(), choice));
+            launcher: Arc::new(move |_, root, choice| {
+                seen.lock()
+                    .expect("launches")
+                    .push((root.to_owned(), choice));
                 let (sender, receiver) = mpsc::channel();
-                *sender_slot.borrow_mut() = Some(sender);
+                *sender_slot.lock().expect("sender") = Some(sender);
                 Ok(receiver)
             }),
             ..DesktopApp::default()
@@ -3186,6 +3260,15 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, label).click();
         // Not `run`: a running backup keeps asking for another frame.
         harness.step();
+        harness.step();
+        settle(harness);
+    }
+
+    // Waits for the background search and start a press may have set off.
+    fn settle(harness: &mut Harness<'_, DesktopApp>) {
+        step_until(harness, |app| {
+            app.preparing.is_none() && app.starting.is_none()
+        });
         harness.step();
     }
 
@@ -3208,10 +3291,10 @@ mod tests {
                 .get_by_role_and_label(Role::Button, "Cancelar")
                 .is_focused()
         );
-        assert!(launches.borrow().is_empty());
+        assert!(launches.lock().expect("launches").is_empty());
 
         press(&mut harness, "Cancelar");
-        assert!(launches.borrow().is_empty());
+        assert!(launches.lock().expect("launches").is_empty());
         assert!(!disabled(&harness, "Somente Gmail"));
     }
 
@@ -3224,7 +3307,10 @@ mod tests {
         press(&mut harness, "Verificar cofre");
         press(&mut harness, "Iniciar");
 
-        assert_eq!(*launches.borrow(), [(root.clone(), BackupChoice::Verify)]);
+        assert_eq!(
+            *launches.lock().expect("launches"),
+            [(root.clone(), BackupChoice::Verify)]
+        );
         harness.get_by_role_and_label(
             Role::Status,
             "Em execução: Verificar cofre. Fechar a janela não interrompe.",
@@ -3240,7 +3326,8 @@ mod tests {
         harness.get_by_label_contains("Execução 2: gmail");
 
         finish
-            .borrow()
+            .lock()
+            .expect("sender")
             .as_ref()
             .expect("started run")
             .send(Some(3))
@@ -3270,7 +3357,7 @@ mod tests {
         std::fs::write(root.join("logs/localvault_backup.lock"), "{}").expect("synthetic lock");
         press(&mut harness, "Iniciar");
 
-        assert!(launches.borrow().is_empty());
+        assert!(launches.lock().expect("launches").is_empty());
         harness.get_by_role_and_label(
             Role::Status,
             "Há um backup em andamento neste cofre. Aguarde para iniciar outro.",
@@ -3654,6 +3741,85 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_disk_never_holds_a_frame() {
+        const SLOW: Duration = Duration::from_secs(3);
+        let quick = |started: Instant, what: &str| {
+            assert!(started.elapsed() < SLOW / 2, "{what} waited for the disk");
+        };
+
+        // Opening, refreshing and looking for changes while the index does not answer.
+        let (mut app, _, _) = vault_app(Screen::Timeline, "slow-index");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        let stalled = app.watch.stall(SLOW);
+        let started = Instant::now();
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        harness.step();
+        harness.step();
+        quick(started, "a frame");
+        stalled.join().expect("end the stall");
+        drop(index);
+
+        // Looking for the command line, then starting it.
+        let (mut app, _, _) = vault_app(Screen::Backups, "slow-start");
+        app.program = || {
+            std::thread::sleep(SLOW);
+            Some(PathBuf::from("synthetic-localvault"))
+        };
+        app.launcher = Arc::new(|_, _, _| {
+            std::thread::sleep(SLOW);
+            Err(std::io::Error::other("lento"))
+        });
+        let other = app.dashboard_root.clone().expect("synthetic root");
+        let mut harness = harness_for(app);
+        let started = Instant::now();
+        harness
+            .get_by_role_and_label(Role::Button, "Somente Gmail")
+            .click();
+        harness.step();
+        harness.step();
+        quick(started, "choosing a routine");
+        step_until(&mut harness, |app| app.request.is_some());
+        harness.step();
+        let started = Instant::now();
+        harness
+            .get_by_role_and_label(Role::Button, "Iniciar")
+            .click();
+        harness.step();
+        harness.step();
+        quick(started, "confirming");
+        harness.get_by_role_and_label(Role::Status, "Iniciando: Somente Gmail…");
+        step_until(&mut harness, |app| app.starting.is_none());
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(other);
+    }
+
+    #[test]
+    fn a_slow_disk_never_holds_the_settings_or_health_screens() {
+        const SLOW: Duration = Duration::from_secs(3);
+        for screen in [Screen::Settings, Screen::Health] {
+            let (mut app, _, _) = vault_app(screen, "slow-screens");
+            let root = app.dashboard_root.clone().expect("synthetic root");
+            let index = synthetic_index(&root);
+            let stalled = app.watch.stall(SLOW);
+            let started = Instant::now();
+            app.load_root(root.clone());
+            let mut harness = harness_for(app);
+            harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+            harness.step();
+            harness.get_by_role_and_label(Role::Button, "Saúde").click();
+            harness.step();
+            harness.step();
+            assert!(started.elapsed() < SLOW / 2, "a frame waited for the disk");
+            stalled.join().expect("end the stall");
+            drop(index);
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
     fn a_program_inside_the_opened_vault_is_never_offered() {
         let (mut app, launches, _) = vault_app(Screen::Backups, "planted");
         app.program = installed_program;
@@ -3672,7 +3838,7 @@ mod tests {
             offered.is_none_or(|request| !request.program.starts_with(&root)),
             "the vault's own program was offered"
         );
-        assert!(launches.borrow().is_empty());
+        assert!(launches.lock().expect("launches").is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3686,13 +3852,13 @@ mod tests {
 
         harness.get_by_role_and_label(Role::Status, NO_PROGRAM);
         assert!(harness.state().request.is_none());
-        assert!(launches.borrow().is_empty());
+        assert!(launches.lock().expect("launches").is_empty());
     }
 
     #[test]
     fn a_program_that_cannot_start_is_reported() {
         let (mut app, _, _) = vault_app(Screen::Dashboard, "failure");
-        app.launcher = Box::new(|_, _, _| Err(std::io::Error::other("sem programa")));
+        app.launcher = Arc::new(|_, _, _| Err(std::io::Error::other("sem programa")));
         let mut harness = harness_for(app);
 
         press(&mut harness, "Somente Gmail");
@@ -3739,14 +3905,18 @@ mod tests {
         );
         harness.key_press(egui::Key::Space);
         harness.step();
-        harness.step();
+        settle(&mut harness);
         harness.key_press(egui::Key::Tab);
         harness.step();
         harness.key_press(egui::Key::Space);
         harness.step();
+        settle(&mut harness);
 
-        assert_eq!(launches.borrow().len(), 1);
-        assert_eq!(launches.borrow()[0].1, BackupChoice::PhotosTakeout);
+        assert_eq!(launches.lock().expect("launches").len(), 1);
+        assert_eq!(
+            launches.lock().expect("launches")[0].1,
+            BackupChoice::PhotosTakeout
+        );
     }
 
     fn synthetic_settings() -> SettingsData {
