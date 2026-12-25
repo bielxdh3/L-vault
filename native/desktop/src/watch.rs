@@ -18,6 +18,9 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const DATABASE_HEADER: usize = 100;
 // A WAL starts with its salts, renewed each time it starts over.
 const WAL_HEADER: usize = 32;
+// Pieces of the database read from end to end, for file systems that keep no change time.
+const SAMPLES: u64 = 16;
+const SAMPLE: u64 = 256;
 // The first copy of the WAL index header in `-shm`, which counts every commit in WAL mode.
 const INDEX_HEADER: usize = 48;
 
@@ -43,14 +46,15 @@ impl Watch {
         let mut digest = DefaultHasher::new();
         if let Some(database) = index_inside(root) {
             look(&database, DATABASE_HEADER).hash(&mut digest);
+            sample(&database).hash(&mut digest);
             // An absent WAL and an empty one hold the same: no commits. A reader can create
             // either, and the `-shm` beside it, so they only count once the WAL has something.
-            let wal = look(&beside(&database, "-wal"), WAL_HEADER).filter(|wal| wal.0 > 0);
+            let wal = look(&beside(&database, "-wal"), WAL_HEADER).filter(|wal| wal.len > 0);
             if wal.is_some() {
                 wal.hash(&mut digest);
                 // Its size and times also move when a reader only rebuilds it: just the header.
                 look(&beside(&database, "-shm"), INDEX_HEADER)
-                    .map(|shm| shm.2)
+                    .map(|shm| shm.header)
                     .hash(&mut digest);
             }
         }
@@ -88,17 +92,131 @@ fn beside(database: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-// Size, write time and first bytes of a plain file, which is closed again before returning.
-fn look(path: &Path, header: usize) -> Option<(u64, Option<SystemTime>, Vec<u8>)> {
+// What tells one state of a plain file from another without reading all of it.
+#[derive(Hash)]
+struct Look {
+    len: u64,
+    modified: Option<SystemTime>,
+    identity: Option<Identity>,
+    header: Vec<u8>,
+}
+
+// The file is closed again before returning, as in `sample`.
+fn look(path: &Path, header: usize) -> Option<Look> {
     if !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
+    let identity = identity(&file);
     let mut bytes = Vec::with_capacity(header);
-    file.seek(SeekFrom::Start(0)).ok()?;
     file.take(header as u64).read_to_end(&mut bytes).ok()?;
-    Some((metadata.len(), metadata.modified().ok(), bytes))
+    Some(Look {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        identity,
+        header: bytes,
+    })
+}
+
+// Pieces spread evenly, the last one ending with the file.
+fn sample(path: &Path) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let last = file.metadata().ok()?.len().saturating_sub(SAMPLE);
+    let mut bytes = Vec::new();
+    for piece in 0..SAMPLES {
+        file.seek(SeekFrom::Start(last * piece / (SAMPLES - 1)))
+            .ok()?;
+        (&mut file).take(SAMPLE).read_to_end(&mut bytes).ok()?;
+    }
+    Some(bytes)
+}
+
+// Which file this is and when the file system last changed anything about it. Restoring or copying
+// can give a file the old size and write time, but not the old identity and change time together:
+// another file has another index, and writing over this one, or setting its times, moves the
+// change time.
+#[derive(Hash)]
+struct Identity {
+    volume: u64,
+    index: u64,
+    created: u64,
+    changed: i64,
+}
+
+#[cfg(windows)]
+fn identity(file: &File) -> Option<Identity> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    // `BY_HANDLE_FILE_INFORMATION` and `FILE_BASIC_INFO`; the standard library exposes neither
+    // the file index nor the change time on stable Rust.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandle {
+        attributes: u32,
+        created: [u32; 2],
+        accessed: [u32; 2],
+        written: [u32; 2],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        created: i64,
+        accessed: i64,
+        written: i64,
+        changed: i64,
+        attributes: u32,
+    }
+    const FILE_BASIC_INFO: i32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, information: *mut ByHandle) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            information: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let (mut by_handle, mut basic) = (ByHandle::default(), Basic::default());
+    let handle = file.as_raw_handle();
+    // SAFETY: the handle is open for as long as `file` is borrowed, and each pointer is to a
+    // structure of the layout and size the call expects.
+    let read = unsafe {
+        GetFileInformationByHandle(handle, &mut by_handle) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FILE_BASIC_INFO,
+                (&raw mut basic).cast(),
+                size_of::<Basic>() as u32,
+            ) != 0
+    };
+    read.then(|| Identity {
+        volume: by_handle.volume.into(),
+        index: u64::from(by_handle.index_high) << 32 | u64::from(by_handle.index_low),
+        created: u64::from(by_handle.created[1]) << 32 | u64::from(by_handle.created[0]),
+        changed: basic.changed,
+    })
+}
+
+#[cfg(unix)]
+fn identity(file: &File) -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = file.metadata().ok()?;
+    Some(Identity {
+        volume: metadata.dev(),
+        index: metadata.ino(),
+        created: 0,
+        changed: metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
+    })
 }
 
 /// What a screen shows, or has asked for, by the version it was read at.
@@ -289,6 +407,77 @@ mod tests {
             assert!(stamp.outdated(Some(watch.version(&root))), "{journal}");
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn a_swap_that_keeps_size_and_write_time_changes_the_version() {
+        // Far from the header and from every sample, so only the file system can tell.
+        const UNSAMPLED: usize = 5000;
+        let (root, writer) = test_index("swap", "DELETE");
+        writer
+            .execute_batch(
+                "CREATE TABLE bulk (data BLOB); INSERT INTO bulk VALUES (zeroblob(1000000));",
+            )
+            .expect("grow the index");
+        drop(writer);
+        let database = root.join("db/localvault.sqlite");
+        let spare = root.join("db/spare.sqlite");
+        let watch = Watch::default();
+        let written = fs::metadata(&database)
+            .and_then(|metadata| metadata.modified())
+            .expect("write time");
+        let keep_time = |path: &Path| {
+            File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(written))
+                .expect("set the old write time");
+        };
+        let changed = || {
+            let mut bytes = fs::read(&database).expect("read the index");
+            bytes[UNSAMPLED] ^= 1;
+            bytes
+        };
+
+        for way in ["written over", "copied over", "moved over"] {
+            let before = watch.version(&root);
+            assert_eq!(watch.version(&root), before, "looking changed it");
+            let len = fs::metadata(&database).expect("index").len();
+            std::thread::sleep(Duration::from_millis(50));
+            match way {
+                "written over" => fs::write(&database, changed()).expect("write over"),
+                "copied over" => {
+                    fs::write(&spare, changed()).expect("prepare a copy");
+                    keep_time(&spare);
+                    fs::copy(&spare, &database).expect("copy over");
+                }
+                _ => {
+                    fs::write(&spare, changed()).expect("prepare another file");
+                    keep_time(&spare);
+                    fs::rename(&spare, &database).expect("move over");
+                }
+            }
+            keep_time(&database);
+
+            let after = fs::metadata(&database).expect("index");
+            assert_eq!((after.len(), after.modified().ok()), (len, Some(written)));
+            assert_ne!(watch.version(&root), before, "{way}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_samples_reach_the_end_of_the_database() {
+        let (root, writer) = test_index("sample", "DELETE");
+        drop(writer);
+        let database = root.join("db/localvault.sqlite");
+        let before = sample(&database).expect("sample the index");
+        let mut bytes = fs::read(&database).expect("read the index");
+        *bytes.last_mut().expect("not empty") ^= 1;
+        fs::write(&database, bytes).expect("change the last byte");
+
+        assert_ne!(sample(&database).expect("sample again"), before);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
