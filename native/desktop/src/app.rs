@@ -4035,8 +4035,7 @@ mod tests {
 
         std::fs::remove_file(&config).expect("remove the config");
         std::fs::create_dir(&config).expect("something that cannot be read as the file");
-        // This vault has no index, so the next look reads the settings again only if asked.
-        harness.state_mut().settings_stamp = Stamp::default();
+        // Without an index there is no version to compare, so every look reads again.
         harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
         step_until(&mut harness, DesktopApp::shows_an_old_read);
         harness.step();
