@@ -88,11 +88,8 @@ pub fn find_program(
     } else {
         "localvault"
     };
-    let scripts = if cfg!(windows) {
-        ".venv/Scripts"
-    } else {
-        ".venv/bin"
-    };
+    // Joined part by part, so the path shown for confirmation has one kind of separator.
+    let scripts = if cfg!(windows) { "Scripts" } else { "bin" };
     system_path
         .iter()
         .flat_map(std::env::split_paths)
@@ -102,7 +99,7 @@ pub fn find_program(
                 .filter(|exe| exe.is_absolute())
                 .into_iter()
                 .flat_map(installed_with)
-                .map(|folder| folder.join(scripts)),
+                .map(|folder| folder.join(".venv").join(scripts)),
         )
         .map(|folder| folder.join(name))
         .find(|program| program.is_file())
