@@ -786,7 +786,7 @@ impl DesktopApp {
     fn start_probe(&mut self, root: PathBuf) {
         let watch = self.watch.clone();
         self.probe
-            .start(move || Ok((backup_running(&root), watch.version(&root))));
+            .start(move || Ok((backup_running(&root), Some(watch.version(&root)))));
     }
 
     fn choose_root(&mut self, parent: &eframe::Frame) {
@@ -820,10 +820,7 @@ impl DesktopApp {
         self.timeline_read = Reader::new(self.timeline_read.name);
         self.probe = Reader::new(self.probe.name);
         self.program_read = Reader::new(self.program_read.name);
-        // A read of the old vault may be stuck holding the watch, so the new one gets its own.
-        // Closing the old connection touches its disk: never on this thread.
-        let watch = std::mem::take(&mut self.watch);
-        let _ = std::thread::Builder::new().spawn(move || drop(watch));
+        self.watch = Watch::default();
         self.preparing = None;
         self.request = None;
         self.busy = false;
@@ -4133,6 +4130,49 @@ mod tests {
             drop(index);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn the_database_can_be_replaced_while_the_vault_is_open() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "replaced");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        drop(synthetic_index(&root));
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        let idle = |app: &DesktopApp| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.health.is_some()
+                && app.history.is_some()
+                && !app.probe.pending()
+                && !app.dashboard_read.pending()
+                && !app.health_read.pending()
+                && !app.history_read.pending()
+        };
+        step_until(&mut harness, idle);
+
+        // Another index, built elsewhere, takes the place of the open one.
+        let restored = root.join("restored");
+        let index = synthetic_index(&restored);
+        import_photo(&root, &index, "restored.jpg");
+        drop(index);
+        std::fs::rename(
+            restored.join("db/localvault.sqlite"),
+            root.join("db/localvault.sqlite"),
+        )
+        .expect("replace the database of an open vault");
+
+        follow_until(&mut harness, |app| {
+            matches!(&app.dashboard, DashboardState::Loaded(data)
+                if data.recent_files.iter().any(|file| file.name == "restored.jpg"))
+        });
+
+        // And one that disappears, as with a disk unplugged, is not passed off as current.
+        step_until(&mut harness, idle);
+        std::fs::remove_file(root.join("db/localvault.sqlite")).expect("remove the database");
+        follow_until(&mut harness, |app| app.dashboard_failed);
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
