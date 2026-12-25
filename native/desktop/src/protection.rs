@@ -208,7 +208,13 @@ fn read_drill(root: &Path, index: &Connection) -> Drill {
     let VaultFile::Text(text) = vault_text(root, &["reports", "restore-drills", &name]) else {
         return Drill::Unreadable;
     };
-    json(&text).map_or(Drill::Unreadable, |record| judge_drill(&record, index))
+    // `recovery.py` reads the record as JSON, which the YAML reader alone would not insist on.
+    let strict = index
+        .query_row("SELECT json_valid(?1)", [&text], |row| row.get(0))
+        .unwrap_or(false);
+    json(&text)
+        .filter(|_| strict)
+        .map_or(Drill::Unreadable, |record| judge_drill(&record, index))
 }
 
 fn judge_drill(record: &Yaml, index: &Connection) -> Drill {
@@ -217,7 +223,6 @@ fn judge_drill(record: &Yaml, index: &Connection) -> Drill {
     let Some(synthetic) = fixture["synthetic"].as_bool() else {
         return Drill::Unreadable;
     };
-    let manifest = &evidence["backup_manifest"];
     let well_formed = record["schema"].as_i64() == Some(1)
         && fixture["real_backup"].as_bool() == Some(!synthetic)
         && fixture["temporary"].as_bool() == Some(true)
@@ -225,11 +230,11 @@ fn judge_drill(record: &Yaml, index: &Connection) -> Drill {
         && evidence["synthetic"].as_bool() == Some(synthetic)
         && evidence["persisted"].as_bool() == Some(true)
         && evidence["run_id"].as_str().is_some()
-        && (manifest.is_badvalue()
-            || matches!(
-                manifest["status"].as_str(),
-                Some("unlinked" | "not_run" | "failed" | "verified")
-            ));
+        && matches!(
+            record["status"].as_str(),
+            Some("passed" | "failed" | "running" | "unknown")
+        )
+        && valid_backup_link(&evidence["backup_manifest"]);
     if !well_formed {
         return Drill::Unreadable;
     }
@@ -247,6 +252,33 @@ fn judge_drill(record: &Yaml, index: &Connection) -> Drill {
             None => Drill::Inconclusive,
         },
         _ => Drill::Unreadable,
+    }
+}
+
+// As `_valid_restore_drill_record`: each link status has exactly its own fields.
+fn valid_backup_link(link: &Yaml) -> bool {
+    if link.is_badvalue() {
+        return true;
+    }
+    let Some(fields) = link.as_hash() else {
+        return false;
+    };
+    let positive = |key: &str| link[key].as_i64().is_some_and(|number| number >= 1);
+    match link["status"].as_str() {
+        Some("unlinked") => fields.len() == 1,
+        Some("not_run" | "failed") => fields.len() == 2 && positive("run_id"),
+        Some("verified") => {
+            fields.len() == 4
+                && positive("run_id")
+                && positive("schema_version")
+                && link["sha256"].as_str().is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                })
+        }
+        _ => false,
     }
 }
 
@@ -517,6 +549,39 @@ mod tests {
             let protection = vault.read("");
             assert_eq!(protection.drill, Drill::Unreadable);
             assert!(protection.partial());
+        }
+
+        // Each of these differs from an approved record in one way the product refuses.
+        let approved = drill("passed", false, &ago(1));
+        let linked = |link: &str| approved.replace(r#"{"status": "unlinked"}"#, link);
+        let digest = "a".repeat(64);
+        let verified = |run: &str, version: &str, digest: &str| {
+            linked(&format!(
+                r#"{{"status": "verified", "run_id": {run}, "schema_version": {version}, "sha256": "{digest}"}}"#
+            ))
+        };
+        for text in [
+            approved.replace(r#""passed""#, r#""approved""#),
+            approved.replace(r#""schema": 1"#, "schema: 1"),
+            linked("[]"),
+            linked(r#"{"status": "unlinked", "run_id": 1}"#),
+            linked(r#"{"status": "failed"}"#),
+            linked(r#"{"status": "not_run", "run_id": 0}"#),
+            linked(r#"{"status": "verified"}"#),
+            verified("\"1\"", "1", &digest),
+            verified("1", "0", &digest),
+            verified("1", "1", &"A".repeat(64)),
+            verified("1", "1", "abc"),
+        ] {
+            vault.write("reports/restore-drills/restore-drill-a.json", &text);
+            assert_eq!(vault.read("").drill, Drill::Unreadable, "{text}");
+        }
+        for text in [
+            verified("1", "2", &digest),
+            linked(r#"{"status": "failed", "run_id": 3}"#),
+        ] {
+            vault.write("reports/restore-drills/restore-drill-a.json", &text);
+            assert_eq!(vault.read("").drill, Drill::Current, "{text}");
         }
     }
 

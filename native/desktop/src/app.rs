@@ -137,9 +137,9 @@ pub struct DesktopApp {
     dashboard_read: Reader<DashboardData>,
     health_read: Reader<HealthData>,
     health_retries: u8,
-    // The Windows task list, asked once each time Saúde is opened or refreshed. The tests replace
-    // the question.
-    tasks: Arc<OnceLock<Option<String>>>,
+    // The Windows task list, kept once answered until Saúde is opened or refreshed; a failed
+    // question is asked again. The tests replace the question.
+    tasks: Arc<OnceLock<String>>,
     query_tasks: fn() -> Option<String>,
     // As `history_failed`, for the settings screen.
     settings_failed: bool,
@@ -829,7 +829,14 @@ impl DesktopApp {
         &self,
     ) -> impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static {
         let (tasks, query) = (self.tasks.clone(), self.query_tasks);
-        move |root: &Path| read_health_with(root, || tasks.get_or_init(query).clone())
+        move |root: &Path| {
+            read_health_with(root, || {
+                tasks.get().cloned().or_else(|| {
+                    let list = query()?;
+                    Some(tasks.get_or_init(|| list).clone())
+                })
+            })
+        }
     }
 
     // Everything asked about a vault is dropped here when another one is opened, so no background
@@ -1044,6 +1051,7 @@ impl DesktopApp {
             // A backup, drill or task may have changed since it was read; it stays on screen.
             if let Some(root) = self.dashboard_root.clone() {
                 self.tasks = Arc::default();
+                self.health_retries = 0;
                 let health = self.health_reader();
                 let read = self.health_stamp.before(&self.watch, &root, health);
                 self.health_read.start(read);
@@ -2491,6 +2499,52 @@ mod tests {
         press(&mut harness, "Atualizar");
         step_until(&mut harness, settled);
         assert_eq!(queries(), 3);
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_task_list_that_failed_is_asked_again() {
+        static QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn failing_once() -> Option<String> {
+            (QUERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0).then(String::new)
+        }
+
+        let (mut app, _, _) = vault_app(Screen::Health, "task-retry");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.query_tasks = failing_once;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+
+        follow_until(&mut harness, |app| {
+            app.health.as_ref().is_some_and(|health| {
+                health.protection.scheduler != crate::protection::Scheduler::Failed
+            })
+        });
+
+        assert_eq!(QUERIES.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn opening_health_gives_a_partial_read_its_tries_again() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "retries-reset");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.query_tasks = || None;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            app.health.is_some() && !app.health_read.pending()
+        });
+        harness.state_mut().health_retries = PARTIAL_RETRIES;
+
+        press(&mut harness, "Saúde");
+        step_until(&mut harness, |app| !app.health_read.pending());
+
+        assert!(harness.state().health_retries < PARTIAL_RETRIES);
         drop(index);
         let _ = std::fs::remove_dir_all(root);
     }
