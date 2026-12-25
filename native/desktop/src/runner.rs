@@ -258,7 +258,7 @@ pub fn backup_running(root: &Path) -> bool {
 
 // The age counts from the `started_at` the run recorded, and from the file's own time only when it
 // records none, as `locks.py` and the web panel do. A copied or restored vault has new file times.
-fn is_fresh(path: &Path) -> bool {
+pub(crate) fn is_fresh(path: &Path) -> bool {
     recorded_start(path)
         .or_else(|| {
             fs::metadata(path)

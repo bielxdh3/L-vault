@@ -303,3 +303,19 @@ fn indexed_files_are_totalled_by_origin() {
         .collect();
     assert_eq!(totals, [("gmail_api", 2, 10), ("unknown", 1, 7)]);
 }
+
+#[test]
+fn the_lock_is_aged_as_the_command_line_ages_it() {
+    let root = TestRoot::new();
+    create_index(root.path());
+    // Not a date for `locks.py`, which then goes by the file time: this file is new.
+    write(
+        root.path(),
+        "logs/localvault_backup.lock",
+        r#"{"pid": 1, "started_at": "2000000"}"#,
+    );
+
+    let health = read_health(root.path()).expect("read synthetic health");
+
+    assert_eq!(health.lock, LockState::Active);
+}

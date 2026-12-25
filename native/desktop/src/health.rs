@@ -1,6 +1,5 @@
 //! Read-only port of the index and filesystem checks in `health.py` and `recovery_freshness.py`.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::dashboard::{DashboardError, ManagedRoots, open_index, read_file_sizes};
+use crate::runner::is_fresh;
 
 const FRESHNESS_DAYS: f64 = 30.0;
 const DEFAULT_MINIMUM_FREE_GB: f64 = 20.0;
@@ -196,7 +196,7 @@ pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
         )?,
         ..HealthData::default()
     };
-    health.lock = lock_state(&root, &snapshot);
+    health.lock = lock_state(&root);
     drop(snapshot);
 
     for (path, size) in file_sizes {
@@ -356,7 +356,7 @@ fn lookup<T>(result: std::io::Result<T>) -> Option<Option<T>> {
     }
 }
 
-fn lock_state(root: &Path, connection: &Connection) -> LockState {
+fn lock_state(root: &Path) -> LockState {
     let path = root.join("logs/localvault_backup.lock");
     let metadata = match lookup(std::fs::symlink_metadata(&path)) {
         Some(Some(metadata)) => metadata,
@@ -364,31 +364,20 @@ fn lock_state(root: &Path, connection: &Connection) -> LockState {
         None => return LockState::Unknown,
     };
 
-    let mut text = String::new();
-    if let Some(path) = contained(root, "logs/localvault_backup.lock")
-        && let Ok(file) = std::fs::File::open(path)
-    {
-        let _ = file.take(65_536).read_to_string(&mut text);
-    }
-    let age_days: Option<f64> = connection
-        .query_row(
-            "SELECT julianday('now') - julianday(json_extract(?1, '$.started_at'))",
-            [text.trim_start_matches('\u{feff}')],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
-
-    let stale = match age_days {
-        Some(age) => age * 86_400.0 > LOCK_STALE_AFTER.as_secs_f64(),
-        None => metadata.modified().map_or(true, |modified| {
-            modified.elapsed().is_ok_and(|age| age > LOCK_STALE_AFTER)
+    // Aged exactly as the Backups screen and the command line age it. A link out of the vault is
+    // not read, so only its own time counts.
+    let fresh = match contained(root, "logs/localvault_backup.lock") {
+        Some(path) => is_fresh(&path),
+        None => metadata.modified().is_ok_and(|modified| {
+            modified
+                .elapsed()
+                .map_or(true, |age| age <= LOCK_STALE_AFTER)
         }),
     };
-    if stale {
-        LockState::Stale
-    } else {
+    if fresh {
         LockState::Active
+    } else {
+        LockState::Stale
     }
 }
 

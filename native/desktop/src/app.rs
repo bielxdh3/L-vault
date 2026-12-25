@@ -117,6 +117,9 @@ pub struct DesktopApp {
     // Each read publishes on its own, so a slow one does not hold the other screen back.
     dashboard_read: Reader<DashboardData>,
     health_read: Reader<HealthData>,
+    // As `history_failed`, for the health and settings screens.
+    health_failed: bool,
+    settings_failed: bool,
     // Shared by backups and reports. `None` with no read pending means it could not be read.
     history: Option<HistoryData>,
     history_read: Reader<HistoryData>,
@@ -164,6 +167,8 @@ impl Default for DesktopApp {
             health: None,
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
+            health_failed: false,
+            settings_failed: false,
             history: None,
             history_read: Reader::new("lvault-history-read"),
             settings: None,
@@ -240,9 +245,9 @@ impl DesktopApp {
         // Each screen waits only for the read it shows.
         let loading = match self.screen {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
-            Screen::Health => self.health_read.pending(),
+            Screen::Health => self.health_loading(),
             Screen::Timeline => self.timeline_read.pending(),
-            Screen::Settings => self.settings_read.pending(),
+            Screen::Settings => self.settings_loading(),
             // Following a run reads again behind the list, which stays on screen.
             Screen::Backups | Screen::Reports => self.history_loading(),
         };
@@ -281,7 +286,7 @@ impl DesktopApp {
             "Saúde local",
             "Integridade, recuperação e espaço disponível.",
         );
-        if self.health_read.pending() {
+        if self.health_loading() {
             loading_card(ui);
             return;
         }
@@ -329,7 +334,7 @@ impl DesktopApp {
             "Configuração",
             "Somente leitura. Alterações continuam sendo feitas pela linha de comando.",
         );
-        if self.settings_read.pending() {
+        if self.settings_loading() {
             loading_card(ui);
             return;
         }
@@ -346,6 +351,14 @@ impl DesktopApp {
                 "Não foi possível ler a pasta do cofre.",
             ),
         }
+    }
+
+    fn health_loading(&self) -> bool {
+        self.health.is_none() && !self.health_failed && self.health_read.pending()
+    }
+
+    fn settings_loading(&self) -> bool {
+        self.settings.is_none() && !self.settings_failed && self.settings_read.pending()
     }
 
     // Only the first read of a vault is waited for on screen.
@@ -612,7 +625,21 @@ impl DesktopApp {
             self.screen,
             Screen::Dashboard | Screen::Backups | Screen::Reports
         ) && !matches!(self.dashboard, DashboardState::Loading);
-        if watching && self.followed_at.elapsed() >= FOLLOW_INTERVAL {
+        // Saúde and Configuração are read again only after a read that failed.
+        let retry_health = self.screen == Screen::Health && self.health_failed;
+        let retry_settings = self.screen == Screen::Settings && self.settings_failed;
+        let due = self.followed_at.elapsed() >= FOLLOW_INTERVAL;
+        if due && (retry_health || retry_settings) {
+            self.followed_at = Instant::now();
+            if let Some(root) = self.dashboard_root.clone() {
+                if retry_health && !self.health_read.pending() {
+                    self.health_read.start(move || read_health(&root));
+                } else if retry_settings && !self.settings_read.pending() {
+                    self.settings_read.start(move || read_settings(&root));
+                }
+            }
+        }
+        if watching && due {
             self.followed_at = Instant::now();
             if let Some(root) = self.dashboard_root.clone() {
                 // One read of each at a time: a queued one would discard the result under way.
@@ -632,7 +659,7 @@ impl DesktopApp {
                 }
             }
         }
-        if watching || self.running.is_some() {
+        if watching || retry_health || retry_settings || self.running.is_some() {
             context.request_repaint_after(FOLLOW_INTERVAL);
         }
     }
@@ -679,6 +706,8 @@ impl DesktopApp {
         self.history = None;
         self.settings = None;
         self.history_failed = false;
+        self.health_failed = false;
+        self.settings_failed = false;
         self.timeline = None;
         self.timeline_invalidated = true;
         if self.screen == Screen::Timeline {
@@ -707,6 +736,7 @@ impl DesktopApp {
             self.dashboard = result.map_or(DashboardState::Unavailable, DashboardState::Loaded);
         }
         if let Some(result) = self.health_read.poll(context) {
+            self.health_failed = result.is_err();
             self.health = result.ok();
         }
         if let Some(result) = self.history_read.poll(context) {
@@ -715,6 +745,10 @@ impl DesktopApp {
             self.history = result.ok().or_else(|| self.history.take());
         }
         if let Some(result) = self.settings_read.poll(context) {
+            // A file being written can be refused for a moment, so a partial read counts too.
+            self.settings_failed = result.as_ref().map_or(true, |settings| {
+                settings.config.is_none() || settings.password_configured.is_none()
+            });
             self.settings = result.ok();
         }
         if let Some(result) = self.timeline_read.poll(context) {
@@ -3580,6 +3614,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_failed_health_read_is_tried_again_without_the_user() {
+        let (mut app, _, _) = vault_app(Screen::Health, "health-retry");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| app.health_failed);
+        harness.step();
+        harness.get_by_role_and_label(Role::Heading, "Saúde do cofre indisponível");
+
+        std::fs::create_dir_all(root.join("db")).expect("synthetic index folder");
+        let index = rusqlite::Connection::open(root.join("db/localvault.sqlite"))
+            .expect("create synthetic index");
+        index
+            .execute_batch(
+                "BEGIN;
+                 CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, size INTEGER, source TEXT);
+                 CREATE TABLE backup_runs (
+                     id INTEGER PRIMARY KEY, source TEXT, mode TEXT, status TEXT,
+                     started_at TEXT, finished_at TEXT
+                 );
+                 CREATE TABLE import_errors (id INTEGER PRIMARY KEY, created_at TEXT);
+                 CREATE TABLE duplicate_groups (id INTEGER PRIMARY KEY, total_size INTEGER);
+                 CREATE TABLE duplicate_files (group_id INTEGER, file_id INTEGER);
+                 COMMIT;",
+            )
+            .expect("create synthetic schema");
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        harness.step();
+        assert!(!disabled(&harness, "Atualizar"));
+        step_until(&mut harness, |app| app.health.is_some());
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_configuration_refused_for_a_moment_is_read_again() {
+        let (mut app, _, _) = vault_app(Screen::Settings, "settings-retry");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let config = root.join("config/config.yaml");
+        std::fs::create_dir_all(&config).expect("something that cannot be read as the file");
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| app.settings_failed);
+
+        std::fs::remove_dir(&config).expect("remove the stand-in");
+        std::fs::write(&config, "viewer: {port: 9000}").expect("write synthetic config");
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        harness.step();
+        // What was read stays on screen while it is read again.
+        assert!(
+            harness
+                .query_by_label("Carregando dados do cofre…")
+                .is_none()
+        );
+        step_until(&mut harness, |app| !app.settings_failed);
+        harness.step();
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Rede: 127.0.0.1:9000. Loopback local em HTTP por padrão.",
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     // Where CI asks the render tests to leave their screenshots.
