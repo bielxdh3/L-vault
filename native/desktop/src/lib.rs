@@ -6,5 +6,6 @@ pub mod history;
 pub mod runner;
 pub mod settings;
 pub mod timeline;
+mod watch;
 
 pub use app::{DesktopApp, Screen};
