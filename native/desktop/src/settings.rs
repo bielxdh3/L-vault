@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf, Prefix};
 
+use rusqlite::Connection;
 use yaml_rust2::Yaml;
 
 use crate::dashboard::DashboardError;
@@ -126,77 +127,103 @@ fn vault_text(root: &Path, parts: &[&str]) -> VaultFile {
     }
 }
 
-// Only whether the four fields are there; the values are dropped with the document.
+// Only whether the four fields are there, asked of a JSON object as `auth.py` asks: a whole, strict
+// JSON file. SQLite's parser is the one at hand, and it bounds the nesting itself.
 fn is_password_record(text: &str) -> bool {
-    let Some(documents) = yaml::load(text) else {
+    let Ok(memory) = Connection::open_in_memory() else {
         return false;
     };
-    documents.first().is_some_and(|record| {
-        ["salt", "password_hash", "session_secret", "session_version"]
-            .iter()
-            .all(|key| !record[*key].is_badvalue())
-    })
+    memory
+        .query_row(
+            "SELECT CASE WHEN json_valid(?1) THEN json_type(?1) = 'object'
+                 AND json_type(?1, '$.salt') IS NOT NULL
+                 AND json_type(?1, '$.password_hash') IS NOT NULL
+                 AND json_type(?1, '$.session_secret') IS NOT NULL
+                 AND json_type(?1, '$.session_version') IS NOT NULL
+             ELSE 0 END",
+            [text],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
 }
 
-// `Ok(None)` is an absent value; a merge key may hide one, so it is not understood.
+// `Some(None)` is an absent value; `None` is a section that is not a mapping.
 fn value<'a>(mapping: Option<&'a Yaml>, key: &str) -> Option<Option<&'a Yaml>> {
     let Some(mapping) = mapping else {
         return Some(None);
     };
     mapping.as_hash()?;
     match &mapping[key] {
-        Yaml::BadValue if mapping["<<"].is_badvalue() => Some(None),
-        Yaml::BadValue => None,
+        Yaml::BadValue => Some(None),
         found => Some(Some(found)),
     }
 }
 
-fn text_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> {
-    match value(mapping, key)? {
-        None => Some(default.to_owned()),
-        Some(Yaml::String(text) | Yaml::Real(text)) => Some(text.clone()),
-        Some(Yaml::Integer(number)) => Some(number.to_string()),
-        Some(_) => None,
+// As Python's `str` prints a scalar. A list or a mapping is not shown as text.
+fn python_str(value: &Yaml) -> Option<String> {
+    match value {
+        Yaml::String(text) | Yaml::Real(text) => Some(text.clone()),
+        Yaml::Integer(number) => Some(number.to_string()),
+        Yaml::Boolean(true) => Some("True".to_owned()),
+        Yaml::Boolean(false) => Some("False".to_owned()),
+        Yaml::Null => Some("None".to_owned()),
+        _ => None,
     }
 }
 
-// The product reads YAML 1.1, where these words are also booleans.
+// Python's `bool`: what the web page and the command line ask of every flag.
+fn truthy(value: &Yaml) -> bool {
+    match value {
+        Yaml::Boolean(flag) => *flag,
+        Yaml::Integer(number) => *number != 0,
+        Yaml::Real(text) => text.parse::<f64>() != Ok(0.0),
+        Yaml::String(text) => !text.is_empty(),
+        Yaml::Array(items) => !items.is_empty(),
+        Yaml::Hash(hash) => !hash.is_empty(),
+        _ => false,
+    }
+}
+
+fn text_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> {
+    value(mapping, key)?.map_or_else(|| Some(default.to_owned()), python_str)
+}
+
 fn flag_or(mapping: Option<&Yaml>, key: &str, default: bool) -> Option<bool> {
-    match value(mapping, key)? {
+    Some(value(mapping, key)?.map_or(default, truthy))
+}
+
+// Python's `int`: a fraction is cut off, a text must hold a whole number.
+fn port_or(mapping: Option<&Yaml>, default: i64) -> Option<i64> {
+    match value(mapping, "port")? {
         None => Some(default),
-        Some(Yaml::Boolean(flag)) => Some(*flag),
-        Some(Yaml::String(word)) => match word.as_str() {
-            "yes" | "Yes" | "YES" | "on" | "On" | "ON" => Some(true),
-            "no" | "No" | "NO" | "off" | "Off" | "OFF" => Some(false),
-            _ => None,
-        },
+        Some(Yaml::Integer(number)) => Some(*number),
+        Some(Yaml::Boolean(flag)) => Some(i64::from(*flag)),
+        Some(Yaml::Real(text)) => text.parse::<f64>().ok().map(|number| number as i64),
+        Some(Yaml::String(text)) => text.trim().parse().ok(),
         Some(_) => None,
     }
 }
 
 fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
-    let documents = yaml::load(text.trim_start_matches('\u{feff}'))?;
-    let config = match documents.as_slice() {
-        [] | [Yaml::Null] => None,
-        [config @ Yaml::Hash(_)] => Some(config),
+    let document = yaml::load_config(text.trim_start_matches('\u{feff}'))?;
+    // `config.py` takes any empty value for an empty configuration.
+    let config = match &document {
+        Yaml::Hash(_) => Some(&document),
+        other if !truthy(other) => None,
         _ => return None,
     };
     let viewer = value(config, "viewer")?;
-    let port: i64 = text_or(viewer, "port", "8787")?.parse().ok()?;
     let sources = match value(value(config, "source_sync")?, "google_takeout_sources")? {
         None => home
             .map(|home| vec![display(&home.join("Downloads"))])
             .unwrap_or_default(),
-        Some(Yaml::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_owned))
-            .collect::<Option<_>>()?,
+        Some(Yaml::Array(items)) => items.iter().map(python_str).collect::<Option<_>>()?,
         Some(_) => return None,
     };
 
     Some(ConfigData {
         host: text_or(viewer, "host", "127.0.0.1")?,
-        port,
+        port: port_or(viewer, 8787)?,
         tls_enabled: flag_or(viewer, "tls_enabled", false)?,
         allow_lan: flag_or(viewer, "allow_lan", false)?,
         gmail_api_enabled: flag_or(value(config, "gmail")?, "api_enabled", false)?,
@@ -253,20 +280,17 @@ fn parse_tasks(configured: Option<&Yaml>) -> Option<Vec<Task>> {
 
     if let Some(configured) = configured {
         for (key, changes) in configured.as_hash()? {
-            let key = key.as_str()?;
-            if key == "<<" {
-                return None;
-            }
+            let key = python_str(key)?;
             let index = tasks
                 .iter()
-                .position(|(known, ..)| known == key)
+                .position(|(known, ..)| *known == key)
                 .unwrap_or_else(|| {
                     let task = Task {
-                        name: key.to_owned(),
+                        name: key.clone(),
                         frequency: "daily".to_owned(),
                         time: "03:00".to_owned(),
                     };
-                    tasks.push((key.to_owned(), true, task));
+                    tasks.push((key.clone(), true, task));
                     tasks.len() - 1
                 });
             let (_, enabled, task) = &mut tasks[index];
