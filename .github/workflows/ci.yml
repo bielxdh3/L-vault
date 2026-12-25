@@ -7,6 +7,8 @@ on:
   pull_request:
     branches:
       - main
+      # Temporary, for the stacked Saúde branch: remove when its base becomes main.
+      - bielxdh3/l99g
       - gptop02/rust-integrity-foundation
       - gptop02/rust-catalog-projection
       - gptop02/rust-package-prototype
@@ -203,6 +205,9 @@ jobs:
           git checkout -- ../../docs/desktop-evidence
           for screen in dashboard-dark health-dark backups-dark timeline-light timeline-dark reports-dark settings-dark; do
             test -f "$RUNNER_TEMP/screens/$screen-1280x800.png" || { echo "Missing render: $screen" >&2; exit 1; }
+          done
+          for size in 1280x800 900x620; do
+            test -f "$RUNNER_TEMP/screens/health-protection-dark-$size.png" || { echo "Missing render: protection $size" >&2; exit 1; }
           done
           for render in settings-dark-900x620 settings-light-1280x800 settings-light-900x620 health-sources-dark-1280x800 health-sources-dark-900x620; do
             test -f "$RUNNER_TEMP/screens/$render.png" || { echo "Missing render: $render" >&2; exit 1; }

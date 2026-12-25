@@ -3,6 +3,7 @@
 //! Anchors and aliases can grow a small file without bound and deep nesting can exhaust the stack.
 //! The product writes neither, so the events are checked first and such a text is not loaded.
 
+use rusqlite::Connection;
 use yaml_rust2::parser::{Event, Parser, Tag};
 use yaml_rust2::scanner::TScalarStyle;
 use yaml_rust2::yaml::Hash;
@@ -257,6 +258,18 @@ fn printed(number: f64) -> String {
     } else {
         number.to_string()
     }
+}
+
+/// A document the product writes and reads back as JSON: strict JSON first, which YAML would not
+/// insist on, then the same guarded loader.
+pub(crate) fn load_json(text: &str) -> Option<Yaml> {
+    let strict: bool = Connection::open_in_memory()
+        .and_then(|memory| memory.query_row("SELECT json_valid(?1)", [text], |row| row.get(0)))
+        .ok()?;
+    if !strict {
+        return None;
+    }
+    load(text)?.into_iter().next()
 }
 
 /// `None` when the text is not valid, uses an anchor or an alias, or nests too deep.

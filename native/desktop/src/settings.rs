@@ -104,14 +104,14 @@ fn read_settings_with(root: &Path, home: Option<&Path>) -> Result<SettingsData, 
     })
 }
 
-enum VaultFile {
+pub(crate) enum VaultFile {
     Text(String),
     Absent,
     /// A link, not a regular file, too large or unreadable.
     Refused,
 }
 
-fn vault_text(root: &Path, parts: &[&str]) -> VaultFile {
+pub(crate) fn vault_text(root: &Path, parts: &[&str]) -> VaultFile {
     let mut path = root.to_owned();
     let mut is_file = false;
     for part in parts {
@@ -154,7 +154,7 @@ fn is_password_record(text: &str) -> bool {
 }
 
 // `Some(None)` is an absent value; `None` is a section that is not a mapping.
-fn value<'a>(mapping: Option<&'a Yaml>, key: &str) -> Option<Option<&'a Yaml>> {
+pub(crate) fn value<'a>(mapping: Option<&'a Yaml>, key: &str) -> Option<Option<&'a Yaml>> {
     let Some(mapping) = mapping else {
         return Some(None);
     };
@@ -188,6 +188,10 @@ fn truthy(value: &Yaml) -> bool {
         Yaml::Hash(hash) => !hash.is_empty(),
         _ => false,
     }
+}
+
+pub(crate) fn text_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> {
+    value(mapping, key)?.map_or_else(|| Some(default.to_owned()), python_str)
 }
 
 // A value that is only shown: cut at `TEXT_LIMIT`, and never a reason to refuse the configuration.
@@ -369,7 +373,7 @@ fn parse_tasks(configured: Option<&Yaml>) -> Option<(Vec<Task>, usize)> {
 }
 
 // Only folders on a local drive are looked at: merely resolving a network path contacts it.
-fn source_state(value: &str, home: Option<&Path>) -> FolderState {
+pub(crate) fn source_state(value: &str, home: Option<&Path>) -> FolderState {
     source_state_with(value, home, is_network_drive)
 }
 
@@ -463,7 +467,7 @@ fn folder_state(base: &Path, below: &Path) -> FolderState {
 }
 
 // Without the Windows verbatim prefix that `canonicalize` adds.
-fn display(path: &Path) -> String {
+pub(crate) fn display(path: &Path) -> String {
     let text = path.display().to_string();
     match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => rest.to_owned(),

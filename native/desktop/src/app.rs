@@ -1,13 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
-use crate::health::{HealthData, read_health};
+use crate::health::{HealthData, read_health_with};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
+use crate::protection::{Replica, windows_tasks};
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
 use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TEXT_LIMIT, read_settings};
 use crate::timeline::{
@@ -19,6 +20,8 @@ const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
+// A record that stays unreadable must not keep the whole vault being read.
+const PARTIAL_RETRIES: u8 = 3;
 const CUT_TEXT: &str =
     " Valor cortado por ser longo demais; o completo está em config/config.yaml.";
 // How often the screens that show runs look for changes, whoever started them.
@@ -133,6 +136,11 @@ pub struct DesktopApp {
     // Each read publishes on its own, so a slow one does not hold the other screen back.
     dashboard_read: Reader<DashboardData>,
     health_read: Reader<HealthData>,
+    health_retries: u8,
+    // The Windows task list, kept once answered until Saúde is opened or refreshed; a failed
+    // question is asked again. The tests replace the question.
+    tasks: Arc<OnceLock<String>>,
+    query_tasks: fn() -> Option<String>,
     // As `history_failed`, for the settings screen.
     settings_failed: bool,
     // What is on screen includes something the latest read could not bring.
@@ -204,6 +212,9 @@ impl Default for DesktopApp {
             health: None,
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
+            health_retries: 0,
+            tasks: Arc::default(),
+            query_tasks: windows_tasks,
             settings_failed: false,
             settings_old: false,
             history: None,
@@ -808,7 +819,24 @@ impl DesktopApp {
     }
 
     fn load_root(&mut self, root: PathBuf) {
-        self.load_root_with(root, read_dashboard, read_health);
+        self.tasks = Arc::default();
+        let health = self.health_reader();
+        self.load_root_with(root, read_dashboard, health);
+    }
+
+    // The health read, sharing the task list asked for last.
+    fn health_reader(
+        &self,
+    ) -> impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static {
+        let (tasks, query) = (self.tasks.clone(), self.query_tasks);
+        move |root: &Path| {
+            read_health_with(root, || {
+                tasks.get().cloned().or_else(|| {
+                    let list = query()?;
+                    Some(tasks.get_or_init(|| list).clone())
+                })
+            })
+        }
     }
 
     // Everything asked about a vault is dropped here when another one is opened, so no background
@@ -850,6 +878,7 @@ impl DesktopApp {
         self.settings = None;
         self.history_failed = false;
         self.health_failed = false;
+        self.health_retries = 0;
         self.dashboard_failed = false;
         self.timeline_failed = false;
         self.timeline_refreshing = false;
@@ -902,7 +931,20 @@ impl DesktopApp {
         }
         if let Some(result) = self.health_read.poll(context) {
             self.health_failed = result.is_err();
-            self.health_stamp.finish(result.is_ok());
+            // A partial read counts as failed, and so is tried again, a few times only.
+            let complete = match &result {
+                Ok(health) if !health.protection.partial() => {
+                    self.health_retries = 0;
+                    true
+                }
+                Ok(_) if self.health_retries < PARTIAL_RETRIES => {
+                    self.health_retries += 1;
+                    false
+                }
+                Ok(_) => true,
+                Err(_) => false,
+            };
+            self.health_stamp.finish(complete);
             self.health = result.ok().or_else(|| self.health.take());
         }
         if let Some(result) = self.history_read.poll(context) {
@@ -957,7 +999,8 @@ impl DesktopApp {
             self.dashboard_read.start(read);
         }
         if self.health_stamp.outdated(version) && !self.health_read.pending() {
-            let read = self.health_stamp.before(&self.watch, root, read_health);
+            let health = self.health_reader();
+            let read = self.health_stamp.before(&self.watch, root, health);
             self.health_read.start(read);
         }
         if self.settings_stamp.outdated(version) && !self.settings_read.pending() {
@@ -1005,6 +1048,14 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Health;
+            // A backup, drill or task may have changed since it was read; it stays on screen.
+            if let Some(root) = self.dashboard_root.clone() {
+                self.tasks = Arc::default();
+                self.health_retries = 0;
+                let health = self.health_reader();
+                let read = self.health_stamp.before(&self.watch, &root, health);
+                self.health_read.start(read);
+            }
         }
 
         if ui
@@ -1222,7 +1273,7 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Replica, restore drill, scheduler and clone are not read yet, so never say "healthy".
+            // Replica content and the clone are not checked, so never say "healthy".
             if pending == 0 {
                 heading(ui, "Avaliação parcial: verificações em dia");
             } else {
@@ -1318,12 +1369,54 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             }
 
             ui.add_space(20.0);
+            heading(ui, "Réplica de arquivos");
+            ui.add_space(8.0);
+            render_replica(ui, &health.protection.replica);
+
+            ui.add_space(20.0);
             heading(ui, "Ainda não avaliado nesta versão");
             ui.add_space(8.0);
             // Focusable, or the keyboard never scrolls down to what is missing from the screen.
-            let missing = "Réplica, ensaio de restauração, agendador do Windows e clone de dados.";
+            let missing = "Conferência dos arquivos da réplica e clone de dados.";
             focusable_row(ui, missing, missing, |_| {});
         });
+}
+
+fn render_replica(ui: &mut egui::Ui, replica: &Replica) {
+    let (value, note) = match replica {
+        Replica::NotConfigured => (
+            "Não configurada".to_owned(),
+            "Nenhum destino de réplica de arquivos foi configurado.".to_owned(),
+        ),
+        Replica::NotChecked(destination) => (
+            destination.clone(),
+            "Não verificada: rede, atalho ou sem acesso".to_owned(),
+        ),
+        Replica::Unavailable(destination) => (
+            destination.clone(),
+            "Destino configurado, manifesto indisponível".to_owned(),
+        ),
+        Replica::Recorded {
+            destination,
+            situation,
+            date,
+            ..
+        } => (
+            destination.clone(),
+            format!(
+                "Registrada como: {situation}, {}. Os arquivos não são conferidos nesta tela.",
+                date.as_ref().map_or_else(
+                    || "sem data legível".to_owned(),
+                    |date| format!("em {date} (UTC ou fuso registrado)")
+                )
+            ),
+        ),
+        Replica::Unreadable => (
+            "Indisponível".to_owned(),
+            "Não foi possível ler a configuração ou o manifesto".to_owned(),
+        ),
+    };
+    setting_row(ui, "réplica", "Situação da réplica", &value, &note);
 }
 
 // A named value; what does not fit a row is offered in full below it.
@@ -2090,9 +2183,13 @@ mod tests {
         };
         let root = PathBuf::from("C:/synthetic-missing-vault");
         let mut app = DesktopApp::default();
-        app.load_root_with(root.clone(), dashboard_read(1, Some(held)), read_health);
+        app.load_root_with(
+            root.clone(),
+            dashboard_read(1, Some(held)),
+            crate::health::read_health,
+        );
         assert_eq!(starts.recv_timeout(Duration::from_secs(5)), Ok(1));
-        app.load_root_with(root, dashboard_read(2, None), read_health);
+        app.load_root_with(root, dashboard_read(2, None), crate::health::read_health);
         assert!(
             starts.recv_timeout(Duration::from_millis(200)).is_err(),
             "a second Dashboard read started while the first was running"
@@ -2232,6 +2329,18 @@ mod tests {
                 files: 4,
                 bytes: 2_097_152,
             }],
+            protection: crate::protection::Protection {
+                drill: crate::protection::Drill::Current,
+                replica: Replica::Recorded {
+                    destination: r"E:\Replica".to_owned(),
+                    situation: "Concluída",
+                    date: Some("2026-01-02".to_owned()),
+                    current: true,
+                },
+                scheduler: crate::protection::Scheduler::Registered(
+                    "LocalVault Daily Backup".to_owned(),
+                ),
+            },
             ..HealthData::default()
         }
     }
@@ -2291,8 +2400,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Six navigation buttons, the open action, six checks, four indicators and one run.
-        for _ in 0..18 {
+        // Six navigation buttons, the open action, nine checks, four indicators and one run.
+        for _ in 0..21 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2315,15 +2424,15 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Past the last run, which the test above reaches, and the one indexed origin.
-        for _ in 0..20 {
+        // Past the last run, which the test above reaches, the one indexed origin and the replica.
+        for _ in 0..24 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
 
         let note = harness.get_by_role_and_label(
             Role::Label,
-            "Réplica, ensaio de restauração, agendador do Windows e clone de dados.",
+            "Conferência dos arquivos da réplica e clone de dados.",
         );
         assert!(note.is_focused(), "the note should be reachable by Tab");
         assert!(
@@ -2331,6 +2440,158 @@ mod tests {
             "the focused note should be scrolled into view: {:?}",
             note.rect()
         );
+    }
+
+    #[test]
+    fn health_screen_speaks_drill_task_and_replica_without_claiming_a_checked_copy() {
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
+
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Ensaio de restauração: OK. Ensaio com o cofre aprovado nos últimos 90 dias",
+        );
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Agendador do Windows: OK. “LocalVault Daily Backup” registrada no Windows",
+        );
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Situação da réplica: E:\\Replica. Registrada como: Concluída, em 2026-01-02 (UTC ou fuso registrado). Os arquivos não são conferidos nesta tela.",
+        );
+    }
+
+    #[test]
+    fn the_task_list_is_asked_only_when_health_is_opened_or_refreshed() {
+        static QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counted() -> Option<String> {
+            QUERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(String::new())
+        }
+        let queries = || QUERIES.load(std::sync::atomic::Ordering::SeqCst);
+        let settled = |app: &DesktopApp| app.health.is_some() && !app.health_read.pending();
+
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "task-queries");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.query_tasks = counted;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, settled);
+        assert_eq!(queries(), 1);
+
+        index
+            .execute_batch(
+                "INSERT INTO backup_runs VALUES
+                     (1, 'photos', 'takeout', 'ok', '2026-01-03', '2026-01-03', 1, 0, 0, 9, NULL);",
+            )
+            .expect("record an external run");
+        follow_until(&mut harness, |app| {
+            app.health
+                .as_ref()
+                .is_some_and(|health| !health.runs.is_empty())
+        });
+        assert_eq!(queries(), 1, "a change in the vault must not ask again");
+
+        press(&mut harness, "Saúde");
+        step_until(&mut harness, settled);
+        assert_eq!(queries(), 2);
+
+        press(&mut harness, "Atualizar");
+        step_until(&mut harness, settled);
+        assert_eq!(queries(), 3);
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_task_list_that_failed_is_asked_again() {
+        static QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn failing_once() -> Option<String> {
+            (QUERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0).then(String::new)
+        }
+
+        let (mut app, _, _) = vault_app(Screen::Health, "task-retry");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.query_tasks = failing_once;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+
+        follow_until(&mut harness, |app| {
+            app.health.as_ref().is_some_and(|health| {
+                health.protection.scheduler != crate::protection::Scheduler::Failed
+            })
+        });
+
+        assert_eq!(QUERIES.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn opening_health_gives_a_partial_read_its_tries_again() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "retries-reset");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.query_tasks = || None;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            app.health.is_some() && !app.health_read.pending()
+        });
+        harness.state_mut().health_retries = PARTIAL_RETRIES;
+
+        press(&mut harness, "Saúde");
+        step_until(&mut harness, |app| !app.health_read.pending());
+
+        assert!(harness.state().health_retries < PARTIAL_RETRIES);
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn opening_health_reads_it_again() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "health-reopen");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        app.health = Some(synthetic_health());
+        let mut harness = harness_for(app);
+        assert!(!harness.state().health_read.pending());
+
+        press(&mut harness, "Saúde");
+
+        // The read started, or has already answered for a folder that has no index.
+        assert!(
+            harness.state().health_read.pending() || harness.state().health_failed,
+            "opening Saúde should read it again"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn health_protection_has_a_1280_pixel_render_and_one_at_the_minimum_window() {
+        for (width, height) in [(1280.0, 800.0), (900.0, 620.0)] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(width, height))
+                .with_theme(egui::Theme::Dark)
+                .build_ui_state(
+                    |ui, app: &mut DesktopApp| {
+                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                    },
+                    health_app(),
+                );
+            // To the end of the list, where the replica and what is not evaluated are.
+            for _ in 0..24 {
+                harness.key_press(egui::Key::Tab);
+                harness.run();
+            }
+
+            let image = harness.render().expect("render the protection rows");
+            assert_eq!(image.dimensions(), (width as u32, height as u32));
+            let name = format!("health-protection-dark-{width}x{height}.png");
+            if let Some(path) = evidence_path(&name) {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
     }
 
     #[test]
@@ -3759,7 +4020,7 @@ mod tests {
                     .expect("record the run");
                 before
             },
-            read_health,
+            crate::health::read_health,
         );
         let mut harness = harness_for(app);
         step_until(&mut harness, |app| {
@@ -4374,6 +4635,24 @@ mod tests {
     }
 
     #[test]
+    fn opening_health_never_waits_for_a_slow_disk() {
+        const SLOW: Duration = Duration::from_secs(3);
+        let (app, _, _) = vault_app(Screen::Dashboard, "slow-reopen");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let stalled = app.watch.stall(SLOW);
+        let mut harness = harness_for(app);
+        let started = Instant::now();
+
+        harness.get_by_role_and_label(Role::Button, "Saúde").click();
+        harness.step();
+        harness.step();
+
+        assert!(started.elapsed() < SLOW / 2, "a frame waited for the disk");
+        stalled.join().expect("end the stall");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_program_inside_the_opened_vault_is_never_offered() {
         let (mut app, launches, _) = vault_app(Screen::Backups, "planted");
         app.program = installed_program;
@@ -4639,7 +4918,7 @@ mod tests {
                 },
             );
             let name = format!("health-sources-dark-{width}x{height}.png");
-            render_evidence(app, egui::Theme::Dark, (width, height), 19, &name);
+            render_evidence(app, egui::Theme::Dark, (width, height), 22, &name);
         }
     }
 
