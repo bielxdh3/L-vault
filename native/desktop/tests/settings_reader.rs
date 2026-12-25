@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lvault_desktop::dashboard::DashboardError;
-use lvault_desktop::settings::{FolderState, SOURCE_LIMIT, read_settings};
+use lvault_desktop::settings::{FolderState, SOURCE_LIMIT, TASK_LIMIT, TEXT_LIMIT, read_settings};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -229,6 +229,64 @@ fn values_are_converted_as_the_web_page_converts_them() {
         let settings = read_settings(root.path()).expect("read settings");
         assert_eq!(settings.config.expect("defaults").port, 8787, "{empty}");
     }
+}
+
+fn config_of(text: &str) -> lvault_desktop::settings::ConfigData {
+    let root = TestRoot::new();
+    root.write("config/config.yaml", text);
+    read_settings(root.path())
+        .expect("read settings")
+        .config
+        .unwrap_or_else(|| panic!("unreadable: {:.200}", text))
+}
+
+#[test]
+fn a_disabled_task_is_ignored_whatever_its_other_fields_hold() {
+    let config = config_of(
+        "automation:\n  tasks:\n    daily_backup: {enabled: false, name: [a], time: {b: 1}}\n    \
+         off: {enabled: no, frequency: []}\n",
+    );
+
+    let names: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
+    assert_eq!(names, ["Weekly Takeout Import", "Verify Weekly"]);
+}
+
+#[test]
+fn a_value_that_is_only_shown_never_refuses_the_configuration() {
+    let long = "x".repeat(TEXT_LIMIT + 10);
+    let config = config_of(&format!(
+        "viewer: {{host: [a]}}\n\
+         source_sync: {{google_takeout_sources: [{{a: 1}}, '{long}']}}\n\
+         automation: {{tasks: {{daily_backup: {{name: '{long}', time: []}}}}}}\n"
+    ));
+
+    let cut = format!("{}…", "x".repeat(TEXT_LIMIT));
+    assert_eq!(config.host, "(valor não textual)");
+    assert_eq!(config.sources[0].state, FolderState::NotChecked);
+    assert_eq!(config.sources[1].path, cut);
+    assert_eq!(config.sources[1].state, FolderState::NotChecked);
+    assert_eq!(config.tasks[0].name, cut);
+    assert_eq!(config.tasks[0].time, "(valor não textual)");
+}
+
+#[test]
+fn a_file_full_of_tasks_is_read_in_one_pass() {
+    // Close to the size limit: searching every task among the earlier ones would take minutes.
+    let mut text = "automation:\n  tasks:\n".to_owned();
+    let count = 60_000;
+    for index in 0..count {
+        text.push_str(&format!("    t{index}: {{}}\n"));
+    }
+    assert!(text.len() < 1_048_576);
+    let started = std::time::Instant::now();
+
+    let config = config_of(&text);
+
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(config.tasks.len(), TASK_LIMIT);
+    // Three defaults are enabled besides the configured ones.
+    assert_eq!(config.more_tasks, count + 3 - TASK_LIMIT);
+    assert_eq!(config.tasks[3].name, "t0");
 }
 
 #[test]

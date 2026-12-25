@@ -10,7 +10,7 @@ use crate::health::{HealthData, read_health_with};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
 use crate::protection::{Replica, windows_tasks};
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
-use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TASK_LIMIT, read_settings};
+use crate::settings::{ConfigData, Folder, FolderState, SettingsData, read_settings};
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
@@ -1539,14 +1539,14 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     if config.tasks.is_empty() {
         ui.label("Nenhuma tarefa habilitada na configuração.");
     }
-    for (index, task) in config.tasks.iter().take(TASK_LIMIT).enumerate() {
+    for (index, task) in config.tasks.iter().enumerate() {
         let when = format!("{} às {}", task.frequency, task.time);
         setting_row(ui, &format!("tarefa {}", index + 1), &task.name, &when, "");
     }
-    if config.tasks.len() > TASK_LIMIT {
+    if config.more_tasks > 0 {
         ui.label(format!(
             "Mais {} tarefa(s) não mostrada(s).",
-            config.tasks.len() - TASK_LIMIT
+            config.more_tasks
         ));
     }
 }
@@ -4700,6 +4700,7 @@ mod tests {
                 gmail_api_enabled: true,
                 sources: vec![folder("C:/synthetic/Downloads", FolderState::Found)],
                 more_sources: 0,
+                more_tasks: 0,
                 tasks: vec![crate::settings::Task {
                     name: "Daily Backup".to_owned(),
                     frequency: "daily".to_owned(),
