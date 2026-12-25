@@ -18,6 +18,10 @@ const FILE_LIMIT: u64 = 1_048_576;
 pub const TASK_LIMIT: usize = 8;
 /// Only the first sources are looked up: each one costs filesystem calls and a row on screen.
 pub const SOURCE_LIMIT: usize = 20;
+/// The longest text kept from one value of the configuration, in characters.
+pub const TEXT_LIMIT: usize = 4096;
+// Shown for a list or a mapping where the web page would print its Python form.
+const NOT_TEXT: &str = "(valor não textual)";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FolderState {
@@ -50,8 +54,10 @@ pub struct ConfigData {
     pub sources: Vec<Folder>,
     /// Configured sources beyond `SOURCE_LIMIT`.
     pub more_sources: usize,
-    /// Enabled tasks, in the order the command line lists them.
+    /// The first `TASK_LIMIT` enabled tasks, in the order the command line lists them.
     pub tasks: Vec<Task>,
+    /// Enabled tasks beyond those.
+    pub more_tasks: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -184,8 +190,18 @@ fn truthy(value: &Yaml) -> bool {
     }
 }
 
-fn text_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> {
-    value(mapping, key)?.map_or_else(|| Some(default.to_owned()), python_str)
+// A value that is only shown: cut at `TEXT_LIMIT`, and never a reason to refuse the configuration.
+fn shown(value: &Yaml) -> String {
+    let mut text = python_str(value).unwrap_or_else(|| NOT_TEXT.to_owned());
+    if let Some((end, _)) = text.char_indices().nth(TEXT_LIMIT) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
+fn shown_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> {
+    Some(value(mapping, key)?.map_or_else(|| default.to_owned(), shown))
 }
 
 fn flag_or(mapping: Option<&Yaml>, key: &str, default: bool) -> Option<bool> {
@@ -213,101 +229,127 @@ fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
         _ => return None,
     };
     let viewer = value(config, "viewer")?;
-    let sources = match value(value(config, "source_sync")?, "google_takeout_sources")? {
-        None => home
-            .map(|home| vec![display(&home.join("Downloads"))])
-            .unwrap_or_default(),
-        Some(Yaml::Array(items)) => items.iter().map(python_str).collect::<Option<_>>()?,
-        Some(_) => return None,
-    };
+    // Only the sources that are shown are converted and looked up.
+    let (sources, more_sources) =
+        match value(value(config, "source_sync")?, "google_takeout_sources")? {
+            None => (
+                home.map(|home| display(&home.join("Downloads")))
+                    .into_iter()
+                    .collect(),
+                0,
+            ),
+            Some(Yaml::Array(items)) => (
+                items
+                    .iter()
+                    .take(SOURCE_LIMIT)
+                    .map(shown)
+                    .collect::<Vec<_>>(),
+                items.len().saturating_sub(SOURCE_LIMIT),
+            ),
+            Some(_) => return None,
+        };
+    let (tasks, more_tasks) = parse_tasks(value(value(config, "automation")?, "tasks")?)?;
 
     Some(ConfigData {
-        host: text_or(viewer, "host", "127.0.0.1")?,
+        host: shown_or(viewer, "host", "127.0.0.1")?,
         port: port_or(viewer, 8787)?,
         tls_enabled: flag_or(viewer, "tls_enabled", false)?,
         allow_lan: flag_or(viewer, "allow_lan", false)?,
         gmail_api_enabled: flag_or(value(config, "gmail")?, "api_enabled", false)?,
-        more_sources: sources.len().saturating_sub(SOURCE_LIMIT),
+        more_sources,
         sources: sources
             .into_iter()
-            .take(SOURCE_LIMIT)
             .map(|path| Folder {
-                state: source_state(&path, home),
+                // A path that had to be cut is not the one configured, so it is not looked up.
+                state: if path.chars().count() > TEXT_LIMIT {
+                    FolderState::NotChecked
+                } else {
+                    source_state(&path, home)
+                },
                 path,
             })
             .collect(),
-        tasks: parse_tasks(value(value(config, "automation")?, "tasks")?)?,
+        tasks,
+        more_tasks,
     })
 }
 
-// The defaults of `config.py`, changed or extended by what the vault configures.
-fn parse_tasks(configured: Option<&Yaml>) -> Option<Vec<Task>> {
-    let mut tasks: Vec<(String, bool, Task)> = [
-        ("daily_backup", true, "Daily Backup", "daily", "02:00"),
-        (
-            "weekly_takeout",
-            true,
-            "Weekly Takeout Import",
-            "weekly",
-            "03:00",
-        ),
-        ("verify_weekly", true, "Verify Weekly", "weekly", "04:00"),
-        (
-            "restore_drill",
-            false,
-            "Weekly Restore Drill",
-            "weekly",
-            "05:00",
-        ),
-        (
-            "disk_clone",
-            false,
-            "Legacy Bootable Disk Clone",
-            "daily",
-            "03:00",
-        ),
-    ]
-    .into_iter()
-    .map(|(key, enabled, name, frequency, time)| {
-        let task = Task {
-            name: name.to_owned(),
-            frequency: frequency.to_owned(),
-            time: time.to_owned(),
-        };
-        (key.to_owned(), enabled, task)
-    })
-    .collect();
+// The defaults of `config.py`: key, enabled, name, frequency and time.
+const DEFAULT_TASKS: [(&str, bool, &str, &str, &str); 5] = [
+    ("daily_backup", true, "Daily Backup", "daily", "02:00"),
+    (
+        "weekly_takeout",
+        true,
+        "Weekly Takeout Import",
+        "weekly",
+        "03:00",
+    ),
+    ("verify_weekly", true, "Verify Weekly", "weekly", "04:00"),
+    (
+        "restore_drill",
+        false,
+        "Weekly Restore Drill",
+        "weekly",
+        "05:00",
+    ),
+    (
+        "disk_clone",
+        false,
+        "Legacy Bootable Disk Clone",
+        "daily",
+        "03:00",
+    ),
+];
 
-    if let Some(configured) = configured {
-        for (key, changes) in configured.as_hash()? {
-            let key = python_str(key)?;
-            let index = tasks
-                .iter()
-                .position(|(known, ..)| *known == key)
-                .unwrap_or_else(|| {
-                    let task = Task {
-                        name: key.clone(),
-                        frequency: "daily".to_owned(),
-                        time: "03:00".to_owned(),
-                    };
-                    tasks.push((key.clone(), true, task));
-                    tasks.len() - 1
-                });
-            let (_, enabled, task) = &mut tasks[index];
-            let changes = Some(changes);
-            *enabled = flag_or(changes, "enabled", *enabled)?;
-            task.name = text_or(changes, "name", &task.name)?;
-            task.frequency = text_or(changes, "frequency", &task.frequency)?;
-            task.time = text_or(changes, "time", &task.time)?;
+#[derive(Default)]
+struct Tasks {
+    shown: Vec<Task>,
+    more: usize,
+}
+
+impl Tasks {
+    // As the web page, only an enabled task has its other fields read, and only a shown one.
+    fn add(
+        &mut self,
+        changes: Option<&Yaml>,
+        enabled: bool,
+        [name, frequency, time]: [&str; 3],
+    ) -> Option<()> {
+        if !flag_or(changes, "enabled", enabled)? {
+            return Some(());
+        }
+        if self.shown.len() == TASK_LIMIT {
+            self.more += 1;
+            return Some(());
+        }
+        self.shown.push(Task {
+            name: shown_or(changes, "name", name)?,
+            frequency: shown_or(changes, "frequency", frequency)?,
+            time: shown_or(changes, "time", time)?,
+        });
+        Some(())
+    }
+}
+
+// The defaults, changed or extended by what the vault configures, in one pass over each. Every
+// configured task has to be a mapping, as `scheduler.py` requires.
+fn parse_tasks(configured: Option<&Yaml>) -> Option<(Vec<Task>, usize)> {
+    let configured = match configured {
+        Some(configured) => Some(configured.as_hash()?),
+        None => None,
+    };
+    let mut tasks = Tasks::default();
+    for (key, enabled, name, frequency, time) in DEFAULT_TASKS {
+        let changes = configured.and_then(|all| all.get(&Yaml::String(key.to_owned())));
+        tasks.add(changes, enabled, [name, frequency, time])?;
+    }
+    for (key, changes) in configured.into_iter().flatten() {
+        let default = |name: &str| DEFAULT_TASKS.iter().any(|task| task.0 == name);
+        if !key.as_str().is_some_and(default) {
+            tasks.add(Some(changes), true, [&shown(key), "daily", "03:00"])?;
         }
     }
-
-    Some(
-        tasks
-            .into_iter()
-            .filter_map(|(_, enabled, task)| enabled.then_some(task))
-            .collect(),
-    )
+    Some((tasks.shown, tasks.more))
 }
 
 // Only folders on a local drive are looked at: merely resolving a network path contacts it.
