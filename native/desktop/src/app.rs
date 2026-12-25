@@ -22,6 +22,11 @@ const EXCERPT_LIMIT: usize = 500;
 // How often the screens that show runs look for changes, whoever started them.
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 
+const BUSY: &str = "Há um backup em andamento neste cofre. Aguarde para iniciar outro.";
+const ACTIONS_LOADING: &str = "As ações aparecem quando a leitura do cofre terminar.";
+const ACTIONS_UNAVAILABLE: &str = "Ações indisponíveis: não foi possível ler o índice do cofre. Use Atualizar para tentar de novo.";
+const NOT_UPDATED: &str = "Não foi possível atualizar. Exibindo a última leitura.";
+
 const NO_PROGRAM: &str = "Não encontrei a linha de comando do L-Vault. Defina LOCALVAULT_CLI com \
                           o caminho completo ou coloque localvault no PATH.";
 
@@ -128,6 +133,8 @@ pub struct DesktopApp {
     health_read: Reader<HealthData>,
     // As `history_failed`, for the settings screen.
     settings_failed: bool,
+    // What is on screen includes something the latest read could not bring.
+    settings_old: bool,
     // Shared by backups and reports. `None` with no read pending means it could not be read.
     history: Option<HistoryData>,
     history_read: Reader<HistoryData>,
@@ -137,6 +144,9 @@ pub struct DesktopApp {
     // The last read failed, so reading again must not bring the loading card back.
     history_failed: bool,
     health_failed: bool,
+    // As `history_failed`, for data that stays on screen after a failed refresh.
+    dashboard_failed: bool,
+    timeline_failed: bool,
     // The vault's version each screen was read at. One behind is read again, behind what is on
     // screen, whatever changed the vault and whenever it did.
     watch: Watch,
@@ -193,12 +203,15 @@ impl Default for DesktopApp {
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
             settings_failed: false,
+            settings_old: false,
             history: None,
             history_read: Reader::new("lvault-history-read"),
             settings: None,
             settings_read: Reader::new("lvault-settings-read"),
             history_failed: false,
             health_failed: false,
+            dashboard_failed: false,
+            timeline_failed: false,
             watch: Watch::default(),
             dashboard_stamp: Stamp::default(),
             health_stamp: Stamp::default(),
@@ -313,7 +326,23 @@ impl DesktopApp {
                 }
             });
         });
+        if self.shows_an_old_read() {
+            announced(ui, NOT_UPDATED);
+        }
         ui.add_space(28.0);
+    }
+
+    // Whether the screen still shows what was read before a refresh that failed.
+    fn shows_an_old_read(&self) -> bool {
+        match self.screen {
+            Screen::Dashboard => {
+                self.dashboard_failed && matches!(self.dashboard, DashboardState::Loaded(_))
+            }
+            Screen::Health => self.health_failed && self.health.is_some(),
+            Screen::Backups | Screen::Reports => self.history_failed && self.history.is_some(),
+            Screen::Timeline => self.timeline_failed && self.timeline.is_some(),
+            Screen::Settings => self.settings_old && self.settings.is_some(),
+        }
     }
 
     fn health_content(&mut self, ui: &mut egui::Ui) {
@@ -574,39 +603,51 @@ impl DesktopApp {
             });
         }
 
-        let starting = self.starting.as_ref().filter(|(_, vault)| *vault == root);
-        let status = match &self.running {
-            Some(running) if running.root == root => Some(format!(
-                "Em execução: {}. Fechar a janela não interrompe.",
-                running.choice.label()
-            )),
-            Some(running) => Some(format!(
-                "{} ainda está em execução em outro cofre.",
-                running.choice.label()
-            )),
+        // What this window is doing, what else is going on and how the last routine ended are
+        // separate facts: none of them hides another.
+        let own = if let Some(running) = &self.running {
+            let label = running.choice.label();
+            Some(if running.root == root {
+                format!("Em execução: {label}. Fechar a janela não interrompe.")
+            } else {
+                format!("{label} ainda está em execução em outro cofre.")
+            })
+        } else if let Some((choice, vault)) = &self.starting {
+            let label = choice.label();
             // One start at a time: say why the buttons are off.
-            None if starting.is_none() && self.starting.is_some() => {
-                self.starting.as_ref().map(|(choice, _)| {
-                    format!(
-                        "{} ainda está sendo iniciado em outro cofre.",
-                        choice.label()
-                    )
-                })
-            }
-            None if starting.is_some() => {
-                starting.map(|(choice, _)| format!("Iniciando: {}…", choice.label()))
-            }
-            None if self.busy => Some(
-                "Há um backup em andamento neste cofre. Aguarde para iniciar outro.".to_owned(),
-            ),
-            None => self
-                .notice
-                .as_ref()
-                .filter(|(vault, _)| *vault == root)
-                .map(|(_, notice)| notice.clone()),
+            Some(if *vault == root {
+                format!("Iniciando: {label}…")
+            } else {
+                format!("{label} ainda está sendo iniciado em outro cofre.")
+            })
+        } else {
+            self.preparing.as_ref().map(|(choice, _)| {
+                format!("Procurando a linha de comando para {}…", choice.label())
+            })
         };
-        if let Some(status) = status {
-            announced(ui, &status);
+        // A backup run here is the one going on; a check can run beside someone else's backup.
+        let own_backup = self
+            .running
+            .as_ref()
+            .is_some_and(|run| run.root == root && run.choice.is_backup());
+        let busy = (self.busy && !own_backup).then(|| BUSY.to_owned());
+        let ended = self
+            .notice
+            .as_ref()
+            .filter(|(vault, _)| *vault == root)
+            .map(|(_, notice)| notice.clone());
+        // Only the dashboard has its own card for a vault that is not read yet.
+        let missing = (self.screen == Screen::Backups)
+            .then(|| match self.dashboard {
+                DashboardState::Loading => Some(ACTIONS_LOADING),
+                DashboardState::Unavailable => Some(ACTIONS_UNAVAILABLE),
+                DashboardState::NotLoaded | DashboardState::Loaded(_) => None,
+            })
+            .flatten()
+            .map(str::to_owned);
+        for status in [missing, own, busy, ended].into_iter().flatten() {
+            // Each its own id, so one appearing does not rename another.
+            ui.push_id(&status, |ui| announced(ui, &status));
         }
         ui.add_space(16.0);
     }
@@ -810,9 +851,12 @@ impl DesktopApp {
         self.settings = None;
         self.history_failed = false;
         self.health_failed = false;
+        self.dashboard_failed = false;
+        self.timeline_failed = false;
         self.timeline_refreshing = false;
         self.settings_stamp = Stamp::default();
         self.settings_failed = false;
+        self.settings_old = false;
         self.timeline = None;
         self.timeline_invalidated = true;
         self.timeline_stamp = Stamp::default();
@@ -846,6 +890,7 @@ impl DesktopApp {
     fn poll_reads(&mut self, context: &egui::Context) {
         self.follow_runs(context);
         if let Some(result) = self.dashboard_read.poll(context) {
+            self.dashboard_failed = result.is_err();
             match result {
                 Ok(data) => {
                     self.dashboard = DashboardState::Loaded(data);
@@ -881,11 +926,26 @@ impl DesktopApp {
                 self.settings_stamp.publish();
             }
             self.settings_failed = !complete;
-            self.settings = result.ok().or_else(|| self.settings.take());
+            self.settings_old = result.is_err();
+            if let Ok(mut read) = result {
+                // What was read before stays in the place of what could not be read now.
+                if let Some(shown) = self.settings.take() {
+                    if read.config.is_none() && shown.config.is_some() {
+                        read.config = shown.config;
+                        self.settings_old = true;
+                    }
+                    if read.password_configured.is_none() && shown.password_configured.is_some() {
+                        read.password_configured = shown.password_configured;
+                        self.settings_old = true;
+                    }
+                }
+                self.settings = Some(read);
+            }
         }
         if let Some(result) = self.timeline_read.poll(context) {
             let refreshing = std::mem::take(&mut self.timeline_refreshing);
             if !self.timeline_invalidated {
+                self.timeline_failed = result.is_err();
                 if result.is_ok() {
                     self.timeline_stamp.publish();
                 }
@@ -3893,6 +3953,141 @@ mod tests {
         );
         assert!(disabled(&harness, "Verificar cofre"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn looking_for_the_command_line_is_said_while_it_lasts() {
+        let (mut app, _, _) = vault_app(Screen::Backups, "searching");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        app.preparing = Some((BackupChoice::Gmail, root.clone()));
+        let harness = harness_for(app);
+
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Procurando a linha de comando para Somente Gmail…",
+        );
+        assert!(disabled(&harness, "Verificar cofre"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_result_of_a_check_is_shown_while_an_external_backup_goes_on() {
+        let (app, _, finish) = vault_app(Screen::Backups, "check-and-busy");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let mut harness = harness_for(app);
+        press(&mut harness, "Verificar cofre");
+        press(&mut harness, "Iniciar");
+        // Someone else starts a backup while the check runs.
+        std::fs::write(root.join("logs/localvault_backup.lock"), "{}").expect("synthetic lock");
+        follow_until(&mut harness, |app| app.busy);
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, BUSY);
+
+        finish
+            .lock()
+            .expect("sender")
+            .as_ref()
+            .expect("started run")
+            .send(Some(2))
+            .expect("end the run");
+        harness.step();
+        follow_until(&mut harness, |app| app.busy && app.running.is_none());
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Status, BUSY);
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Verificar cofre terminou com erro (código 2). Veja o registro na pasta logs.",
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backups_says_why_there_are_no_actions() {
+        for (state, message) in [
+            (DashboardState::Loading, ACTIONS_LOADING),
+            (DashboardState::Unavailable, ACTIONS_UNAVAILABLE),
+        ] {
+            let (mut app, _, _) = vault_app(Screen::Backups, "no-actions");
+            app.dashboard = state;
+            let harness = harness_for(app);
+
+            harness.get_by_role_and_label(Role::Status, message);
+            assert!(harness.query_by_label("Somente Gmail").is_none());
+            // The history already read stays.
+            harness.get_by_label_contains("Execução 2: gmail");
+        }
+    }
+
+    #[test]
+    fn settings_keep_the_last_reading_of_what_cannot_be_read_now() {
+        let (app, _, _) = vault_app(Screen::Settings, "settings-old");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let config = root.join("config/config.yaml");
+        std::fs::create_dir_all(root.join("config")).expect("synthetic config folder");
+        std::fs::write(&config, "viewer: {port: 9000}").expect("write synthetic config");
+        let mut harness = harness_for(app);
+        let row = "Rede: 127.0.0.1:9000. Loopback local em HTTP por padrão.";
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        step_until(&mut harness, |app| app.settings.is_some());
+        harness.step();
+        assert!(harness.query_by_label(NOT_UPDATED).is_none());
+
+        std::fs::remove_file(&config).expect("remove the config");
+        std::fs::create_dir(&config).expect("something that cannot be read as the file");
+        // This vault has no index, so the next look reads the settings again only if asked.
+        harness.state_mut().settings_stamp = Stamp::default();
+        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        step_until(&mut harness, DesktopApp::shows_an_old_read);
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
+        harness.get_by_role_and_label(Role::Label, row);
+
+        harness.state_mut().load_root(root.join("another-vault"));
+        assert!(!harness.state().shows_an_old_read());
+        assert!(harness.state().settings.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_say_when_there_is_nothing_configured_to_list() {
+        let mut settings = synthetic_settings();
+        let config = settings.config.as_mut().expect("config");
+        config.sources.clear();
+        config.tasks.clear();
+        let harness = harness_for(settings_app(settings));
+
+        harness.get_by_label("Nenhuma fonte configurada.");
+        harness.get_by_label("Nenhuma tarefa habilitada na configuração.");
+    }
+
+    #[test]
+    fn every_screen_says_when_it_shows_an_old_read() {
+        for screen in [
+            Screen::Dashboard,
+            Screen::Health,
+            Screen::Backups,
+            Screen::Timeline,
+            Screen::Reports,
+        ] {
+            // The root has no index, so every refresh fails.
+            let (mut app, _, _) = vault_app(screen, "old-read");
+            app.health = Some(synthetic_health());
+            app.timeline = Some(synthetic_timeline());
+            let root = app.dashboard_root.clone().expect("synthetic root");
+            let mut harness = harness_for(app);
+            assert!(harness.query_by_label(NOT_UPDATED).is_none());
+
+            harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+            step_until(&mut harness, DesktopApp::shows_an_old_read);
+            harness.step();
+            harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
+
+            harness.state_mut().load_root(root.join("another-vault"));
+            assert!(!harness.state().shows_an_old_read());
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
