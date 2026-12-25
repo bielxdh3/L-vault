@@ -3800,7 +3800,8 @@ mod tests {
     fn a_slow_disk_never_holds_the_settings_or_health_screens() {
         const SLOW: Duration = Duration::from_secs(3);
         for screen in [Screen::Settings, Screen::Health] {
-            let (mut app, _, _) = vault_app(screen, "slow-screens");
+            // A folder each: the first one stays open while its app reads.
+            let (mut app, _, _) = vault_app(screen, &format!("slow-{screen:?}"));
             let root = app.dashboard_root.clone().expect("synthetic root");
             let index = synthetic_index(&root);
             let stalled = app.watch.stall(SLOW);
