@@ -4037,8 +4037,9 @@ mod tests {
 
         std::fs::remove_file(&config).expect("remove the config");
         std::fs::create_dir(&config).expect("something that cannot be read as the file");
-        // Without an index there is no version to compare, so every look reads again.
-        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        // The config is not part of the version: opening the screen is what reads it again.
+        press(&mut harness, "Saúde");
+        press(&mut harness, "Configuração");
         step_until(&mut harness, DesktopApp::shows_an_old_read);
         harness.step();
 
