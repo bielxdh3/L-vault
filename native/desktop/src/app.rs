@@ -570,8 +570,7 @@ impl DesktopApp {
                 .map(|(_, notice)| notice.clone()),
         };
         if let Some(status) = status {
-            let response = ui.label(&status);
-            response.widget_info(|| WidgetInfo::labeled(Role::Status, true, &status));
+            announced(ui, &status);
         }
         ui.add_space(16.0);
     }
@@ -635,7 +634,7 @@ impl DesktopApp {
                 let root = running.root.clone();
                 self.running = None;
                 if self.dashboard_root.as_ref() == Some(&root) {
-                    self.reload_dashboard();
+                    self.read_again_after_run(&root);
                 }
                 self.notice = Some((root, notice));
                 context.request_repaint();
@@ -792,6 +791,18 @@ impl DesktopApp {
         }
     }
 
+    // What the run changed is read behind what is on screen, which stays until then.
+    fn read_again_after_run(&mut self, root: &Path) {
+        self.followed_at = Instant::now();
+        self.mark_stale();
+        // These replace a read under way, which may have started before the run ended.
+        let history_root = root.to_owned();
+        self.history_read.start(move || read_history(&history_root));
+        let busy_root = root.to_owned();
+        self.busy_read.start(move || Ok(backup_running(&busy_root)));
+        self.refresh_stale(root);
+    }
+
     fn mark_stale(&mut self) {
         self.dashboard_stale = true;
         self.health_stale = true;
@@ -880,6 +891,8 @@ impl DesktopApp {
                 || (self.timeline.is_none() && !self.timeline_read.pending())
             {
                 self.load_timeline();
+                // A list already read stays on screen while it is brought up to date.
+                self.timeline_refreshing = self.timeline.is_some();
             }
         }
 
@@ -1043,12 +1056,19 @@ fn message_card(ui: &mut egui::Ui, title: &'static str, message: &str) {
     });
 }
 
+// A status message that screen readers announce when it appears or changes.
+fn announced(ui: &mut egui::Ui, text: &str) {
+    let response = ui.label(text);
+    response.widget_info(|| WidgetInfo::labeled(Role::Status, true, text));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+}
+
 fn loading_card(ui: &mut egui::Ui) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        let response = ui.label("Carregando dados do cofre…");
-        response
-            .widget_info(|| WidgetInfo::labeled(Role::Status, true, "Carregando dados do cofre…"));
+        announced(ui, "Carregando dados do cofre…");
         ui.spinner();
     });
 }
@@ -1516,8 +1536,7 @@ fn timeline_filters(
             .clicked();
         cleared = ui.button("Limpar").clicked();
         if let Some(problem) = problem {
-            let response = ui.label(problem);
-            response.widget_info(|| WidgetInfo::labeled(Role::Status, true, problem));
+            announced(ui, problem);
         }
     });
 
@@ -3442,6 +3461,96 @@ mod tests {
                 .is_some_and(|config| config.port == 9000)
         });
         drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_end_of_a_run_started_here_keeps_every_screen_on_show() {
+        let (mut app, _, _) = vault_app(Screen::Timeline, "ended");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.history.is_some()
+                && app.health.is_some()
+                && app.timeline.is_some()
+                && !app.timeline_read.pending()
+                && app.settings.is_some()
+        });
+        let (sender, done) = mpsc::channel();
+        harness.state_mut().running = Some(Running {
+            choice: BackupChoice::Everything,
+            root: root.clone(),
+            done,
+        });
+        harness.step();
+
+        import_photo(&root, &index, "imported.jpg");
+        sender.send(Some(0)).expect("end the run");
+        harness.step();
+
+        let app = harness.state();
+        assert!(app.running.is_none());
+        assert!(matches!(app.dashboard, DashboardState::Loaded(_)));
+        assert!(app.history.is_some() && app.health.is_some() && app.timeline.is_some());
+        assert!(app.settings.is_some());
+        assert!(
+            harness
+                .query_by_label("Carregando dados do cofre…")
+                .is_none()
+        );
+        // `follow_until` fails on any loading card along the way.
+        follow_until(&mut harness, |app| shows(app, "imported.jpg"));
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_messages_are_announced_politely() {
+        use egui::accesskit::Live;
+
+        let announced = |harness: &Harness<'_, DesktopApp>, text: &str| {
+            let node = harness.get_by_role_and_label(Role::Status, text);
+            assert_eq!(node.accesskit_node().live(), Live::Polite, "{text}");
+        };
+
+        let (mut app, _, _) = vault_app(Screen::Backups, "announced");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let (_sender, done) = mpsc::channel();
+        app.running = Some(Running {
+            choice: BackupChoice::Gmail,
+            root: root.clone(),
+            done,
+        });
+        let mut harness = harness_for(app);
+        announced(
+            &harness,
+            "Em execução: Somente Gmail. Fechar a janela não interrompe.",
+        );
+
+        // Finished, with or without an error, and any other notice.
+        harness.state_mut().running = None;
+        harness.state_mut().notice = Some((root.clone(), "Somente Gmail terminou.".to_owned()));
+        harness.step();
+        announced(&harness, "Somente Gmail terminou.");
+
+        harness.state_mut().busy = true;
+        harness.step();
+        announced(
+            &harness,
+            "Há um backup em andamento neste cofre. Aguarde para iniciar outro.",
+        );
+
+        let mut app = DesktopApp::default();
+        app.dashboard = DashboardState::Loading;
+        app.dashboard_root = Some(root.clone());
+        announced(&harness_for(app), "Carregando dados do cofre…");
+
+        let mut app = timeline_app();
+        app.timeline_draft.date_from = "ontem".to_owned();
+        announced(&harness_for(app), "Use datas no formato AAAA-MM-DD.");
         let _ = std::fs::remove_dir_all(root);
     }
 
