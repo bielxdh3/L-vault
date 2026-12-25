@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rusqlite::Connection;
@@ -13,23 +14,48 @@ pub(crate) type Version = (u64, i64, Option<SystemTime>);
 
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(0);
 
-/// Holds one read-only connection: SQLite's `data_version` only compares on the same one.
+/// Holds one read-only connection: SQLite's `data_version` only compares on the same one. It is
+/// shared by the background reads and only ever asked from them, never from the screen's thread.
+#[derive(Clone, Default)]
+pub(crate) struct Watch(Arc<Mutex<Held>>);
+
 #[derive(Default)]
-pub(crate) struct Watch {
-    held: Option<(PathBuf, u64, Connection)>,
-}
+struct Held(Option<(PathBuf, u64, Connection)>);
 
 impl Watch {
     /// `None` while the index cannot be asked, as when a commit holds it.
-    pub(crate) fn version(&mut self, root: &Path) -> Option<Version> {
-        if self.held.as_ref().is_none_or(|(held, ..)| held != root) {
+    pub(crate) fn version(&self, root: &Path) -> Option<Version> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version(root)
+    }
+
+    // Lets a test stand in for a slow disk.
+    #[cfg(test)]
+    pub(crate) fn stall(&self, time: Duration) -> std::thread::JoinHandle<()> {
+        let watch = self.0.clone();
+        let (held, holding) = std::sync::mpsc::channel();
+        let stalled = std::thread::spawn(move || {
+            let _guard = watch.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = held.send(());
+            std::thread::sleep(time);
+        });
+        let _ = holding.recv();
+        stalled
+    }
+}
+
+impl Held {
+    fn version(&mut self, root: &Path) -> Option<Version> {
+        if self.0.as_ref().is_none_or(|(held, ..)| held != root) {
             let (_, _, connection) = open_index(root).ok()?;
-            // This runs on the screen's thread, so it never waits for a writer.
+            // A writer is not waited for: the next look asks again.
             connection.busy_timeout(Duration::ZERO).ok()?;
             let id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
-            self.held = Some((root.to_owned(), id, connection));
+            self.0 = Some((root.to_owned(), id, connection));
         }
-        let (_, id, connection) = self.held.as_ref()?;
+        let (_, id, connection) = self.0.as_ref()?;
         let commits = connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .ok()?;
@@ -41,21 +67,33 @@ impl Watch {
 }
 
 /// What a screen shows, or has asked for, by the version it was read at.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct Stamp {
-    asked: Option<Version>,
+    asked: Arc<OnceLock<Option<Version>>>,
     shown: Option<Version>,
 }
 
 impl Stamp {
-    /// Called before a read starts, so a change made while it runs is still seen.
-    pub(crate) fn ask(&mut self, version: Option<Version>) {
-        self.asked = version;
+    /// The read to run in the background. It notes the version before reading, so a change made
+    /// while it runs is still seen.
+    pub(crate) fn before<T: 'static>(
+        &mut self,
+        watch: &Watch,
+        root: &Path,
+        read: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Box<dyn FnOnce() -> T + Send> {
+        let asked = Arc::new(OnceLock::new());
+        self.asked = asked.clone();
+        let (watch, root) = (watch.clone(), root.to_owned());
+        Box::new(move || {
+            let _ = asked.set(watch.version(&root));
+            read(&root)
+        })
     }
 
     /// Called only when a read succeeded: a failed one stays outdated and is tried again.
     pub(crate) fn publish(&mut self) {
-        self.shown = self.asked;
+        self.shown = self.asked.get().copied().flatten();
     }
 
     pub(crate) fn outdated(&self, current: Option<Version>) -> bool {
@@ -80,9 +118,9 @@ mod tests {
                     "PRAGMA journal_mode={journal}; CREATE TABLE runs (id INTEGER);"
                 ))
                 .expect("create synthetic schema");
-            let mut watch = Watch::default();
+            let watch = Watch::default();
             let mut stamp = Stamp::default();
-            stamp.ask(watch.version(&root));
+            stamp.before(&watch, &root, |_| ())();
             stamp.publish();
             assert!(!stamp.outdated(watch.version(&root)), "{journal}");
 
