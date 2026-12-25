@@ -117,10 +117,16 @@ fn the_command_line_is_the_configured_one_then_the_paths_then_the_apps() {
         find_program(Some(OsString::new()), system_path, Some(&built)),
         Some(on_path)
     );
-    assert!(
-        find_program(None, None, Some(&built))
-            .is_some_and(|program| program.starts_with(root.0.join("repo")))
-    );
+    let installed = find_program(None, None, Some(&built)).expect("installed with the app");
+    assert!(installed.starts_with(root.0.join("repo")));
+    // It is shown for confirmation, so Windows must not get both kinds of separator.
+    if cfg!(windows) {
+        let shown = installed.to_string_lossy().into_owned();
+        assert!(
+            !shown.contains(".venv/") && !shown.contains("Scripts/"),
+            "{shown}"
+        );
+    }
 
     root.write(&format!("app/{INSTALLED}"), "");
     let beside = root.0.join("app").join("lvault-desktop.exe");

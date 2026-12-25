@@ -3529,7 +3529,7 @@ mod tests {
                         app.request = Some(Request {
                             choice,
                             root: root.clone(),
-                            program: root.join("app/.venv/Scripts/localvault.exe"),
+                            program: PathBuf::from("C:/synthetic-app/.venv/Scripts/localvault.exe"),
                             focus: true,
                         });
                         "Iniciar".to_owned()
