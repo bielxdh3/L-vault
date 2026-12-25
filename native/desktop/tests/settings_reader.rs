@@ -173,6 +173,65 @@ fn links_are_never_followed() {
 }
 
 #[test]
+fn the_password_record_must_be_the_json_the_web_panel_loads() {
+    let record = r#"{"salt": "s", "password_hash": "h", "session_secret": "x",
+        "session_version": null}"#;
+    for (text, configured) in [
+        (record.to_owned(), true),
+        // Each of these is valid YAML with the four keys.
+        (
+            "salt: s\npassword_hash: h\nsession_secret: x\nsession_version: v\n".to_owned(),
+            false,
+        ),
+        (
+            "{salt: s, password_hash: h, session_secret: x, session_version: v}".to_owned(),
+            false,
+        ),
+        (format!("\u{feff}{record}"), false),
+        (format!("{record}\n---\n"), false),
+        (format!("[{record}]"), false),
+    ] {
+        let root = TestRoot::new();
+        root.write("config/auth.json", &text);
+
+        let settings = read_settings(root.path()).expect("read settings");
+
+        assert_eq!(settings.password_configured, Some(configured), "{text}");
+    }
+}
+
+#[test]
+fn values_are_converted_as_the_web_page_converts_them() {
+    let root = TestRoot::new();
+    root.write(
+        "config/config.yaml",
+        "viewer: {host: , port: 9000.9, tls_enabled: 'no', allow_lan: 0}\n\
+         gmail: {api_enabled: }\n\
+         source_sync: {google_takeout_sources: [5]}\n\
+         automation: {tasks: {daily_backup: {time: 12:30, name: True}}}\n",
+    );
+
+    let config = read_settings(root.path())
+        .expect("read settings")
+        .config
+        .expect("readable configuration");
+
+    assert_eq!((config.host.as_str(), config.port), ("None", 9000));
+    assert!(config.tls_enabled && !config.allow_lan && !config.gmail_api_enabled);
+    assert_eq!(config.sources[0].path, "5");
+    assert_eq!(
+        (config.tasks[0].name.as_str(), config.tasks[0].time.as_str()),
+        ("True", "750")
+    );
+
+    for empty in ["false", "[]", "0", "''", "{}"] {
+        root.write("config/config.yaml", empty);
+        let settings = read_settings(root.path()).expect("read settings");
+        assert_eq!(settings.config.expect("defaults").port, 8787, "{empty}");
+    }
+}
+
+#[test]
 fn only_the_first_takeout_sources_are_looked_up() {
     let root = TestRoot::new();
     let sources: Vec<_> = (0..5000).map(|index| format!("s{index}")).collect();

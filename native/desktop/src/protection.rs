@@ -130,10 +130,9 @@ fn read_config(root: &Path) -> Option<Yaml> {
         VaultFile::Absent => String::new(),
         VaultFile::Refused => return None,
     };
-    let mut documents = yaml::load(text.trim_start_matches('\u{feff}'))?;
-    match documents.as_slice() {
-        [] | [Yaml::Null] => Some(Yaml::Hash(Default::default())),
-        [Yaml::Hash(_)] => documents.pop(),
+    match yaml::load_config(text.trim_start_matches('\u{feff}'))? {
+        Yaml::Null => Some(Yaml::Hash(Default::default())),
+        config @ Yaml::Hash(_) => Some(config),
         _ => None,
     }
 }
@@ -257,7 +256,9 @@ fn read_replica(root: &Path, config: &Yaml, home: Option<&Path>, index: &Connect
     };
     let configured = match value(section, "destination") {
         None => return Replica::Unreadable,
-        Some(None | Some(Yaml::Null)) => return Replica::NotConfigured,
+        Some(None | Some(Yaml::Null | Yaml::Boolean(false) | Yaml::Integer(0))) => {
+            return Replica::NotConfigured;
+        }
         Some(Some(_)) => match text_or(section, "destination", "") {
             Some(text) if text.is_empty() => return Replica::NotConfigured,
             Some(text) => text,
@@ -593,6 +594,17 @@ mod tests {
         let protection = vault.read("");
         assert_eq!(protection.replica, Replica::Unreadable);
         assert_eq!(protection.scheduler, Scheduler::NotChecked);
+    }
+
+    #[test]
+    fn the_configuration_is_read_as_the_product_reads_it() {
+        let vault = Vault::new("yaml11");
+        vault.write("config/config.yaml", "replica: {destination: off}");
+        assert_eq!(vault.read("").replica, Replica::NotConfigured);
+
+        // A merge key could hide the destination, with or without an anchor.
+        vault.write("config/config.yaml", "replica: {<<: {destination: copy}}");
+        assert_eq!(vault.read("").replica, Replica::Unreadable);
     }
 
     #[test]

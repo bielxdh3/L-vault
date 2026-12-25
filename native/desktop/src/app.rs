@@ -1473,8 +1473,12 @@ fn render_settings(ui: &mut egui::Ui, settings: &SettingsData) {
 
 fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     let local = matches!(config.host.as_str(), "127.0.0.1" | "localhost");
-    let network = if local {
+    let network = if local && config.tls_enabled {
+        "Loopback local com TLS indicado na configuração: use HTTPS."
+    } else if local {
         "Loopback local em HTTP por padrão."
+    } else if !config.allow_lan {
+        "Atenção: a linha de comando recusa exposição não-loopback sem permitir a rede local."
     } else if config.tls_enabled {
         "LAN com TLS indicado na configuração; a linha de comando valida certificado e chave."
     } else {
@@ -4290,6 +4294,51 @@ mod tests {
         );
         drop(index);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_network_line_says_what_the_command_line_will_do() {
+        for (host, tls_enabled, allow_lan, note) in [
+            (
+                "127.0.0.1",
+                false,
+                false,
+                "Loopback local em HTTP por padrão.",
+            ),
+            (
+                "localhost",
+                true,
+                false,
+                "Loopback local com TLS indicado na configuração: use HTTPS.",
+            ),
+            (
+                "0.0.0.0",
+                true,
+                false,
+                "Atenção: a linha de comando recusa exposição não-loopback sem permitir a rede local.",
+            ),
+            (
+                "0.0.0.0",
+                true,
+                true,
+                "LAN com TLS indicado na configuração; a linha de comando valida certificado e chave.",
+            ),
+            (
+                "0.0.0.0",
+                false,
+                true,
+                "Atenção: exposição não-loopback sem TLS será recusada.",
+            ),
+        ] {
+            let mut settings = synthetic_settings();
+            let config = settings.config.as_mut().expect("config");
+            config.host = host.to_owned();
+            config.tls_enabled = tls_enabled;
+            config.allow_lan = allow_lan;
+            let harness = harness_for(settings_app(settings));
+
+            harness.get_by_role_and_label(Role::Label, &format!("Rede: {host}:8787. {note}"));
+        }
     }
 
     #[test]
