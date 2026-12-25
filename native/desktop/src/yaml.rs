@@ -51,16 +51,7 @@ fn tagged(kind: &str, text: String) -> Option<Yaml> {
             _ => None,
         },
         "int" => integer(text.trim()).map(Yaml::Integer),
-        "float" => {
-            let digits = text.trim().replace('_', "").to_ascii_lowercase();
-            let number = match digits.as_str() {
-                ".inf" | "+.inf" => f64::INFINITY,
-                "-.inf" => f64::NEG_INFINITY,
-                ".nan" => f64::NAN,
-                _ => digits.parse().ok()?,
-            };
-            Some(Yaml::Real(printed(number)))
-        }
+        "float" => float(&text).map(|number| Yaml::Real(printed(number))),
         _ => None,
     }
 }
@@ -90,9 +81,6 @@ fn node(event: Event, parser: &mut Parser<std::str::Chars<'_>>) -> Option<Yaml> 
                     Event::MappingEnd => return Some(Yaml::Hash(hash)),
                     next => node(next, parser)?,
                 };
-                if key.as_str() == Some("<<") {
-                    return None;
-                }
                 let value = node(parser.next_token().ok()?.0, parser)?;
                 hash.replace(key, value);
             }
@@ -111,12 +99,11 @@ fn plain(text: String) -> Option<Yaml> {
         "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => {
             Yaml::Boolean(false)
         }
-        _ => match integer(&text) {
-            Some(number) => Yaml::Integer(number),
-            None => match decimal(&text) {
-                Some(real) => Yaml::Real(real),
-                None => Yaml::String(text),
-            },
+        // PyYAML knows these two and `safe_load` has nothing to make of them.
+        "=" | "<<" => return None,
+        _ => match number(&text) {
+            Some(resolved) => return resolved,
+            None => Yaml::String(text),
         },
     })
 }
@@ -144,8 +131,8 @@ fn integer(text: &str) -> Option<i64> {
         radix(binary, 2)?
     } else if let Some(hexadecimal) = digits.strip_prefix("0x") {
         radix(hexadecimal, 16)?
-    } else if let Some(octal) = digits.strip_prefix('0') {
-        radix(octal, 8)?
+    } else if digits.starts_with('0') {
+        radix(digits, 8)?
     } else if digits.contains(':') {
         let mut parts = digits.split(':');
         let mut total = radix(parts.next()?, 10)?;
@@ -163,18 +150,108 @@ fn integer(text: &str) -> Option<i64> {
     Some(sign * number)
 }
 
-// A number with a decimal point, written as Python prints it.
-fn decimal(text: &str) -> Option<String> {
+// Whether a plain scalar is one PyYAML reads as a number: its two patterns, one by one.
+fn number(text: &str) -> Option<Option<Yaml>> {
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    if !unsigned.starts_with(|first: char| first.is_ascii_digit() || first == '.')
-        || !unsigned.contains('.')
-    {
-        return None;
+    let digit = |text: &str| text.starts_with(|first: char| first.is_ascii_digit());
+    let made_of = |text: &str, allowed: fn(u8) -> bool| {
+        !text.is_empty() && text.bytes().all(|byte| byte == b'_' || allowed(byte))
+    };
+    let decimal = |byte: u8| byte.is_ascii_digit();
+    // `[0-9_]*` after a first digit.
+    let digits = |text: &str| digit(text) && made_of(text, |byte| byte.is_ascii_digit());
+    let sexagesimal = |text: &str| {
+        let mut parts = text.split(':');
+        let first = parts.next().is_some_and(digits);
+        let rest: Vec<_> = parts.collect();
+        first
+            && !rest.is_empty()
+            && rest.iter().all(|part| match part.as_bytes() {
+                [only] => only.is_ascii_digit(),
+                [tens, only] => (b'0'..=b'5').contains(tens) && only.is_ascii_digit(),
+                _ => false,
+            })
+    };
+
+    let integer_form = if let Some(binary) = unsigned.strip_prefix("0b") {
+        made_of(binary, |byte| matches!(byte, b'0' | b'1'))
+    } else if let Some(hexadecimal) = unsigned.strip_prefix("0x") {
+        made_of(hexadecimal, |byte| byte.is_ascii_hexdigit())
+    } else if let Some(octal) = unsigned.strip_prefix('0') {
+        octal.is_empty() || made_of(octal, |byte| matches!(byte, b'0'..=b'7'))
+    } else {
+        digits(unsigned) || sexagesimal(unsigned)
+    };
+    if integer_form {
+        // A form without digits, such as `0x_`, is one `safe_load` fails on. A number too large
+        // for this reader stays text.
+        return Some(match integer(text) {
+            Some(number) => Some(Yaml::Integer(number)),
+            None if unsigned.trim_end_matches('_').len() <= 2 => None,
+            None => Some(Yaml::String(text.to_owned())),
+        });
     }
-    text.replace('_', "").parse().ok().map(printed)
+
+    let fraction = |text: &str| text.bytes().all(|byte| byte == b'_' || decimal(byte));
+    // A point, more digits and an exponent, whose sign is required.
+    let after_point = |text: &str| match text.split_once(['e', 'E']) {
+        None => fraction(text),
+        Some((digits, exponent)) => {
+            fraction(digits)
+                && exponent
+                    .strip_prefix(['+', '-'])
+                    .is_some_and(|power| !power.is_empty() && power.bytes().all(decimal))
+        }
+    };
+    let float_form = matches!(unsigned, ".inf" | ".Inf" | ".INF")
+        || matches!(text, ".nan" | ".NaN" | ".NAN")
+        || unsigned.split_once('.').is_some_and(|(whole, rest)| {
+            (digits(whole) && after_point(rest)) || (sexagesimal(whole) && fraction(rest))
+        })
+        || text
+            .strip_prefix('.')
+            .is_some_and(|rest| digit(rest) && after_point(rest));
+    float_form.then(|| float(text).map(|number| Yaml::Real(printed(number))))
 }
 
+// PyYAML's `construct_yaml_float`, base 60 included.
+fn float(text: &str) -> Option<f64> {
+    let text = text.trim().replace('_', "").to_ascii_lowercase();
+    let (sign, unsigned) = match text.as_bytes().first()? {
+        b'-' => (-1.0, &text[1..]),
+        b'+' => (1.0, &text[1..]),
+        _ => (1.0, text.as_str()),
+    };
+    let magnitude = match unsigned {
+        ".inf" => f64::INFINITY,
+        ".nan" => f64::NAN,
+        _ => {
+            let mut total = 0.0;
+            for part in unsigned.split(':') {
+                total = total * 60.0 + part.parse::<f64>().ok()?;
+            }
+            total
+        }
+    };
+    Some(sign * magnitude)
+}
+
+// As Python's `str` of a float, which takes to exponents at both ends.
 fn printed(number: f64) -> String {
+    if number.is_nan() {
+        return "nan".to_owned();
+    }
+    let magnitude = number.abs();
+    if number.is_finite() && magnitude != 0.0 && !(1e-4..1e16).contains(&magnitude) {
+        let text = format!("{number:e}");
+        if let Some((digits, exponent)) = text.split_once('e') {
+            let (sign, power) = match exponent.strip_prefix('-') {
+                Some(power) => ('-', power),
+                None => ('+', exponent),
+            };
+            return format!("{digits}e{sign}{power:0>2}");
+        }
+    }
     if number.fract() == 0.0 {
         format!("{number:.1}")
     } else {

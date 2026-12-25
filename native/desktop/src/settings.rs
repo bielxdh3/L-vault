@@ -214,10 +214,26 @@ fn port_or(mapping: Option<&Yaml>, default: i64) -> Option<i64> {
         None => Some(default),
         Some(Yaml::Integer(number)) => Some(*number),
         Some(Yaml::Boolean(flag)) => Some(i64::from(*flag)),
-        Some(Yaml::Real(text)) => text.parse::<f64>().ok().map(|number| number as i64),
-        Some(Yaml::String(text)) => text.trim().parse().ok(),
+        Some(Yaml::Real(text)) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map(|number| number as i64),
+        Some(Yaml::String(text)) => python_int(text),
         Some(_) => None,
     }
+}
+
+// Python's `int` of a text: spaces around it, a sign and single underscores between digits.
+fn python_int(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let grouped = digits
+        .split('_')
+        .all(|group| !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit()));
+    grouped
+        .then(|| text.replace('_', "").parse().ok())
+        .flatten()
 }
 
 fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
@@ -477,5 +493,206 @@ mod tests {
         assert_eq!(tilde, FolderState::Found);
         assert_eq!(defaults.sources.len(), 1);
         assert_eq!(defaults.sources[0].state, FolderState::Found);
+    }
+
+    // Each row was produced by PyYAML: `safe_load` of `port: <text>`, then `bool()`, `int()` and
+    // `str()` of the value, as the web page and the command line apply them. `None` is a document
+    // `safe_load` refuses.
+    #[test]
+    fn scalars_resolve_and_convert_as_pyyaml_and_the_command_line_do() {
+        let cases: &[(&str, Option<(bool, Option<i64>, &str)>)] = &[
+            ("", Some((false, None, "None"))),
+            ("~", Some((false, None, "None"))),
+            ("null", Some((false, None, "None"))),
+            ("Null", Some((false, None, "None"))),
+            ("NULL", Some((false, None, "None"))),
+            ("nULL", Some((true, None, "nULL"))),
+            ("none", Some((true, None, "none"))),
+            ("None", Some((true, None, "None"))),
+            ("yes", Some((true, Some(1), "True"))),
+            ("Yes", Some((true, Some(1), "True"))),
+            ("YES", Some((true, Some(1), "True"))),
+            ("no", Some((false, Some(0), "False"))),
+            ("No", Some((false, Some(0), "False"))),
+            ("NO", Some((false, Some(0), "False"))),
+            ("true", Some((true, Some(1), "True"))),
+            ("True", Some((true, Some(1), "True"))),
+            ("TRUE", Some((true, Some(1), "True"))),
+            ("false", Some((false, Some(0), "False"))),
+            ("False", Some((false, Some(0), "False"))),
+            ("FALSE", Some((false, Some(0), "False"))),
+            ("on", Some((true, Some(1), "True"))),
+            ("On", Some((true, Some(1), "True"))),
+            ("ON", Some((true, Some(1), "True"))),
+            ("off", Some((false, Some(0), "False"))),
+            ("Off", Some((false, Some(0), "False"))),
+            ("OFF", Some((false, Some(0), "False"))),
+            ("y", Some((true, None, "y"))),
+            ("n", Some((true, None, "n"))),
+            ("yEs", Some((true, None, "yEs"))),
+            ("oN", Some((true, None, "oN"))),
+            ("0", Some((false, Some(0), "0"))),
+            ("-0", Some((false, Some(0), "0"))),
+            ("+0", Some((false, Some(0), "0"))),
+            ("7", Some((true, Some(7), "7"))),
+            ("-7", Some((true, Some(-7), "-7"))),
+            ("+7", Some((true, Some(7), "7"))),
+            ("9_000", Some((true, Some(9000), "9000"))),
+            ("9__000", Some((true, Some(9000), "9000"))),
+            ("9000_", Some((true, Some(9000), "9000"))),
+            ("_9000", Some((true, None, "_9000"))),
+            ("007", Some((true, Some(7), "7"))),
+            ("010", Some((true, Some(8), "8"))),
+            ("-010", Some((true, Some(-8), "-8"))),
+            ("08", Some((true, Some(8), "08"))),
+            ("0_", Some((false, Some(0), "0"))),
+            ("0_7", Some((true, Some(7), "7"))),
+            ("00", Some((false, Some(0), "0"))),
+            ("0b101", Some((true, Some(5), "5"))),
+            ("-0b1_1", Some((true, Some(-3), "-3"))),
+            ("0B1", Some((true, None, "0B1"))),
+            ("0x1F", Some((true, Some(31), "31"))),
+            ("+0x1f", Some((true, Some(31), "31"))),
+            ("0x_1", Some((true, Some(1), "1"))),
+            ("0X1F", Some((true, None, "0X1F"))),
+            ("0o17", Some((true, None, "0o17"))),
+            ("1 000", Some((true, None, "1 000"))),
+            ("1:30", Some((true, Some(90), "90"))),
+            ("-1:30", Some((true, Some(-90), "-90"))),
+            ("+1:30", Some((true, Some(90), "90"))),
+            ("190:20:30", Some((true, Some(685230), "685230"))),
+            ("1_0:30", Some((true, Some(630), "630"))),
+            ("1:5", Some((true, Some(65), "65"))),
+            ("1:05", Some((true, Some(65), "65"))),
+            ("1:60", Some((true, None, "1:60"))),
+            ("1:99", Some((true, None, "1:99"))),
+            ("0:30", Some((true, None, "0:30"))),
+            ("02:00", Some((true, None, "02:00"))),
+            ("1:3_0", Some((true, None, "1:3_0"))),
+            ("1:30.5", Some((true, Some(90), "90.5"))),
+            ("-1:30.5", Some((true, Some(-90), "-90.5"))),
+            ("1:30.", Some((true, Some(90), "90.0"))),
+            ("0:30.5", Some((true, Some(30), "30.5"))),
+            ("1.5", Some((true, Some(1), "1.5"))),
+            ("-1.5", Some((true, Some(-1), "-1.5"))),
+            ("+1.5", Some((true, Some(1), "1.5"))),
+            ("1.50", Some((true, Some(1), "1.5"))),
+            ("2.0", Some((true, Some(2), "2.0"))),
+            ("0.0", Some((false, Some(0), "0.0"))),
+            ("-0.0", Some((false, Some(0), "-0.0"))),
+            ("0.", Some((false, Some(0), "0.0"))),
+            ("1.", Some((true, Some(1), "1.0"))),
+            ("1._", Some((true, Some(1), "1.0"))),
+            ("1_000.5", Some((true, Some(1000), "1000.5"))),
+            (".5", Some((true, Some(0), "0.5"))),
+            ("+.5", Some((true, None, "+.5"))),
+            ("-.5", Some((true, None, "-.5"))),
+            ("._5", Some((true, None, "._5"))),
+            (".", Some((true, None, "."))),
+            ("0.0e0", Some((true, None, "0.0e0"))),
+            ("0.0e+0", Some((false, Some(0), "0.0"))),
+            ("0.0e-0", Some((false, Some(0), "0.0"))),
+            ("0.0E+0", Some((false, Some(0), "0.0"))),
+            ("1.5e3", Some((true, None, "1.5e3"))),
+            ("1.5e+3", Some((true, Some(1500), "1500.0"))),
+            ("1.5E-3", Some((true, Some(0), "0.0015"))),
+            ("1e5", Some((true, None, "1e5"))),
+            ("1e+5", Some((true, None, "1e+5"))),
+            ("0e0", Some((true, None, "0e0"))),
+            (".5e+1", Some((true, Some(5), "5.0"))),
+            (".5e1", Some((true, None, ".5e1"))),
+            (
+                "1.0e+20",
+                Some((true, Some(100000000000000000000), "1e+20")),
+            ),
+            ("1.0e-7", Some((true, Some(0), "1e-07"))),
+            ("9000.9", Some((true, Some(9000), "9000.9"))),
+            (".inf", Some((true, None, "inf"))),
+            (".Inf", Some((true, None, "inf"))),
+            (".INF", Some((true, None, "inf"))),
+            ("-.inf", Some((true, None, "-inf"))),
+            ("+.INF", Some((true, None, "inf"))),
+            (".iNf", Some((true, None, ".iNf"))),
+            (".nan", Some((true, None, "nan"))),
+            (".NaN", Some((true, None, "nan"))),
+            (".NAN", Some((true, None, "nan"))),
+            ("-.nan", Some((true, None, "-.nan"))),
+            ("inf", Some((true, None, "inf"))),
+            ("nan", Some((true, None, "nan"))),
+            ("''", Some((false, None, ""))),
+            ("' '", Some((true, None, " "))),
+            ("'0'", Some((true, Some(0), "0"))),
+            ("'no'", Some((true, None, "no"))),
+            ("'false'", Some((true, None, "false"))),
+            ("'off'", Some((true, None, "off"))),
+            ("'null'", Some((true, None, "null"))),
+            ("'~'", Some((true, None, "~"))),
+            ("'9000'", Some((true, Some(9000), "9000"))),
+            ("' 9000 '", Some((true, Some(9000), " 9000 "))),
+            ("'9_000'", Some((true, Some(9000), "9_000"))),
+            ("'9__000'", Some((true, None, "9__000"))),
+            ("'_9000'", Some((true, None, "_9000"))),
+            ("'9000_'", Some((true, None, "9000_"))),
+            ("'+9000'", Some((true, Some(9000), "+9000"))),
+            ("'-9000'", Some((true, Some(-9000), "-9000"))),
+            ("'+_9'", Some((true, None, "+_9"))),
+            ("'007'", Some((true, Some(7), "007"))),
+            ("'0x1F'", Some((true, None, "0x1F"))),
+            ("'0b1'", Some((true, None, "0b1"))),
+            ("'1:30'", Some((true, None, "1:30"))),
+            ("'9000.0'", Some((true, None, "9000.0"))),
+            ("'1e3'", Some((true, None, "1e3"))),
+            ("'- 1'", Some((true, None, "- 1"))),
+            ("'+'", Some((true, None, "+"))),
+            ("'1 0'", Some((true, None, "1 0"))),
+            ("\"\\t9000\\n\"", Some((true, Some(9000), "\t9000\n"))),
+            ("'yes'", Some((true, None, "yes"))),
+            ("abc", Some((true, None, "abc"))),
+            ("127.0.0.1", Some((true, None, "127.0.0.1"))),
+            ("1.2.3", Some((true, None, "1.2.3"))),
+            ("08.5", Some((true, Some(8), "8.5"))),
+            ("-", None),
+            ("+", Some((true, None, "+"))),
+            ("=", None),
+            ("0b_", None),
+            ("0x_", None),
+            ("<<", None),
+            ("!!int 9000", Some((true, Some(9000), "9000"))),
+            ("!!int '9_000'", Some((true, Some(9000), "9000"))),
+            ("!!int '010'", Some((true, Some(8), "8"))),
+            ("!!int 0x1F", Some((true, Some(31), "31"))),
+            ("!!int '1:30'", Some((true, Some(90), "90"))),
+            ("!!int many", None),
+            ("!!int '08'", None),
+            ("!!float 3", Some((true, Some(3), "3.0"))),
+            ("!!float '1e3'", Some((true, Some(1000), "1000.0"))),
+            ("!!float '1:30'", Some((true, Some(90), "90.0"))),
+            ("!!float .inf", Some((true, None, "inf"))),
+            ("!!bool yes", Some((true, Some(1), "True"))),
+            ("!!bool 'off'", Some((false, Some(0), "False"))),
+            ("!!bool 1", None),
+            ("!!str 9000", Some((true, Some(9000), "9000"))),
+            ("!!str no", Some((true, None, "no"))),
+            ("!!null x", Some((false, None, "None"))),
+            ("! 12", Some((true, Some(12), "12"))),
+            ("! '12'", Some((true, Some(12), "12"))),
+        ];
+        let mut wrong = Vec::new();
+        for (text, expected) in cases {
+            let document = yaml::load_config(&format!("port: {text}"));
+            let found = document.as_ref().map(|document| {
+                let value = &document["port"];
+                (
+                    truthy(value),
+                    port_or(Some(document), 8787),
+                    python_str(value).expect("a scalar"),
+                )
+            });
+            let expected = expected.map(|(flag, port, shown)| (flag, port, shown.to_owned()));
+            if found != expected {
+                wrong.push(format!("{text:?}: {found:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
