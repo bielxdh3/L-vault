@@ -4563,7 +4563,9 @@ mod tests {
                 .query_by_label("Texto completo de fonte 1")
                 .is_none()
         );
-        press(&mut harness, "Início do texto cortado de fonte 1");
+        harness
+            .get_by_label("Início do texto cortado de fonte 1")
+            .click();
         harness.run();
         harness.get_by_label("Copiar só o início de fonte 1");
     }
