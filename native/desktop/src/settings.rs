@@ -217,7 +217,7 @@ fn port_or(mapping: Option<&Yaml>, default: i64) -> Option<i64> {
         Some(Yaml::Real(text)) => text
             .parse::<f64>()
             .ok()
-            .filter(|number| number.is_finite())
+            .filter(|number| number.abs() < i64::MAX as f64)
             .map(|number| number as i64),
         Some(Yaml::String(text)) => python_int(text),
         Some(_) => None,
@@ -601,10 +601,7 @@ mod tests {
             ("0e0", Some((true, None, "0e0"))),
             (".5e+1", Some((true, Some(5), "5.0"))),
             (".5e1", Some((true, None, ".5e1"))),
-            (
-                "1.0e+20",
-                Some((true, Some(100000000000000000000), "1e+20")),
-            ),
+            ("1.0e+20", Some((true, None, "1e+20"))),
             ("1.0e-7", Some((true, Some(0), "1e-07"))),
             ("9000.9", Some((true, Some(9000), "9000.9"))),
             (".inf", Some((true, None, "inf"))),
