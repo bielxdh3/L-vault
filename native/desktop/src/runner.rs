@@ -278,17 +278,14 @@ fn recorded_start(path: &Path) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).unwrap_or(0)))
 }
 
-// Lock and status files are JSON, which is also YAML; PowerShell writes them with a byte order
-// mark. Only a small plain file is read.
+// Lock and status files are JSON; PowerShell writes them with a byte order mark. Only a small plain file is read.
 fn read_record(path: &Path) -> Option<Yaml> {
     let entry = fs::symlink_metadata(path).ok()?;
     if !entry.is_file() || entry.len() > RECORD_SIZE_LIMIT {
         return None;
     }
     let text = fs::read_to_string(path).ok()?;
-    yaml::load(text.trim_start_matches('\u{feff}'))?
-        .into_iter()
-        .next()
+    yaml::load_json(text.trim_start_matches('\u{feff}'))
 }
 
 fn says_backup_running(path: &Path) -> bool {
@@ -344,5 +341,18 @@ mod tests {
         assert_eq!(first, b"first");
         assert!(root.join("manual_1_verify_1.log").is_file());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_lock_that_is_not_json_is_aged_by_its_file_time() {
+        let lock = std::env::temp_dir().join(format!("lvault-yaml-lock-{}", std::process::id()));
+        // `locks.py` cannot read this, so the old time written in it does not count.
+        std::fs::write(&lock, "started_at: '2000-01-01T00:00:00+00:00'")
+            .expect("write synthetic lock");
+
+        let fresh = is_fresh(&lock);
+        let _ = std::fs::remove_file(&lock);
+
+        assert!(fresh);
     }
 }

@@ -137,16 +137,9 @@ fn read_config(root: &Path) -> Option<Yaml> {
     }
 }
 
-// The JSON the product writes, read by the same guarded loader as YAML.
+// Both records are JSON objects written by the product.
 fn json(text: &str) -> Option<Yaml> {
-    if !text.trim_start().starts_with('{') {
-        return None;
-    }
-    let mut documents = yaml::load(text)?;
-    match documents.as_slice() {
-        [Yaml::Hash(_)] => documents.pop(),
-        _ => None,
-    }
+    yaml::load_json(text).filter(|record| record.as_hash().is_some())
 }
 
 // Days since a timestamp that names its time zone; negative when it is in the future.
@@ -208,13 +201,7 @@ fn read_drill(root: &Path, index: &Connection) -> Drill {
     let VaultFile::Text(text) = vault_text(root, &["reports", "restore-drills", &name]) else {
         return Drill::Unreadable;
     };
-    // `recovery.py` reads the record as JSON, which the YAML reader alone would not insist on.
-    let strict = index
-        .query_row("SELECT json_valid(?1)", [&text], |row| row.get(0))
-        .unwrap_or(false);
-    json(&text)
-        .filter(|_| strict)
-        .map_or(Drill::Unreadable, |record| judge_drill(&record, index))
+    json(&text).map_or(Drill::Unreadable, |record| judge_drill(&record, index))
 }
 
 fn judge_drill(record: &Yaml, index: &Connection) -> Drill {
@@ -644,6 +631,21 @@ mod tests {
         quick.args(["/C", "echo ok"]);
         let output = output_within(&mut quick, Duration::from_secs(20)).expect("an answer");
         assert!(output.starts_with(b"ok"));
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_json_is_never_a_completed_copy() {
+        let vault = Vault::new("manifest-syntax");
+        vault.write("config/config.yaml", "replica: {destination: copy}");
+
+        for text in [
+            r#"{"schema": 2, "status": "completed",}"#,
+            "{schema: 2, status: completed}",
+            "status: completed",
+        ] {
+            vault.write("copy/.localvault_replica_manifest.json", text);
+            assert_eq!(vault.read("").replica, Replica::Unreadable, "{text}");
+        }
     }
 
     #[test]
