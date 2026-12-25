@@ -250,3 +250,34 @@ fn logs_or_index_linked_out_of_the_vault_are_neither_written_nor_read() {
         1
     );
 }
+
+#[test]
+fn the_start_a_run_recorded_counts_more_than_the_file_time() {
+    // A copied vault: the file is new, the run it records is not.
+    for old in [
+        "2020-01-01T00:00:00.123456+00:00",
+        "2020-01-01 00:00:00",
+        "2020-01-01T00:00:00-00:00",
+        "2020-01-01T00:00:00.1234567-03:00",
+    ] {
+        let root = Root::new("copied");
+        root.write(
+            "logs/localvault_backup.lock",
+            &format!(r#"{{"pid":1,"started_at":"{old}"}}"#),
+        );
+        root.write(
+            "logs/manual_20260101_000000_daily-backup.json",
+            &format!(r#"{{"command":"daily-backup","status":"running","started_at":"{old}"}}"#),
+        );
+        assert!(!backup_running(&root.0), "{old}");
+    }
+
+    // As `locks.py`, a start still to come is not stale, whatever the file time says.
+    let root = Root::new("recorded");
+    let lock = root.write(
+        "logs/localvault_backup.lock",
+        r#"{"pid":1,"started_at":"2099-01-01T00:00:00+00:00"}"#,
+    );
+    age(&lock, 13);
+    assert!(backup_running(&root.0));
+}
