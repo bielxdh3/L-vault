@@ -438,6 +438,15 @@ fn source_state_with(
 fn folder_state(base: &Path, below: &Path) -> FolderState {
     let mut path = base.to_owned();
     let mut is_dir = true;
+    // With nothing below it, as for a drive on its own, the base is what has to be there.
+    if below.as_os_str().is_empty() {
+        match fs::symlink_metadata(&path) {
+            Ok(found) if found.is_symlink() => return FolderState::NotChecked,
+            Ok(found) => is_dir = found.is_dir(),
+            Err(error) if error.kind() == ErrorKind::NotFound => return FolderState::Missing,
+            Err(_) => return FolderState::NotChecked,
+        }
+    }
     for component in below.components() {
         if !matches!(component, Component::Normal(_)) {
             return FolderState::NotChecked;
@@ -481,6 +490,41 @@ mod tests {
 
         assert_eq!(mapped, FolderState::NotChecked);
         assert_eq!(local, FolderState::Found);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_is_found_only_when_the_drive_is_there() {
+        let look = |path: &str| source_state_with(path, None, |_| false);
+        let present = std::env::temp_dir();
+        let present = present.to_str().expect("temp path").chars().next();
+        let present = present.expect("drive letter");
+        let absent = ('D'..='Z')
+            .rev()
+            .find(|letter| fs::metadata(format!("{letter}:\\")).is_err())
+            .expect("a letter without a drive");
+
+        assert_eq!(look(&format!("{present}:\\")), FolderState::Found);
+        for path in [
+            format!("{absent}:\\"),
+            format!("{absent}:/"),
+            format!("\\\\?\\{absent}:\\"),
+            format!("{absent}:\\folder"),
+        ] {
+            assert_eq!(look(&path), FolderState::Missing, "{path}");
+        }
+        // None of these names a place without asking what the current drive or folder is, or a
+        // server.
+        for path in [
+            format!("{absent}:"),
+            format!("{absent}:folder"),
+            format!("{present}:"),
+            "\\folder".to_owned(),
+            "\\\\server.invalid\\share".to_owned(),
+            "\\\\server.invalid\\share\\".to_owned(),
+        ] {
+            assert_eq!(look(&path), FolderState::NotChecked, "{path}");
+        }
     }
 
     #[test]
