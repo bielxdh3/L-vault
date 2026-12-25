@@ -589,6 +589,15 @@ impl DesktopApp {
                 "{} ainda está em execução em outro cofre.",
                 running.choice.label()
             )),
+            // One start at a time: say why the buttons are off.
+            None if starting.is_none() && self.starting.is_some() => {
+                self.starting.as_ref().map(|(choice, _)| {
+                    format!(
+                        "{} ainda está sendo iniciado em outro cofre.",
+                        choice.label()
+                    )
+                })
+            }
             None if starting.is_some() => {
                 starting.map(|(choice, _)| format!("Iniciando: {}…", choice.label()))
             }
@@ -775,6 +784,10 @@ impl DesktopApp {
         self.timeline_read = Reader::new(self.timeline_read.name);
         self.probe = Reader::new(self.probe.name);
         self.program_read = Reader::new(self.program_read.name);
+        // A read of the old vault may be stuck holding the watch, so the new one gets its own.
+        // Closing the old connection touches its disk: never on this thread.
+        let watch = std::mem::take(&mut self.watch);
+        let _ = std::thread::Builder::new().spawn(move || drop(watch));
         self.preparing = None;
         self.request = None;
         self.busy = false;
@@ -3971,6 +3984,51 @@ mod tests {
         assert_eq!(harness.state().settings, None);
         drop(release);
         let _ = std::fs::remove_dir_all(first);
+    }
+
+    #[test]
+    fn a_stuck_disk_of_the_previous_vault_does_not_hold_the_next_one() {
+        const STUCK: Duration = Duration::from_secs(4);
+        let (mut app, _, _) = vault_app(Screen::Backups, "stuck-left");
+        let first = app.dashboard_root.clone().expect("synthetic root");
+        let (other, _, _) = vault_app(Screen::Backups, "stuck-next");
+        let next = other.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&next);
+        let stalled = app.watch.stall(STUCK);
+
+        let started = Instant::now();
+        app.load_root(next.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.history.is_some()
+                && app.health.is_some()
+                && app.settings.is_some()
+        });
+
+        assert!(
+            started.elapsed() < STUCK / 2,
+            "the next vault waited for the previous one"
+        );
+        stalled.join().expect("end the stall");
+        drop(index);
+        let _ = std::fs::remove_dir_all(first);
+        let _ = std::fs::remove_dir_all(next);
+    }
+
+    #[test]
+    fn a_start_still_under_way_elsewhere_says_why_the_buttons_are_off() {
+        let (mut app, _, _) = vault_app(Screen::Backups, "starting-elsewhere");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        app.starting = Some((BackupChoice::Gmail, root.join("another-vault")));
+        let harness = harness_for(app);
+
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Somente Gmail ainda está sendo iniciado em outro cofre.",
+        );
+        assert!(disabled(&harness, "Verificar cofre"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
