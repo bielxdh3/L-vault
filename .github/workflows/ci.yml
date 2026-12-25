@@ -208,7 +208,11 @@ jobs:
           done
           for state in idle confirm running failed; do
             for size in 1280x800 900x620; do
-              test -f "$RUNNER_TEMP/screens/backup-$state-dark-$size.png" || { echo "Missing render: $state $size" >&2; exit 1; }
+              for screen in backup backups; do
+                for theme in dark light; do
+                  test -f "$RUNNER_TEMP/screens/$screen-$state-$theme-$size.png" || { echo "Missing render: $screen $state $theme $size" >&2; exit 1; }
+                done
+              done
             done
           done
         env:

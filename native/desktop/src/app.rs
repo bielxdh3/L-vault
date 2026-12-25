@@ -128,6 +128,13 @@ pub struct DesktopApp {
     settings_read: Reader<SettingsData>,
     // The last read failed, so reading again must not bring the loading card back.
     history_failed: bool,
+    // What a run changed since it was read. It is read again behind what is on screen.
+    dashboard_stale: bool,
+    health_stale: bool,
+    settings_stale: bool,
+    timeline_stale: bool,
+    // The timeline read under way keeps the list shown and its scroll position.
+    timeline_refreshing: bool,
     // `None` with no timeline read pending means the catalog could not be read.
     timeline: Option<TimelineData>,
     timeline_read: Reader<TimelineData>,
@@ -174,6 +181,11 @@ impl Default for DesktopApp {
             settings: None,
             settings_read: Reader::new("lvault-settings-read"),
             history_failed: false,
+            dashboard_stale: false,
+            health_stale: false,
+            settings_stale: false,
+            timeline_stale: false,
+            timeline_refreshing: false,
             timeline: None,
             timeline_read: Reader::new("lvault-timeline-read"),
             timeline_invalidated: false,
@@ -246,7 +258,7 @@ impl DesktopApp {
         let loading = match self.screen {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
             Screen::Health => self.health_loading(),
-            Screen::Timeline => self.timeline_read.pending(),
+            Screen::Timeline => self.timeline_loading(),
             Screen::Settings => self.settings_loading(),
             // Following a run reads again behind the list, which stays on screen.
             Screen::Backups | Screen::Reports => self.history_loading(),
@@ -396,7 +408,7 @@ impl DesktopApp {
             "Linha do tempo",
             "Grupos por dia; horários confirmados usam UTC; filtros usam o dia escrito na data original da origem.",
         );
-        let loading = self.timeline_read.pending();
+        let loading = self.timeline_loading();
         let Some(data) = &self.timeline else {
             if loading {
                 loading_card(ui);
@@ -439,9 +451,16 @@ impl DesktopApp {
         }
     }
 
+    // A read asked for by the user, as opposed to one that only brings the list up to date.
+    fn timeline_loading(&self) -> bool {
+        self.timeline_read.pending() && !self.timeline_refreshing
+    }
+
     fn load_timeline(&mut self) {
         if let Some(root) = self.dashboard_root.clone() {
             self.timeline_invalidated = false;
+            self.timeline_stale = false;
+            self.timeline_refreshing = false;
             let query = self.timeline_query.clone();
             self.timeline_read
                 .start(move || read_timeline(&root, &query));
@@ -591,7 +610,11 @@ impl DesktopApp {
     // Publishes the end of a run and reads the runs again while one is going on.
     fn follow_runs(&mut self, context: &egui::Context) {
         if let Some(busy) = self.busy_read.poll(context) {
-            self.busy = busy.unwrap_or(false);
+            let busy = busy.unwrap_or(false);
+            if busy != self.busy {
+                self.mark_stale();
+            }
+            self.busy = busy;
         }
         if let Some(running) = &self.running {
             let ended = match running.done.try_recv() {
@@ -621,25 +644,8 @@ impl DesktopApp {
         }
         // A run may be started elsewhere at any moment, and may end between two looks. A read that
         // failed, as one can while a backup writes the index, is tried again here too.
-        let watching = matches!(
-            self.screen,
-            Screen::Dashboard | Screen::Backups | Screen::Reports
-        ) && !matches!(self.dashboard, DashboardState::Loading);
-        // Saúde and Configuração are read again only after a read that failed.
-        let retry_health = self.screen == Screen::Health && self.health_failed;
-        let retry_settings = self.screen == Screen::Settings && self.settings_failed;
-        let due = self.followed_at.elapsed() >= FOLLOW_INTERVAL;
-        if due && (retry_health || retry_settings) {
-            self.followed_at = Instant::now();
-            if let Some(root) = self.dashboard_root.clone() {
-                if retry_health && !self.health_read.pending() {
-                    self.health_read.start(move || read_health(&root));
-                } else if retry_settings && !self.settings_read.pending() {
-                    self.settings_read.start(move || read_settings(&root));
-                }
-            }
-        }
-        if watching && due {
+        let watching = !matches!(self.dashboard, DashboardState::Loading);
+        if watching && self.followed_at.elapsed() >= FOLLOW_INTERVAL {
             self.followed_at = Instant::now();
             if let Some(root) = self.dashboard_root.clone() {
                 // One read of each at a time: a queued one would discard the result under way.
@@ -647,19 +653,13 @@ impl DesktopApp {
                     let history_root = root.clone();
                     self.history_read.start(move || read_history(&history_root));
                 }
-                if matches!(self.dashboard, DashboardState::Unavailable)
-                    && !self.dashboard_read.pending()
-                {
-                    let dashboard_root = root.clone();
-                    self.dashboard_read
-                        .start(move || read_dashboard(&dashboard_root));
-                }
+                self.refresh_stale(&root);
                 if !self.busy_read.pending() {
                     self.busy_read.start(move || Ok(backup_running(&root)));
                 }
             }
         }
-        if watching || retry_health || retry_settings || self.running.is_some() {
+        if (watching && self.dashboard_root.is_some()) || self.running.is_some() {
             context.request_repaint_after(FOLLOW_INTERVAL);
         }
     }
@@ -708,6 +708,11 @@ impl DesktopApp {
         self.history_failed = false;
         self.health_failed = false;
         self.settings_failed = false;
+        self.dashboard_stale = false;
+        self.health_stale = false;
+        self.settings_stale = false;
+        self.timeline_stale = false;
+        self.timeline_refreshing = false;
         self.timeline = None;
         self.timeline_invalidated = true;
         if self.screen == Screen::Timeline {
@@ -733,13 +738,32 @@ impl DesktopApp {
     fn poll_reads(&mut self, context: &egui::Context) {
         self.follow_runs(context);
         if let Some(result) = self.dashboard_read.poll(context) {
-            self.dashboard = result.map_or(DashboardState::Unavailable, DashboardState::Loaded);
+            match result {
+                Ok(data) => self.dashboard = DashboardState::Loaded(data),
+                // A failed refresh, as while a backup writes, keeps the numbers and tries again.
+                Err(_) if matches!(self.dashboard, DashboardState::Loaded(_)) => {
+                    self.dashboard_stale = true;
+                }
+                Err(_) => self.dashboard = DashboardState::Unavailable,
+            }
         }
         if let Some(result) = self.health_read.poll(context) {
             self.health_failed = result.is_err();
-            self.health = result.ok();
+            match result {
+                Ok(data) => self.health = Some(data),
+                Err(_) if self.health.is_some() => self.health_stale = true,
+                Err(_) => {}
+            }
         }
         if let Some(result) = self.history_read.poll(context) {
+            // A run recorded or finished since the last read, however short, changed the vault.
+            let changed = result.as_ref().is_ok_and(|read| match &self.history {
+                Some(shown) => shown != read,
+                None => self.history_failed,
+            });
+            if changed {
+                self.mark_stale();
+            }
             self.history_failed = result.is_err();
             // The index can be locked for a moment during a backup; keep the list already shown.
             self.history = result.ok().or_else(|| self.history.take());
@@ -749,13 +773,59 @@ impl DesktopApp {
             self.settings_failed = result.as_ref().map_or(true, |settings| {
                 settings.config.is_none() || settings.password_configured.is_none()
             });
-            self.settings = result.ok();
+            match result {
+                Ok(data) => self.settings = Some(data),
+                Err(_) if self.settings.is_some() => self.settings_stale = true,
+                Err(_) => {}
+            }
         }
         if let Some(result) = self.timeline_read.poll(context) {
+            let refreshing = std::mem::take(&mut self.timeline_refreshing);
             if !self.timeline_invalidated {
-                self.timeline_reset_scroll = result.is_ok();
-                self.timeline = result.ok();
+                if refreshing && result.is_err() {
+                    self.timeline_stale = true;
+                } else {
+                    self.timeline_reset_scroll = !refreshing && result.is_ok();
+                    self.timeline = result.ok();
+                }
             }
+        }
+    }
+
+    fn mark_stale(&mut self) {
+        self.dashboard_stale = true;
+        self.health_stale = true;
+        self.settings_stale = true;
+        self.timeline_stale = true;
+    }
+
+    fn refresh_stale(&mut self, root: &Path) {
+        let unavailable = matches!(self.dashboard, DashboardState::Unavailable);
+        if (self.dashboard_stale || unavailable) && !self.dashboard_read.pending() {
+            self.dashboard_stale = false;
+            let root = root.to_owned();
+            self.dashboard_read.start(move || read_dashboard(&root));
+        }
+        if (self.settings_stale || self.settings_failed) && !self.settings_read.pending() {
+            self.settings_stale = false;
+            let root = root.to_owned();
+            self.settings_read.start(move || read_settings(&root));
+        }
+        if (self.health_stale || self.health_failed) && !self.health_read.pending() {
+            self.health_stale = false;
+            let root = root.to_owned();
+            self.health_read.start(move || read_health(&root));
+        }
+        if !self.timeline_stale {
+            return;
+        }
+        if self.screen != Screen::Timeline {
+            // Read when the screen is next opened.
+            self.timeline_stale = false;
+            self.timeline_invalidated = true;
+        } else if !self.timeline_read.pending() {
+            self.load_timeline();
+            self.timeline_refreshing = true;
         }
     }
 
@@ -3207,7 +3277,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // The tables the dashboard and history reads need, all empty.
+    // The tables every screen reads, all empty.
     fn synthetic_index(root: &Path) -> rusqlite::Connection {
         std::fs::create_dir_all(root.join("db")).expect("synthetic index folder");
         let index = rusqlite::Connection::open(root.join("db/localvault.sqlite"))
@@ -3215,9 +3285,16 @@ mod tests {
         index
             .execute_batch(
                 "BEGIN;
-                 CREATE TABLE gmail_messages (eml_path TEXT);
+                 CREATE TABLE gmail_messages (
+                     id INTEGER PRIMARY KEY, gmail_id TEXT, subject TEXT, sender TEXT,
+                     recipients TEXT, cc TEXT, bcc TEXT, message_date TEXT, raw_sha256 TEXT,
+                     eml_path TEXT
+                 );
                  CREATE TABLE gmail_attachments (path TEXT);
-                 CREATE TABLE photo_items (path TEXT, media_type TEXT);
+                 CREATE TABLE photo_items (
+                     id INTEGER PRIMARY KEY, filename TEXT, media_type TEXT, path TEXT,
+                     google_metadata_date TEXT, exif_date TEXT, creation_date TEXT, sha256 TEXT
+                 );
                  CREATE TABLE files (
                      id INTEGER PRIMARY KEY, path TEXT, size INTEGER, media_type TEXT,
                      source TEXT, first_seen_at TEXT
@@ -3229,12 +3306,143 @@ mod tests {
                      warnings TEXT
                  );
                  CREATE TABLE import_errors (
-                     id INTEGER PRIMARY KEY, source TEXT, item_path TEXT, error TEXT
+                     id INTEGER PRIMARY KEY, source TEXT, item_path TEXT, error TEXT,
+                     created_at TEXT
                  );
+                 CREATE TABLE duplicate_groups (id INTEGER PRIMARY KEY, total_size INTEGER);
+                 CREATE TABLE duplicate_files (group_id INTEGER, file_id INTEGER);
                  COMMIT;",
             )
             .expect("create synthetic schema");
         index
+    }
+
+    // What an import adds to the catalog.
+    fn import_photo(root: &Path, index: &rusqlite::Connection, name: &str) {
+        let path = root.join("vault").join(name);
+        std::fs::create_dir_all(root.join("vault")).expect("synthetic vault folder");
+        std::fs::write(&path, b"synthetic").expect("synthetic photo");
+        let path = path.to_string_lossy().into_owned();
+        index
+            .execute(
+                "INSERT INTO files (path, size, media_type, source, first_seen_at)
+                 VALUES (?1, 9, 'photo', 'takeout', '2026-01-03')",
+                [&path],
+            )
+            .expect("index the file");
+        index
+            .execute(
+                "INSERT INTO photo_items (filename, media_type, path, creation_date)
+                 VALUES (?1, 'photo', ?2, '2026-01-03')",
+                [name, path.as_str()],
+            )
+            .expect("index the photo");
+    }
+
+    // Steps with the next look always due.
+    fn follow_until(harness: &mut Harness<'_, DesktopApp>, done: impl Fn(&DesktopApp) -> bool) {
+        for _ in 0..500 {
+            harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+            harness.step();
+            assert!(
+                harness
+                    .query_by_label("Carregando dados do cofre…")
+                    .is_none(),
+                "bringing a screen up to date must not blank it"
+            );
+            if done(harness.state()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the external run was not picked up");
+    }
+
+    fn shows(app: &DesktopApp, name: &str) -> bool {
+        let recent = matches!(&app.dashboard, DashboardState::Loaded(data)
+            if data.recent_files.iter().any(|file| file.name == name));
+        let timeline = app
+            .timeline
+            .as_ref()
+            .is_some_and(|data| data.items.iter().any(|item| item.title == name));
+        recent && timeline
+    }
+
+    #[test]
+    fn what_an_external_backup_imports_reaches_every_screen() {
+        let (mut app, _, _) = vault_app(Screen::Timeline, "stale");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.history.is_some()
+                && app.health.is_some()
+                && app.timeline.is_some()
+                && !app.timeline_read.pending()
+        });
+        harness.step();
+
+        // A run that started and ended between two looks: only its record shows it happened.
+        import_photo(&root, &index, "first.jpg");
+        index
+            .execute_batch(
+                "INSERT INTO backup_runs VALUES
+                     (1, 'photos', 'takeout', 'ok', '2026-01-03', '2026-01-03', 1, 0, 0, 9, NULL);",
+            )
+            .expect("record the external run");
+        follow_until(&mut harness, |app| {
+            shows(app, "first.jpg")
+                && app
+                    .health
+                    .as_ref()
+                    .is_some_and(|health| health.indexed_files == 1)
+        });
+
+        // And the end of one seen only through its lock.
+        let lock = root.join("logs/localvault_backup.lock");
+        std::fs::write(&lock, "{}").expect("synthetic lock");
+        follow_until(&mut harness, |app| app.busy);
+        import_photo(&root, &index, "second.jpg");
+        std::fs::remove_file(&lock).expect("end the synthetic run");
+        follow_until(&mut harness, |app| !app.busy && shows(app, "second.jpg"));
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn what_an_external_backup_changes_reaches_the_settings_screen() {
+        let (mut app, _, _) = vault_app(Screen::Settings, "stale-settings");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.history.is_some()
+                && app.settings.is_some()
+                && !app.settings_read.pending()
+        });
+        harness.step();
+
+        std::fs::create_dir_all(root.join("config")).expect("synthetic config folder");
+        std::fs::write(root.join("config/config.yaml"), "viewer: {port: 9000}")
+            .expect("write synthetic config");
+        index
+            .execute_batch(
+                "INSERT INTO backup_runs VALUES
+                     (1, 'photos', 'takeout', 'ok', '2026-01-03', '2026-01-03', 1, 0, 0, 9, NULL);",
+            )
+            .expect("record the external run");
+        follow_until(&mut harness, |app| {
+            app.settings
+                .as_ref()
+                .and_then(|settings| settings.config.as_ref())
+                .is_some_and(|config| config.port == 9000)
+        });
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3538,10 +3746,20 @@ mod tests {
     #[test]
     fn each_backup_state_has_a_1280_pixel_render_and_one_at_the_minimum_window() {
         let root = PathBuf::from("C:/synthetic-vault/a-folder-with-a-long-name/another-one/cofre");
-        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
-            for state in ["idle", "confirm", "running", "failed"] {
+        for (screen, width, height) in [
+            (Screen::Dashboard, 1280_u16, 800_u16),
+            (Screen::Dashboard, 900, 620),
+            (Screen::Backups, 1280, 800),
+            (Screen::Backups, 900, 620),
+        ] {
+            for (state, theme) in ["idle", "confirm", "running", "failed"]
+                .into_iter()
+                .flat_map(|state| [(state, egui::Theme::Dark), (state, egui::Theme::Light)])
+            {
                 let (_sender, done) = mpsc::channel();
                 let mut app = DesktopApp {
+                    screen,
+                    history: Some(synthetic_history(3)),
                     dashboard_root: Some(root.clone()),
                     dashboard: DashboardState::Loaded(DashboardData {
                         recent_files: (0..8)
@@ -3592,7 +3810,7 @@ mod tests {
                 let size = egui::vec2(f32::from(width), f32::from(height));
                 let mut harness = Harness::builder()
                     .with_size(size)
-                    .with_theme(egui::Theme::Dark)
+                    .with_theme(theme)
                     .build_ui_state(
                         |ui, app: &mut DesktopApp| {
                             egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
@@ -3608,7 +3826,17 @@ mod tests {
                 );
                 let image = harness.render().expect("render a backup state");
                 assert_eq!(image.dimensions(), (width.into(), height.into()));
-                let name = format!("backup-{state}-dark-{width}x{height}.png");
+                let prefix = if screen == Screen::Backups {
+                    "backups"
+                } else {
+                    "backup"
+                };
+                let shade = if theme == egui::Theme::Dark {
+                    "dark"
+                } else {
+                    "light"
+                };
+                let name = format!("{prefix}-{state}-{shade}-{width}x{height}.png");
                 if let Some(path) = evidence_path(&name) {
                     image.save(path).expect("save desktop screenshot evidence");
                 }
