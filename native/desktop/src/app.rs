@@ -666,8 +666,10 @@ impl DesktopApp {
                     }
                 }
                 Ok(Started::Busy) => {
-                    self.starting = None;
-                    self.busy = true;
+                    // Only the vault that was checked is busy.
+                    if let Some((_, root)) = self.starting.take() {
+                        self.busy |= self.dashboard_root.as_ref() == Some(&root);
+                    }
                 }
                 Ok(Started::Failed(error)) => self.not_started(&error),
                 Err(_) => self.not_started("a tarefa terminou sem resposta"),
@@ -757,6 +759,22 @@ impl DesktopApp {
         self.load_root_with(root, read_dashboard, read_health);
     }
 
+    // Everything asked about a vault is dropped here when another one is opened, so no background
+    // result of the old one can be applied to the new one. A routine already being started or run
+    // is the exception: it happens anyway, so it is kept under the vault it belongs to.
+    fn leave_vault(&mut self) {
+        self.dashboard_read = Reader::new(self.dashboard_read.name);
+        self.health_read = Reader::new(self.health_read.name);
+        self.settings_read = Reader::new(self.settings_read.name);
+        self.history_read = Reader::new(self.history_read.name);
+        self.timeline_read = Reader::new(self.timeline_read.name);
+        self.probe = Reader::new(self.probe.name);
+        self.program_read = Reader::new(self.program_read.name);
+        self.preparing = None;
+        self.request = None;
+        self.busy = false;
+    }
+
     // The tests pass their own reads, to hold one while asking for another.
     fn load_root_with(
         &mut self,
@@ -764,13 +782,13 @@ impl DesktopApp {
         read_dashboard: impl FnOnce(&Path) -> Result<DashboardData, DashboardError> + Send + 'static,
         read_health: impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static,
     ) {
+        if self.dashboard_root.as_ref().is_some_and(|old| *old != root) {
+            self.leave_vault();
+        }
         // Filters describe one vault's catalog; a refresh keeps them.
         if self.dashboard_root.as_ref() != Some(&root) {
             self.timeline_draft = TimelineQuery::default();
             self.timeline_query = TimelineQuery::default();
-            self.request = None;
-            self.preparing = None;
-            self.busy = false;
         }
         self.start_probe(root.clone());
         self.dashboard_root = Some(root.clone());
@@ -3738,6 +3756,85 @@ mod tests {
         });
         drop(index);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_busy_vault_left_behind_does_not_make_the_next_one_busy() {
+        let (app, launches, _) = vault_app(Screen::Backups, "busy-left");
+        let first = app.dashboard_root.clone().expect("synthetic root");
+        let (other, _, _) = vault_app(Screen::Backups, "busy-next");
+        let next = other.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&next);
+        let mut harness = harness_for(app);
+
+        press(&mut harness, "Somente Gmail");
+        std::fs::write(first.join("logs/localvault_backup.lock"), "{}").expect("synthetic lock");
+        harness
+            .get_by_role_and_label(Role::Button, "Iniciar")
+            .click();
+        harness.step();
+        // The other vault is opened before the check for the first one is taken in.
+        assert!(harness.state().starting.is_some());
+        harness.state_mut().load_root(next.clone());
+        step_until(&mut harness, |app| {
+            app.starting.is_none() && matches!(app.dashboard, DashboardState::Loaded(_))
+        });
+        harness.step();
+
+        assert!(launches.lock().expect("launches").is_empty());
+        assert!(!harness.state().busy);
+        assert!(!disabled(&harness, "Somente Gmail"));
+        drop(index);
+        let _ = std::fs::remove_dir_all(first);
+        let _ = std::fs::remove_dir_all(next);
+    }
+
+    #[test]
+    fn nothing_asked_about_a_vault_reaches_the_next_one() {
+        let (release, held) = mpsc::channel::<()>();
+        let (mut app, _, _) = vault_app(Screen::Backups, "left-reads");
+        let first = app.dashboard_root.clone().expect("synthetic root");
+        let held = Arc::new(Mutex::new(held));
+        let waiting = held.clone();
+        app.probe.start(move || {
+            let _ = waiting.lock().expect("held").recv();
+            Ok((true, None))
+        });
+        app.history_read.start(move || {
+            let _ = held.lock().expect("held").recv();
+            Ok(synthetic_history(1))
+        });
+
+        app.load_root(first.join("another-vault"));
+        drop(release);
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            !app.probe.pending() && !app.history_read.pending()
+        });
+
+        assert!(!harness.state().busy);
+        assert_eq!(harness.state().history, None);
+        let _ = std::fs::remove_dir_all(first);
+    }
+
+    #[test]
+    fn opening_another_vault_does_not_wait_for_the_settings_of_the_last_one() {
+        let (release, held) = mpsc::channel::<()>();
+        let (mut app, _, _) = vault_app(Screen::Settings, "left-settings");
+        let first = app.dashboard_root.clone().expect("synthetic root");
+        app.settings_read.start(move || {
+            let _ = held.recv();
+            Ok(synthetic_settings())
+        });
+
+        app.load_root(first.join("another-vault"));
+        let mut harness = harness_for(app);
+        // The first vault's read is still held: the next one's must not queue behind it.
+        step_until(&mut harness, |app| !app.settings_read.pending());
+
+        assert_eq!(harness.state().settings, None);
+        drop(release);
+        let _ = std::fs::remove_dir_all(first);
     }
 
     #[test]
