@@ -206,6 +206,9 @@ jobs:
           for screen in dashboard-dark health-dark backups-dark timeline-light timeline-dark reports-dark settings-dark; do
             test -f "$RUNNER_TEMP/screens/$screen-1280x800.png" || { echo "Missing render: $screen" >&2; exit 1; }
           done
+          for size in 1280x800 900x620; do
+            test -f "$RUNNER_TEMP/screens/health-protection-dark-$size.png" || { echo "Missing render: protection $size" >&2; exit 1; }
+          done
           for state in idle confirm running failed; do
             for size in 1280x800 900x620; do
               test -f "$RUNNER_TEMP/screens/backup-$state-dark-$size.png" || { echo "Missing render: $state $size" >&2; exit 1; }

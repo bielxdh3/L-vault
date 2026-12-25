@@ -1,0 +1,576 @@
+//! Read-only evidence about the protections around the vault: restore drill, file replica and
+//! Windows scheduled backup.
+//!
+//! The vault may come from someone else: its files are only read, never through a link, nothing
+//! read from it is run or passed to a program, and replica content is never claimed as verified.
+
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use yaml_rust2::{Yaml, YamlLoader};
+
+use crate::settings::{FolderState, VaultFile, display, source_state, text_or, value, vault_text};
+
+const DRILL_DAYS: f64 = 90.0;
+const POINTER: &str = ".localvault_replica_manifest.json";
+/// The pointer lists up to 10,000 files.
+const POINTER_LIMIT: u64 = 16 * 1_048_576;
+const NESTING_LIMIT: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Drill {
+    Current,
+    Stale,
+    #[default]
+    Missing,
+    Failed,
+    /// The newest record is a drill on synthetic data, or did not finish.
+    Inconclusive,
+    /// The newest record could not be read or understood.
+    Unreadable,
+}
+
+impl Drill {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Current => "Ensaio com o cofre aprovado nos últimos 90 dias",
+            Self::Stale => "O último ensaio aprovado tem mais de 90 dias",
+            Self::Missing => "Nenhum ensaio registrado",
+            Self::Failed => "O último ensaio falhou ou tem data no futuro",
+            Self::Inconclusive => {
+                "O último ensaio não comprova o cofre: usou dados sintéticos ou não terminou"
+            }
+            Self::Unreadable => "O registro do último ensaio não pôde ser lido",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Replica {
+    #[default]
+    NotConfigured,
+    /// A network path, a link on the way or a failed lookup: nothing was followed.
+    NotChecked(String),
+    Unavailable(String),
+    /// What the replica's own manifest says; its files are not checked here.
+    Recorded {
+        destination: String,
+        situation: &'static str,
+        /// `YYYY-MM-DD`, only when the manifest has a readable date and time zone.
+        date: Option<String>,
+    },
+    /// The vault configuration or the manifest could not be read.
+    Unreadable,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Scheduler {
+    Registered(String),
+    Disabled(String),
+    NotRegistered(String),
+    /// The task list could not be read this time.
+    Failed,
+    #[default]
+    NotChecked,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Protection {
+    pub drill: Drill,
+    pub replica: Replica,
+    pub scheduler: Scheduler,
+}
+
+impl Protection {
+    /// Something that may only have been busy, worth reading again.
+    pub fn partial(&self) -> bool {
+        self.drill == Drill::Unreadable
+            || self.replica == Replica::Unreadable
+            || self.scheduler == Scheduler::Failed
+    }
+}
+
+/// `root` must be canonical. `tasks` returns the Windows task list as `schtasks /fo CSV /nh`.
+pub(crate) fn read_protection(
+    root: &Path,
+    index: &Connection,
+    tasks: impl FnOnce() -> Option<String>,
+) -> Protection {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let config = read_config(root);
+    Protection {
+        drill: read_drill(root, index),
+        replica: config.as_ref().map_or(Replica::Unreadable, |config| {
+            read_replica(root, config, home.as_deref(), index)
+        }),
+        scheduler: config
+            .as_ref()
+            .and_then(task_name)
+            .map_or(Scheduler::NotChecked, |name| {
+                tasks().map_or(Scheduler::Failed, |list| find_task(&list, name))
+            }),
+    }
+}
+
+// `None` when `config.yaml` exists and cannot be understood. No file is an empty configuration.
+fn read_config(root: &Path) -> Option<Yaml> {
+    let text = match vault_text(root, &["config", "config.yaml"]) {
+        VaultFile::Text(text) => text,
+        VaultFile::Absent => String::new(),
+        VaultFile::Refused => return None,
+    };
+    let mut documents = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    match documents.as_slice() {
+        [] | [Yaml::Null] => Some(Yaml::Hash(Default::default())),
+        [Yaml::Hash(_)] => documents.pop(),
+        _ => None,
+    }
+}
+
+// The JSON the product writes, read by the YAML parser. Deep nesting and YAML anchors, which the
+// product never writes and which could exhaust the parser, are refused first.
+fn json(text: &str) -> Option<Yaml> {
+    if !text.trim_start().starts_with('{') {
+        return None;
+    }
+    let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
+    for character in text.chars() {
+        if quoted {
+            match character {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match character {
+            '"' => quoted = true,
+            '{' | '[' => {
+                depth += 1;
+                if depth > NESTING_LIMIT {
+                    return None;
+                }
+            }
+            '}' | ']' => depth = depth.saturating_sub(1),
+            '&' | '*' | '!' | '\'' | '#' => return None,
+            _ => {}
+        }
+    }
+    let mut documents = YamlLoader::load_from_str(text).ok()?;
+    match documents.as_slice() {
+        [Yaml::Hash(_)] => documents.pop(),
+        _ => None,
+    }
+}
+
+// Days since a timestamp that names its time zone; negative when it is in the future.
+fn age_days(index: &Connection, timestamp: &str) -> Option<f64> {
+    let zoned = timestamp.ends_with('Z')
+        || timestamp
+            .len()
+            .checked_sub(6)
+            .and_then(|start| timestamp.get(start..))
+            .is_some_and(|zone| zone.starts_with(['+', '-']) && zone.as_bytes()[3] == b':');
+    if !zoned {
+        return None;
+    }
+    index
+        .query_row(
+            "SELECT julianday('now') - julianday(?1)",
+            [timestamp],
+            |row| row.get::<_, Option<f64>>(0),
+        )
+        .ok()
+        .flatten()
+}
+
+fn read_drill(root: &Path, index: &Connection) -> Drill {
+    let mut folder = root.to_owned();
+    for part in ["reports", "restore-drills"] {
+        folder.push(part);
+        match fs::symlink_metadata(&folder) {
+            Ok(found) if found.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Drill::Missing,
+            _ => return Drill::Unreadable,
+        }
+    }
+    let Ok(entries) = fs::read_dir(&folder) else {
+        return Drill::Unreadable;
+    };
+    // The newest record by modification time, as the command line chooses it.
+    let mut newest = None;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Drill::Unreadable;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !(name.starts_with("restore-drill-") && name.ends_with(".json")) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|found| found.modified()) else {
+            return Drill::Unreadable;
+        };
+        if newest.as_ref().is_none_or(|(best, _)| modified > *best) {
+            newest = Some((modified, name));
+        }
+    }
+    let Some((_, name)) = newest else {
+        return Drill::Missing;
+    };
+    let VaultFile::Text(text) = vault_text(root, &["reports", "restore-drills", &name]) else {
+        return Drill::Unreadable;
+    };
+    json(&text).map_or(Drill::Unreadable, |record| judge_drill(&record, index))
+}
+
+fn judge_drill(record: &Yaml, index: &Connection) -> Drill {
+    let fixture = &record["fixture"];
+    let evidence = &record["evidence"];
+    let Some(synthetic) = fixture["synthetic"].as_bool() else {
+        return Drill::Unreadable;
+    };
+    let manifest = &evidence["backup_manifest"];
+    let well_formed = record["schema"].as_i64() == Some(1)
+        && fixture["real_backup"].as_bool() == Some(!synthetic)
+        && fixture["temporary"].as_bool() == Some(true)
+        && fixture["bounded"].as_bool() == Some(true)
+        && evidence["synthetic"].as_bool() == Some(synthetic)
+        && evidence["persisted"].as_bool() == Some(true)
+        && evidence["run_id"].as_str().is_some()
+        && (manifest.is_badvalue()
+            || matches!(
+                manifest["status"].as_str(),
+                Some("unlinked" | "not_run" | "failed" | "verified")
+            ));
+    if !well_formed {
+        return Drill::Unreadable;
+    }
+    match record["status"].as_str() {
+        Some("running" | "unknown") => Drill::Inconclusive,
+        Some("passed" | "failed") if synthetic => Drill::Inconclusive,
+        Some("failed") => Drill::Failed,
+        Some("passed") => match record["finished_at_utc"]
+            .as_str()
+            .and_then(|finished| age_days(index, finished))
+        {
+            Some(age) if age < 0.0 => Drill::Failed,
+            Some(age) if age > DRILL_DAYS => Drill::Stale,
+            Some(_) => Drill::Current,
+            None => Drill::Inconclusive,
+        },
+        _ => Drill::Unreadable,
+    }
+}
+
+fn read_replica(root: &Path, config: &Yaml, home: Option<&Path>, index: &Connection) -> Replica {
+    let Some(section) = value(Some(config), "replica") else {
+        return Replica::Unreadable;
+    };
+    let configured = match value(section, "destination") {
+        None => return Replica::Unreadable,
+        Some(None | Some(Yaml::Null)) => return Replica::NotConfigured,
+        Some(Some(_)) => match text_or(section, "destination", "") {
+            Some(text) if text.is_empty() => return Replica::NotConfigured,
+            Some(text) => text,
+            None => return Replica::Unreadable,
+        },
+    };
+    let destination = match configured.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => match home {
+            Some(home) => home.join(rest.trim_start_matches(['/', '\\'])),
+            None => return Replica::NotChecked(configured),
+        },
+        // A relative destination is inside the vault folder, as the command line reads it.
+        _ => root.join(&configured),
+    };
+    let shown = display(&destination);
+    let Some(path) = destination.to_str() else {
+        return Replica::NotChecked(shown);
+    };
+    match source_state(path, home) {
+        FolderState::Found => {}
+        FolderState::Missing => return Replica::Unavailable(shown),
+        FolderState::NotChecked => return Replica::NotChecked(shown),
+    }
+    let pointer = destination.join(POINTER);
+    match fs::symlink_metadata(&pointer) {
+        Ok(found) if found.is_file() && found.len() <= POINTER_LIMIT => {}
+        Ok(_) => return Replica::Unreadable,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Replica::Unavailable(shown);
+        }
+        Err(_) => return Replica::Unreadable,
+    }
+    let mut text = String::new();
+    let read =
+        fs::File::open(pointer).and_then(|file| file.take(POINTER_LIMIT).read_to_string(&mut text));
+    let Some(manifest) = read.ok().and_then(|_| json(&text)) else {
+        return Replica::Unreadable;
+    };
+    let situation = match manifest["status"].as_str() {
+        Some("completed") => "Concluída",
+        Some("dry_run") => "Prévia concluída",
+        Some("incomplete") => "Incompleta",
+        Some("rejected") => "Rejeitada",
+        Some("low_space") => "Interrompida por falta de espaço",
+        Some("stale") | None => "Desatualizada",
+        Some(_) => "Situação não reconhecida",
+    };
+    let finished = if manifest["schema"].as_i64() == Some(2) {
+        manifest["operation"]["completed_at"].as_str()
+    } else {
+        manifest["finished_at"]
+            .as_str()
+            .or_else(|| manifest["timestamp"].as_str())
+    };
+    let date = finished
+        .filter(|finished| age_days(index, finished).is_some())
+        .and_then(|finished| finished.get(..10))
+        .map(str::to_owned);
+    Replica::Recorded {
+        destination: shown,
+        situation,
+        date,
+    }
+}
+
+// The daily backup task of `scheduler.py`. A prefix outside ASCII cannot be compared with what
+// the console tool prints, so it is not looked up.
+fn task_name(config: &Yaml) -> Option<String> {
+    let automation = value(Some(config), "automation")?;
+    let prefix = text_or(automation, "task_prefix", "LocalVault")?;
+    prefix.is_ascii().then(|| format!("{prefix} Daily Backup"))
+}
+
+// Lines are `"\folder\name","next run","status"`; the status is in the Windows language.
+fn find_task(list: &str, name: String) -> Scheduler {
+    for line in list.lines() {
+        let line = line.trim().trim_start_matches('"').trim_end_matches('"');
+        let mut fields = line.split("\",\"");
+        let task = fields.next().and_then(|path| path.rsplit('\\').next());
+        if task.is_some_and(|task| task.eq_ignore_ascii_case(&name)) {
+            let status = fields.nth(1).unwrap_or_default();
+            let disabled = ["Disabled", "Desativad", "Desabilitad"]
+                .iter()
+                .any(|word| status.starts_with(word));
+            return if disabled {
+                Scheduler::Disabled(name)
+            } else {
+                Scheduler::Registered(name)
+            };
+        }
+    }
+    Scheduler::NotRegistered(name)
+}
+
+// Windows' own tool, by its full path, with fixed arguments: nothing from the vault reaches it.
+#[cfg(windows)]
+pub(crate) fn windows_tasks() -> Option<String> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
+    if !system.is_absolute() {
+        return None;
+    }
+    let output = std::process::Command::new(system.join("schtasks.exe"))
+        .args(["/query", "/fo", "CSV", "/nh"])
+        .current_dir(&system)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn windows_tasks() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Vault(PathBuf);
+
+    impl Vault {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("lvault-protection-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create synthetic vault");
+            Self(fs::canonicalize(root).expect("canonical vault"))
+        }
+
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().expect("parent")).expect("synthetic folder");
+            fs::write(path, text).expect("synthetic file");
+        }
+
+        fn read(&self, tasks: &str) -> Protection {
+            let index = Connection::open_in_memory().expect("memory index");
+            read_protection(&self.0, &index, || Some(tasks.to_owned()))
+        }
+    }
+
+    impl Drop for Vault {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn drill(status: &str, synthetic: bool, finished: &str) -> String {
+        format!(
+            r#"{{"schema": 1, "status": "{status}", "finished_at_utc": "{finished}",
+  "fixture": {{"synthetic": {synthetic}, "temporary": true, "bounded": true, "real_backup": {real}}},
+  "evidence": {{"synthetic": {synthetic}, "persisted": true, "run_id": "a1",
+    "backup_manifest": {{"status": "unlinked"}}}}}}"#,
+            real = !synthetic
+        )
+    }
+
+    fn ago(days: i64) -> String {
+        Connection::open_in_memory()
+            .and_then(|index| {
+                index.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', ?1)",
+                    [format!("{:+} days", -days)],
+                    |row| row.get(0),
+                )
+            })
+            .expect("synthetic time")
+    }
+
+    #[test]
+    fn a_drill_counts_only_when_real_passed_and_recent() {
+        let vault = Vault::new("drill");
+        assert_eq!(vault.read("").drill, Drill::Missing);
+
+        for (status, synthetic, days, expected) in [
+            ("passed", false, 1, Drill::Current),
+            ("passed", false, 91, Drill::Stale),
+            ("passed", false, -1, Drill::Failed),
+            ("failed", false, 1, Drill::Failed),
+            ("passed", true, 1, Drill::Inconclusive),
+            ("running", false, 1, Drill::Inconclusive),
+        ] {
+            vault.write(
+                "reports/restore-drills/restore-drill-a.json",
+                &drill(status, synthetic, &ago(days)),
+            );
+            assert_eq!(
+                vault.read("").drill,
+                expected,
+                "{status} {synthetic} {days}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_or_hostile_record_is_never_current() {
+        let vault = Vault::new("hostile");
+        let deep = format!("{{\"a\": {}{}}}", "[".repeat(100_000), "]".repeat(100_000));
+        for text in [
+            "{",
+            "status: passed",
+            "{a: &x [1], b: *x}",
+            deep.as_str(),
+            r#"{"schema": 1, "status": "passed"}"#,
+        ] {
+            vault.write("reports/restore-drills/restore-drill-a.json", text);
+            let protection = vault.read("");
+            assert_eq!(protection.drill, Drill::Unreadable);
+            assert!(protection.partial());
+        }
+    }
+
+    #[test]
+    fn a_replica_shows_what_its_manifest_says_without_claiming_it_was_checked() {
+        let vault = Vault::new("replica");
+        assert_eq!(vault.read("").replica, Replica::NotConfigured);
+
+        vault.write("config/config.yaml", "replica: {destination: copy}");
+        let destination = display(&vault.0.join("copy"));
+        assert_eq!(
+            vault.read("").replica,
+            Replica::Unavailable(destination.clone())
+        );
+
+        vault.write(
+            "copy/.localvault_replica_manifest.json",
+            r#"{"schema": 2, "status": "completed",
+  "operation": {"completed_at": "2026-01-02T03:04:05+00:00"}, "items": [{"path": "a & b.txt"}]}"#,
+        );
+        assert_eq!(
+            vault.read("").replica,
+            Replica::Recorded {
+                destination,
+                situation: "Concluída",
+                date: Some("2026-01-02".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_network_replica_is_not_contacted_and_a_bad_configuration_is_reported() {
+        let vault = Vault::new("network");
+        vault.write(
+            "config/config.yaml",
+            r"replica: {destination: '\\server\share'}",
+        );
+        assert!(matches!(vault.read("").replica, Replica::NotChecked(_)));
+
+        vault.write("config/config.yaml", "replica: [");
+        let protection = vault.read("");
+        assert_eq!(protection.replica, Replica::Unreadable);
+        assert_eq!(protection.scheduler, Scheduler::NotChecked);
+    }
+
+    #[test]
+    fn the_daily_task_is_found_by_its_exact_name() {
+        let vault = Vault::new("tasks");
+        vault.write("config/config.yaml", "automation: {task_prefix: Meu}");
+        let name = "Meu Daily Backup".to_owned();
+        let list = |line: &str| format!("\"\\Outra\",\"N/A\",\"Ready\"\r\n{line}\r\n");
+
+        for (line, expected) in [
+            (
+                r#""\Meu Daily Backup","25/12/2026 02:00:00","Pronto""#,
+                Scheduler::Registered(name.clone()),
+            ),
+            (
+                r#""\pasta\meu daily backup","N/A","Desativado""#,
+                Scheduler::Disabled(name.clone()),
+            ),
+            (
+                r#""\Meu Daily Backup 2","N/A","Ready""#,
+                Scheduler::NotRegistered(name.clone()),
+            ),
+        ] {
+            assert_eq!(vault.read(&list(line)).scheduler, expected);
+        }
+    }
+
+    #[test]
+    fn a_task_list_that_cannot_be_read_is_not_reported_as_missing_task() {
+        let vault = Vault::new("no-tasks");
+        let index = Connection::open_in_memory().expect("memory index");
+
+        let protection = read_protection(&vault.0, &index, || None);
+
+        assert_eq!(protection.scheduler, Scheduler::Failed);
+        assert!(protection.partial());
+    }
+}

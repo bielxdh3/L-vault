@@ -7,6 +7,7 @@ use eframe::egui::{self, WidgetInfo, accesskit::Role};
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
 use crate::health::{HealthData, read_health};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
+use crate::protection::Replica;
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
 use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TASK_LIMIT, read_settings};
 use crate::timeline::{
@@ -17,6 +18,8 @@ const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
+// A record that stays unreadable must not keep the whole vault being read.
+const PARTIAL_RETRIES: u8 = 3;
 // How often the screens that show runs look for changes, whoever started them.
 const FOLLOW_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -119,6 +122,7 @@ pub struct DesktopApp {
     health_read: Reader<HealthData>,
     // As `history_failed`, for the health and settings screens.
     health_failed: bool,
+    health_retries: u8,
     settings_failed: bool,
     // Shared by backups and reports. `None` with no read pending means it could not be read.
     history: Option<HistoryData>,
@@ -168,6 +172,7 @@ impl Default for DesktopApp {
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
             health_failed: false,
+            health_retries: 0,
             settings_failed: false,
             history: None,
             history_read: Reader::new("lvault-history-read"),
@@ -707,6 +712,7 @@ impl DesktopApp {
         self.settings = None;
         self.history_failed = false;
         self.health_failed = false;
+        self.health_retries = 0;
         self.settings_failed = false;
         self.timeline = None;
         self.timeline_invalidated = true;
@@ -736,7 +742,14 @@ impl DesktopApp {
             self.dashboard = result.map_or(DashboardState::Unavailable, DashboardState::Loaded);
         }
         if let Some(result) = self.health_read.poll(context) {
-            self.health_failed = result.is_err();
+            let partial = matches!(&result, Ok(health) if health.protection.partial());
+            self.health_failed =
+                result.is_err() || (partial && self.health_retries < PARTIAL_RETRIES);
+            self.health_retries = if partial {
+                self.health_retries.saturating_add(1)
+            } else {
+                0
+            };
             self.health = result.ok();
         }
         if let Some(result) = self.history_read.poll(context) {
@@ -786,6 +799,12 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Health;
+            // A backup, drill or task may have changed since it was read; it stays on screen.
+            if let Some(root) = self.dashboard_root.clone()
+                && !self.health_read.pending()
+            {
+                self.health_read.start(move || read_health(&root));
+            }
         }
 
         if ui
@@ -989,7 +1008,7 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // Replica, restore drill, scheduler and clone are not read yet, so never say "healthy".
+            // Replica content and the clone are not checked, so never say "healthy".
             if pending == 0 {
                 heading(ui, "Avaliação parcial: verificações em dia");
             } else {
@@ -1085,12 +1104,53 @@ fn render_health(ui: &mut egui::Ui, health: &HealthData) {
             }
 
             ui.add_space(20.0);
+            heading(ui, "Réplica de arquivos");
+            ui.add_space(8.0);
+            render_replica(ui, &health.protection.replica);
+
+            ui.add_space(20.0);
             heading(ui, "Ainda não avaliado nesta versão");
             ui.add_space(8.0);
             // Focusable, or the keyboard never scrolls down to what is missing from the screen.
-            let missing = "Réplica, ensaio de restauração, agendador do Windows e clone de dados.";
+            let missing = "Conferência dos arquivos da réplica e clone de dados.";
             focusable_row(ui, missing, missing, |_| {});
         });
+}
+
+fn render_replica(ui: &mut egui::Ui, replica: &Replica) {
+    let (value, note) = match replica {
+        Replica::NotConfigured => (
+            "Não configurada".to_owned(),
+            "Nenhum destino de réplica de arquivos foi configurado.".to_owned(),
+        ),
+        Replica::NotChecked(destination) => (
+            destination.clone(),
+            "Não verificada: rede, atalho ou sem acesso".to_owned(),
+        ),
+        Replica::Unavailable(destination) => (
+            destination.clone(),
+            "Destino configurado, manifesto indisponível".to_owned(),
+        ),
+        Replica::Recorded {
+            destination,
+            situation,
+            date,
+        } => (
+            destination.clone(),
+            format!(
+                "Registrada como: {situation}, {}. Os arquivos não são conferidos nesta tela.",
+                date.as_ref().map_or_else(
+                    || "sem data legível".to_owned(),
+                    |date| format!("em {date} (UTC ou fuso registrado)")
+                )
+            ),
+        ),
+        Replica::Unreadable => (
+            "Indisponível".to_owned(),
+            "Não foi possível ler a configuração ou o manifesto".to_owned(),
+        ),
+    };
+    setting_row(ui, "réplica", "Situação da réplica", &value, &note);
 }
 
 // A named value; what does not fit a row is offered in full below it.
@@ -1977,6 +2037,17 @@ mod tests {
                 files: 4,
                 bytes: 2_097_152,
             }],
+            protection: crate::protection::Protection {
+                drill: crate::protection::Drill::Current,
+                replica: Replica::Recorded {
+                    destination: r"E:\Replica".to_owned(),
+                    situation: "Concluída",
+                    date: Some("2026-01-02".to_owned()),
+                },
+                scheduler: crate::protection::Scheduler::Registered(
+                    "LocalVault Daily Backup".to_owned(),
+                ),
+            },
             ..HealthData::default()
         }
     }
@@ -2036,8 +2107,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Six navigation buttons, the open action, six checks, four indicators and one run.
-        for _ in 0..18 {
+        // Six navigation buttons, the open action, eight checks, four indicators and one run.
+        for _ in 0..20 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2060,15 +2131,15 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Past the last run, which the test above reaches, and the one indexed origin.
-        for _ in 0..20 {
+        // Past the last run, which the test above reaches, the one indexed origin and the replica.
+        for _ in 0..23 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
 
         let note = harness.get_by_role_and_label(
             Role::Label,
-            "Réplica, ensaio de restauração, agendador do Windows e clone de dados.",
+            "Conferência dos arquivos da réplica e clone de dados.",
         );
         assert!(note.is_focused(), "the note should be reachable by Tab");
         assert!(
@@ -2076,6 +2147,69 @@ mod tests {
             "the focused note should be scrolled into view: {:?}",
             note.rect()
         );
+    }
+
+    #[test]
+    fn health_screen_speaks_drill_task_and_replica_without_claiming_a_checked_copy() {
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
+
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Ensaio de restauração: OK. Ensaio com o cofre aprovado nos últimos 90 dias",
+        );
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Agendador do Windows: OK. “LocalVault Daily Backup” registrada no Windows",
+        );
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Situação da réplica: E:\\Replica. Registrada como: Concluída, em 2026-01-02 (UTC ou fuso registrado). Os arquivos não são conferidos nesta tela.",
+        );
+    }
+
+    #[test]
+    fn opening_health_reads_it_again() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "health-reopen");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        app.health = Some(synthetic_health());
+        let mut harness = harness_for(app);
+        assert!(!harness.state().health_read.pending());
+
+        press(&mut harness, "Saúde");
+
+        // The read started, or has already answered for a folder that has no index.
+        assert!(
+            harness.state().health_read.pending() || harness.state().health_failed,
+            "opening Saúde should read it again"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn health_protection_has_a_1280_pixel_render_and_one_at_the_minimum_window() {
+        for (width, height) in [(1280.0, 800.0), (900.0, 620.0)] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(width, height))
+                .with_theme(egui::Theme::Dark)
+                .build_ui_state(
+                    |ui, app: &mut DesktopApp| {
+                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                    },
+                    health_app(),
+                );
+            // To the end of the list, where the replica and what is not evaluated are.
+            for _ in 0..23 {
+                harness.key_press(egui::Key::Tab);
+                harness.run();
+            }
+
+            let image = harness.render().expect("render the protection rows");
+            assert_eq!(image.dimensions(), (width as u32, height as u32));
+            let name = format!("health-protection-dark-{width}x{height}.png");
+            if let Some(path) = evidence_path(&name) {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
     }
 
     #[test]

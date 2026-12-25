@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::dashboard::{DashboardError, ManagedRoots, open_index, read_file_sizes};
+use crate::protection::{Drill, Protection, Scheduler, read_protection, windows_tasks};
 use crate::runner::is_fresh;
 
 const FRESHNESS_DAYS: f64 = 30.0;
@@ -85,6 +86,7 @@ pub struct HealthData {
     pub stale_runs: u64,
     pub runs: Vec<Run>,
     pub sources: Vec<SourceTotal>,
+    pub protection: Protection,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,6 +119,21 @@ impl HealthData {
                 self.unchecked_files
             ));
         }
+        let (task_ok, task) = match &self.protection.scheduler {
+            Scheduler::Registered(name) => (true, format!("“{name}” registrada no Windows")),
+            Scheduler::Disabled(name) => (false, format!("“{name}” está desativada no Windows")),
+            Scheduler::NotRegistered(name) => {
+                (false, format!("“{name}” não está registrada no Windows"))
+            }
+            Scheduler::Failed => (
+                false,
+                "Não foi possível ler as tarefas do Windows".to_owned(),
+            ),
+            Scheduler::NotChecked => (
+                false,
+                "Não verificada: configuração ilegível ou prefixo fora do padrão".to_owned(),
+            ),
+        };
         vec![
             check("Espaço livre", space_ok, space),
             check(
@@ -154,6 +171,12 @@ impl HealthData {
                 }
                 .to_owned(),
             ),
+            check(
+                "Ensaio de restauração",
+                self.protection.drill == Drill::Current,
+                self.protection.drill.describe().to_owned(),
+            ),
+            check("Agendador do Windows", task_ok, task),
         ]
     }
 }
@@ -197,7 +220,9 @@ pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
         ..HealthData::default()
     };
     health.lock = lock_state(&root);
+    // The index is only asked for the current time from here on.
     drop(snapshot);
+    health.protection = read_protection(&root, &connection, windows_tasks);
 
     for (path, size) in file_sizes {
         health.indexed_files += 1;
