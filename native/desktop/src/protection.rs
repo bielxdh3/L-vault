@@ -9,15 +9,20 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
 use crate::settings::{FolderState, VaultFile, display, source_state, text_or, value, vault_text};
+use crate::yaml;
 
 const DRILL_DAYS: f64 = 90.0;
 const POINTER: &str = ".localvault_replica_manifest.json";
 /// The pointer lists up to 10,000 files.
 const POINTER_LIMIT: u64 = 16 * 1_048_576;
-const NESTING_LIMIT: usize = 32;
+// As long as the web page is willing to count a replica as current.
+const REPLICA_DAYS: f64 = 30.0;
+// A task list that takes longer is a failed lookup.
+#[cfg(windows)]
+const TASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Drill {
@@ -60,6 +65,8 @@ pub enum Replica {
         situation: &'static str,
         /// `YYYY-MM-DD`, only when the manifest has a readable date and time zone.
         date: Option<String>,
+        /// A completed copy, dated within the last 30 days.
+        current: bool,
     },
     /// The vault configuration or the manifest could not be read.
     Unreadable,
@@ -123,7 +130,7 @@ fn read_config(root: &Path) -> Option<Yaml> {
         VaultFile::Absent => String::new(),
         VaultFile::Refused => return None,
     };
-    let mut documents = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let mut documents = yaml::load(text.trim_start_matches('\u{feff}'))?;
     match documents.as_slice() {
         [] | [Yaml::Null] => Some(Yaml::Hash(Default::default())),
         [Yaml::Hash(_)] => documents.pop(),
@@ -131,37 +138,12 @@ fn read_config(root: &Path) -> Option<Yaml> {
     }
 }
 
-// The JSON the product writes, read by the YAML parser. Deep nesting and YAML anchors, which the
-// product never writes and which could exhaust the parser, are refused first.
+// The JSON the product writes, read by the same guarded loader as YAML.
 fn json(text: &str) -> Option<Yaml> {
     if !text.trim_start().starts_with('{') {
         return None;
     }
-    let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
-    for character in text.chars() {
-        if quoted {
-            match character {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => quoted = false,
-                _ => {}
-            }
-            continue;
-        }
-        match character {
-            '"' => quoted = true,
-            '{' | '[' => {
-                depth += 1;
-                if depth > NESTING_LIMIT {
-                    return None;
-                }
-            }
-            '}' | ']' => depth = depth.saturating_sub(1),
-            '&' | '*' | '!' | '\'' | '#' => return None,
-            _ => {}
-        }
-    }
-    let mut documents = YamlLoader::load_from_str(text).ok()?;
+    let mut documents = yaml::load(text)?;
     match documents.as_slice() {
         [Yaml::Hash(_)] => documents.pop(),
         _ => None,
@@ -330,6 +312,10 @@ fn read_replica(root: &Path, config: &Yaml, home: Option<&Path>, index: &Connect
             .as_str()
             .or_else(|| manifest["timestamp"].as_str())
     };
+    let current = situation == "Concluída"
+        && finished
+            .and_then(|finished| age_days(index, finished))
+            .is_some_and(|age| (0.0..=REPLICA_DAYS).contains(&age));
     let date = finished
         .filter(|finished| age_days(index, finished).is_some())
         .and_then(|finished| finished.get(..10))
@@ -338,6 +324,7 @@ fn read_replica(root: &Path, config: &Yaml, home: Option<&Path>, index: &Connect
         destination: shown,
         situation,
         date,
+        current,
     }
 }
 
@@ -380,17 +367,53 @@ pub(crate) fn windows_tasks() -> Option<String> {
     if !system.is_absolute() {
         return None;
     }
-    let output = std::process::Command::new(system.join("schtasks.exe"))
+    let mut command = std::process::Command::new(system.join("schtasks.exe"));
+    command
         .args(["/query", "/fo", "CSV", "/nh"])
         .current_dir(&system)
-        .stdin(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .creation_flags(CREATE_NO_WINDOW);
+    output_within(&mut command, TASK_DEADLINE)
+        .map(|output| String::from_utf8_lossy(&output).into_owned())
+}
+
+// What the program printed, if it ended well in time. One that does not is killed.
+#[cfg(windows)]
+fn output_within(
+    command: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + limit;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    let mut stdout = child.stdout.take()?;
+    // Read aside, so a full pipe cannot stop the program nor the reading outlast the deadline.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = stdout.read_to_end(&mut bytes).is_ok();
+        let _ = sender.send(read.then_some(bytes));
+    });
+    let output = receiver.recv_timeout(limit).ok().flatten();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return output.filter(|_| status.success()),
+            Ok(None) if output.is_some() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -519,8 +542,42 @@ mod tests {
                 destination,
                 situation: "Concluída",
                 date: Some("2026-01-02".to_owned()),
+                current: false,
             }
         );
+
+        vault.write(
+            "copy/.localvault_replica_manifest.json",
+            &format!(
+                r#"{{"schema": 2, "status": "completed", "operation": {{"completed_at": "{}"}}}}"#,
+                ago(1)
+            ),
+        );
+        assert!(matches!(
+            vault.read("").replica,
+            Replica::Recorded { current: true, .. }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_task_tool_that_does_not_answer_is_killed_and_counts_as_failed() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let system =
+            PathBuf::from(std::env::var_os("SystemRoot").expect("Windows folder")).join("System32");
+        let mut silent = Command::new(system.join("ping.exe"));
+        silent.args(["-n", "30", "127.0.0.1"]);
+        let started = Instant::now();
+
+        assert_eq!(output_within(&mut silent, Duration::from_millis(500)), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let mut quick = Command::new(system.join("cmd.exe"));
+        quick.args(["/C", "echo ok"]);
+        let output = output_within(&mut quick, Duration::from_secs(20)).expect("an answer");
+        assert!(output.starts_with(b"ok"));
     }
 
     #[test]

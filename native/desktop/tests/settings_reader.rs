@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lvault_desktop::dashboard::DashboardError;
-use lvault_desktop::settings::{FolderState, read_settings};
+use lvault_desktop::settings::{FolderState, SOURCE_LIMIT, read_settings};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -170,6 +170,39 @@ fn links_are_never_followed() {
     assert_eq!(settings.password_configured, None);
     assert!(settings.config.is_none());
     assert_eq!(settings.inbox.state, FolderState::NotChecked);
+}
+
+#[test]
+fn only_the_first_takeout_sources_are_looked_up() {
+    let root = TestRoot::new();
+    let sources: Vec<_> = (0..5000).map(|index| format!("s{index}")).collect();
+    root.write(
+        "config/config.yaml",
+        &format!(
+            "source_sync: {{google_takeout_sources: [{}]}}",
+            sources.join(", ")
+        ),
+    );
+
+    let config = read_settings(root.path())
+        .expect("read settings")
+        .config
+        .expect("readable configuration");
+
+    assert_eq!(config.sources.len(), SOURCE_LIMIT);
+    assert_eq!(config.more_sources, 5000 - SOURCE_LIMIT);
+}
+
+#[test]
+fn files_built_to_exhaust_the_parser_are_refused() {
+    let root = TestRoot::new();
+    root.write("config/config.yaml", &"[".repeat(500_000));
+    root.write("config/auth.json", &"{\"a\":".repeat(100_000));
+
+    let settings = read_settings(root.path()).expect("read settings");
+
+    assert!(settings.config.is_none());
+    assert_eq!(settings.password_configured, Some(false));
 }
 
 #[test]

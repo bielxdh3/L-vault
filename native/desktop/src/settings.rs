@@ -7,13 +7,16 @@ use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
 use crate::dashboard::DashboardError;
+use crate::yaml;
 
 const FILE_LIMIT: u64 = 1_048_576;
 /// As the web page, which lists the first enabled tasks only.
 pub const TASK_LIMIT: usize = 8;
+/// Only the first sources are looked up: each one costs filesystem calls and a row on screen.
+pub const SOURCE_LIMIT: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FolderState {
@@ -44,6 +47,8 @@ pub struct ConfigData {
     pub allow_lan: bool,
     pub gmail_api_enabled: bool,
     pub sources: Vec<Folder>,
+    /// Configured sources beyond `SOURCE_LIMIT`.
+    pub more_sources: usize,
     /// Enabled tasks, in the order the command line lists them.
     pub tasks: Vec<Task>,
 }
@@ -123,7 +128,7 @@ pub(crate) fn vault_text(root: &Path, parts: &[&str]) -> VaultFile {
 
 // Only whether the four fields are there; the values are dropped with the document.
 fn is_password_record(text: &str) -> bool {
-    let Ok(documents) = YamlLoader::load_from_str(text) else {
+    let Some(documents) = yaml::load(text) else {
         return false;
     };
     documents.first().is_some_and(|record| {
@@ -170,7 +175,7 @@ fn flag_or(mapping: Option<&Yaml>, key: &str, default: bool) -> Option<bool> {
 }
 
 fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
-    let documents = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let documents = yaml::load(text.trim_start_matches('\u{feff}'))?;
     let config = match documents.as_slice() {
         [] | [Yaml::Null] => None,
         [config @ Yaml::Hash(_)] => Some(config),
@@ -195,8 +200,10 @@ fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
         tls_enabled: flag_or(viewer, "tls_enabled", false)?,
         allow_lan: flag_or(viewer, "allow_lan", false)?,
         gmail_api_enabled: flag_or(value(config, "gmail")?, "api_enabled", false)?,
+        more_sources: sources.len().saturating_sub(SOURCE_LIMIT),
         sources: sources
             .into_iter()
+            .take(SOURCE_LIMIT)
             .map(|path| Folder {
                 state: source_state(&path, home),
                 path,

@@ -1,46 +1,72 @@
 //! Tells which version of a vault a read saw, so that whatever changed it afterwards is noticed.
 
+use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use rusqlite::Connection;
-
-use crate::dashboard::open_index;
-
-/// The connection asked, the commits it has seen from others, and the backup lock.
-pub(crate) type Version = (u64, i64, Option<SystemTime>);
+/// A digest of what changes on disk when the vault does.
+pub(crate) type Version = u64;
 
 // The longest wait between tries of a read that keeps failing.
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+// The database header, whose change counter moves on every commit outside WAL mode.
+const DATABASE_HEADER: usize = 100;
+// A WAL starts with its salts, renewed each time it starts over.
+const WAL_HEADER: usize = 32;
+// The first copy of the WAL index header in `-shm`, which counts every commit in WAL mode.
+const INDEX_HEADER: usize = 48;
 
-static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(0);
-
-/// Holds one read-only connection: SQLite's `data_version` only compares on the same one. It is
-/// shared by the background reads and only ever asked from them, never from the screen's thread.
+/// Looks at the index files without keeping any of them open, so the database can be replaced.
+/// No SQLite connection is used: `data_version` only compares on one held open.
+///
+/// Closing a file here would drop this process's SQLite locks on it under POSIX rules; Windows,
+/// where the app runs, ties locks to the handle that took them.
 #[derive(Clone, Default)]
-pub(crate) struct Watch(Arc<Mutex<Held>>);
-
-#[derive(Default)]
-struct Held(Option<(PathBuf, u64, Connection)>);
-
-impl Watch {
-    /// `None` while the index cannot be asked, as when a commit holds it.
-    pub(crate) fn version(&self, root: &Path) -> Option<Version> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .version(root)
-    }
-
+pub(crate) struct Watch {
     // Lets a test stand in for a slow disk.
     #[cfg(test)]
+    gate: Arc<Mutex<()>>,
+}
+
+impl Watch {
+    /// An index that is missing, or leads out of the vault, is a version of its own: what was read
+    /// from it before is then read again, and the screen says it could not be. Only reads, so it
+    /// works on a read-only vault; it is only ever called away from the screen's thread.
+    pub(crate) fn version(&self, root: &Path) -> Version {
+        #[cfg(test)]
+        let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut digest = DefaultHasher::new();
+        if let Some(database) = index_inside(root) {
+            look(&database, DATABASE_HEADER).hash(&mut digest);
+            // An absent WAL and an empty one hold the same: no commits. A reader can create
+            // either, and the `-shm` beside it, so they only count once the WAL has something.
+            let wal = look(&beside(&database, "-wal"), WAL_HEADER).filter(|wal| wal.0 > 0);
+            if wal.is_some() {
+                wal.hash(&mut digest);
+                // Its size and times also move when a reader only rebuilds it: just the header.
+                look(&beside(&database, "-shm"), INDEX_HEADER)
+                    .map(|shm| shm.2)
+                    .hash(&mut digest);
+            }
+        }
+        fs::metadata(root.join("logs/localvault_backup.lock"))
+            .and_then(|lock| lock.modified())
+            .ok()
+            .hash(&mut digest);
+        digest.finish()
+    }
+
+    #[cfg(test)]
     pub(crate) fn stall(&self, time: Duration) -> std::thread::JoinHandle<()> {
-        let watch = self.0.clone();
+        let gate = self.gate.clone();
         let (held, holding) = std::sync::mpsc::channel();
         let stalled = std::thread::spawn(move || {
-            let _guard = watch.lock().unwrap_or_else(PoisonError::into_inner);
+            let _guard = gate.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = held.send(());
             std::thread::sleep(time);
         });
@@ -49,24 +75,30 @@ impl Watch {
     }
 }
 
-impl Held {
-    fn version(&mut self, root: &Path) -> Option<Version> {
-        if self.0.as_ref().is_none_or(|(held, ..)| held != root) {
-            let (_, _, connection) = open_index(root).ok()?;
-            // A writer is not waited for: the next look asks again.
-            connection.busy_timeout(Duration::ZERO).ok()?;
-            let id = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
-            self.0 = Some((root.to_owned(), id, connection));
-        }
-        let (_, id, connection) = self.0.as_ref()?;
-        let commits = connection
-            .query_row("PRAGMA data_version", [], |row| row.get(0))
-            .ok()?;
-        let lock = std::fs::metadata(root.join("logs/localvault_backup.lock"))
-            .and_then(|lock| lock.modified())
-            .ok();
-        Some((*id, commits, lock))
+// The database, when it is where its name says once every link is followed.
+fn index_inside(root: &Path) -> Option<PathBuf> {
+    let root = fs::canonicalize(root).ok()?;
+    let database = fs::canonicalize(root.join("db/localvault.sqlite")).ok()?;
+    database.starts_with(&root).then_some(database)
+}
+
+fn beside(database: &Path, suffix: &str) -> PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+// Size, write time and first bytes of a plain file, which is closed again before returning.
+fn look(path: &Path, header: usize) -> Option<(u64, Option<SystemTime>, Vec<u8>)> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
     }
+    let mut file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let mut bytes = Vec::with_capacity(header);
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.take(header as u64).read_to_end(&mut bytes).ok()?;
+    Some((metadata.len(), metadata.modified().ok(), bytes))
 }
 
 /// What a screen shows, or has asked for, by the version it was read at.
@@ -92,7 +124,7 @@ impl Stamp {
         self.asked = asked.clone();
         let (watch, root) = (watch.clone(), root.to_owned());
         Box::new(move || {
-            let _ = asked.set(watch.version(&root));
+            let _ = asked.set(Some(watch.version(&root)));
             read(&root)
         })
     }
@@ -130,12 +162,14 @@ impl Stamp {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::Connection;
+
     use super::*;
 
     #[test]
     fn a_failed_read_is_due_again_though_the_version_is_the_one_shown() {
-        let before = Some((0, 1, None));
-        let during = Some((0, 2, None));
+        let before = Some(1);
+        let during = Some(2);
         let mut stamp = Stamp::default();
         let read = |stamp: &mut Stamp, version, succeeded| {
             stamp.asked = Arc::new(OnceLock::from(version));
@@ -167,32 +201,113 @@ mod tests {
         assert!(!stamp.outdated(before));
     }
 
-    #[test]
-    fn a_commit_by_another_connection_outdates_what_was_read_before_it() {
-        for journal in ["DELETE", "WAL"] {
-            let root =
-                std::env::temp_dir().join(format!("lvault-watch-{journal}-{}", std::process::id()));
-            std::fs::create_dir_all(root.join("db")).expect("create disposable test root");
-            let writer = Connection::open(root.join("db/localvault.sqlite"))
-                .expect("create synthetic index");
-            writer
-                .execute_batch(&format!(
-                    "PRAGMA journal_mode={journal}; CREATE TABLE runs (id INTEGER);"
-                ))
-                .expect("create synthetic schema");
-            let watch = Watch::default();
-            let mut stamp = Stamp::default();
-            stamp.before(&watch, &root, |_| ())();
-            stamp.finish(true);
-            assert!(!stamp.outdated(watch.version(&root)), "{journal}");
+    fn test_index(name: &str, journal: &str) -> (PathBuf, Connection) {
+        let root = std::env::temp_dir().join(format!("lvault-watch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("db")).expect("create disposable test root");
+        let writer =
+            Connection::open(root.join("db/localvault.sqlite")).expect("create synthetic index");
+        writer
+            .execute_batch(&format!(
+                "PRAGMA journal_mode={journal}; CREATE TABLE runs (id INTEGER);"
+            ))
+            .expect("create synthetic schema");
+        (root, writer)
+    }
 
+    // As the app's own reads: a read-only connection, closed again.
+    fn read(root: &Path) {
+        let (_, _, connection) = crate::dashboard::open_index(root).expect("open the index");
+        connection
+            .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get::<_, i64>(0))
+            .expect("read the index");
+    }
+
+    fn assert_each_commit_is_seen(root: &Path, writer: &Connection, context: &str) {
+        let watch = Watch::default();
+        let mut stamp = Stamp::default();
+        // Several in a row: the later ones may move neither the size nor the write time.
+        for commit in 0..5 {
+            stamp.before(&watch, root, read)();
+            stamp.finish(true);
+            read(root);
+            assert!(
+                !stamp.outdated(Some(watch.version(root))),
+                "{context}: reading alone changed the version before commit {commit}"
+            );
             writer
                 .execute_batch("INSERT INTO runs VALUES (1);")
                 .expect("commit");
-            assert!(stamp.outdated(watch.version(&root)), "{journal}");
+            assert!(
+                stamp.outdated(Some(watch.version(root))),
+                "{context}: commit {commit} was not seen"
+            );
+        }
+    }
 
-            drop((writer, watch));
+    #[test]
+    fn a_commit_by_another_connection_changes_the_version() {
+        for journal in ["DELETE", "WAL"] {
+            let (root, writer) = test_index(journal, journal);
+            assert_each_commit_is_seen(&root, &writer, journal);
+            drop(writer);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn a_commit_is_seen_after_the_wal_starts_over() {
+        let (root, writer) = test_index("restart", "WAL");
+        for id in 0..50 {
+            writer
+                .execute("INSERT INTO runs VALUES (?1)", [id])
+                .expect("grow the WAL");
+        }
+        writer
+            .query_row("PRAGMA wal_checkpoint(RESTART)", [], |_| Ok(()))
+            .expect("start the WAL over");
+        assert_each_commit_is_seen(&root, &writer, "restarted WAL");
+        drop(writer);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_commit_by_a_writer_that_already_left_is_seen() {
+        for journal in ["DELETE", "WAL"] {
+            let (root, writer) = test_index(&format!("left-{journal}"), journal);
+            drop(writer);
+            let watch = Watch::default();
+            let mut stamp = Stamp::default();
+            stamp.before(&watch, &root, read)();
+            stamp.finish(true);
+
+            Connection::open(root.join("db/localvault.sqlite"))
+                .expect("open the index again")
+                .execute_batch("INSERT INTO runs VALUES (1);")
+                .expect("commit");
+
+            assert!(stamp.outdated(Some(watch.version(&root))), "{journal}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn looking_keeps_no_file_open_so_the_database_can_be_replaced() {
+        let (root, writer) = test_index("replace", "DELETE");
+        drop(writer);
+        let database = root.join("db/localvault.sqlite");
+        let watch = Watch::default();
+        let before = watch.version(&root);
+        read(&root);
+        let replacement = root.join("db/replacement.sqlite");
+        Connection::open(&replacement)
+            .expect("create the replacement")
+            .execute_batch("CREATE TABLE runs (id INTEGER); CREATE TABLE more (id INTEGER);")
+            .expect("fill the replacement");
+
+        std::fs::rename(&replacement, &database).expect("replace the database");
+
+        assert_ne!(watch.version(&root), before);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

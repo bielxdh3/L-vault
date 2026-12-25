@@ -211,6 +211,9 @@ jobs:
           for size in 1280x800 900x620; do
             test -f "$RUNNER_TEMP/screens/health-protection-dark-$size.png" || { echo "Missing render: protection $size" >&2; exit 1; }
           done
+          for render in settings-dark-900x620 settings-light-1280x800 settings-light-900x620 health-sources-dark-1280x800 health-sources-dark-900x620; do
+            test -f "$RUNNER_TEMP/screens/$render.png" || { echo "Missing render: $render" >&2; exit 1; }
+          done
           for state in idle confirm running failed; do
             for size in 1280x800 900x620; do
               for screen in backup backups; do

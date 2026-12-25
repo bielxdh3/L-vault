@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
-use crate::health::{HealthData, read_health};
+use crate::health::{HealthData, read_health_with};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
-use crate::protection::Replica;
+use crate::protection::{Replica, windows_tasks};
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
 use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TASK_LIMIT, read_settings};
 use crate::timeline::{
@@ -135,6 +135,10 @@ pub struct DesktopApp {
     dashboard_read: Reader<DashboardData>,
     health_read: Reader<HealthData>,
     health_retries: u8,
+    // The Windows task list, asked once each time Saúde is opened or refreshed. The tests replace
+    // the question.
+    tasks: Arc<OnceLock<Option<String>>>,
+    query_tasks: fn() -> Option<String>,
     // As `history_failed`, for the settings screen.
     settings_failed: bool,
     // What is on screen includes something the latest read could not bring.
@@ -207,6 +211,8 @@ impl Default for DesktopApp {
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
             health_retries: 0,
+            tasks: Arc::default(),
+            query_tasks: windows_tasks,
             settings_failed: false,
             settings_old: false,
             history: None,
@@ -791,7 +797,7 @@ impl DesktopApp {
     fn start_probe(&mut self, root: PathBuf) {
         let watch = self.watch.clone();
         self.probe
-            .start(move || Ok((backup_running(&root), watch.version(&root))));
+            .start(move || Ok((backup_running(&root), Some(watch.version(&root)))));
     }
 
     fn choose_root(&mut self, parent: &eframe::Frame) {
@@ -811,7 +817,17 @@ impl DesktopApp {
     }
 
     fn load_root(&mut self, root: PathBuf) {
-        self.load_root_with(root, read_dashboard, read_health);
+        self.tasks = Arc::default();
+        let health = self.health_reader();
+        self.load_root_with(root, read_dashboard, health);
+    }
+
+    // The health read, sharing the task list asked for last.
+    fn health_reader(
+        &self,
+    ) -> impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static {
+        let (tasks, query) = (self.tasks.clone(), self.query_tasks);
+        move |root: &Path| read_health_with(root, || tasks.get_or_init(query).clone())
     }
 
     // Everything asked about a vault is dropped here when another one is opened, so no background
@@ -825,10 +841,7 @@ impl DesktopApp {
         self.timeline_read = Reader::new(self.timeline_read.name);
         self.probe = Reader::new(self.probe.name);
         self.program_read = Reader::new(self.program_read.name);
-        // A read of the old vault may be stuck holding the watch, so the new one gets its own.
-        // Closing the old connection touches its disk: never on this thread.
-        let watch = std::mem::take(&mut self.watch);
-        let _ = std::thread::Builder::new().spawn(move || drop(watch));
+        self.watch = Watch::default();
         self.preparing = None;
         self.request = None;
         self.busy = false;
@@ -977,7 +990,8 @@ impl DesktopApp {
             self.dashboard_read.start(read);
         }
         if self.health_stamp.outdated(version) && !self.health_read.pending() {
-            let read = self.health_stamp.before(&self.watch, root, read_health);
+            let health = self.health_reader();
+            let read = self.health_stamp.before(&self.watch, root, health);
             self.health_read.start(read);
         }
         if self.settings_stamp.outdated(version) && !self.settings_read.pending() {
@@ -1026,10 +1040,10 @@ impl DesktopApp {
         {
             self.screen = Screen::Health;
             // A backup, drill or task may have changed since it was read; it stays on screen.
-            if let Some(root) = self.dashboard_root.clone()
-                && !self.health_read.pending()
-            {
-                let read = self.health_stamp.before(&self.watch, &root, read_health);
+            if let Some(root) = self.dashboard_root.clone() {
+                self.tasks = Arc::default();
+                let health = self.health_reader();
+                let read = self.health_stamp.before(&self.watch, &root, health);
                 self.health_read.start(read);
             }
         }
@@ -1077,6 +1091,13 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Settings;
+            // Its files are not part of the vault's version, so opening the screen reads them.
+            if let Some(root) = self.dashboard_root.clone() {
+                let read = self
+                    .settings_stamp
+                    .before(&self.watch, &root, read_settings);
+                self.settings_read.start(read);
+            }
         }
     }
 }
@@ -1369,6 +1390,7 @@ fn render_replica(ui: &mut egui::Ui, replica: &Replica) {
             destination,
             situation,
             date,
+            ..
         } => (
             destination.clone(),
             format!(
@@ -1498,6 +1520,12 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     for (index, folder) in config.sources.iter().enumerate() {
         let name = format!("Fonte {}", index + 1);
         folder_row(ui, &format!("fonte {}", index + 1), &name, folder);
+    }
+    if config.more_sources > 0 {
+        ui.label(format!(
+            "Mais {} fonte(s) não mostrada(s).",
+            config.more_sources
+        ));
     }
 
     ui.add_space(20.0);
@@ -2130,9 +2158,13 @@ mod tests {
         };
         let root = PathBuf::from("C:/synthetic-missing-vault");
         let mut app = DesktopApp::default();
-        app.load_root_with(root.clone(), dashboard_read(1, Some(held)), read_health);
+        app.load_root_with(
+            root.clone(),
+            dashboard_read(1, Some(held)),
+            crate::health::read_health,
+        );
         assert_eq!(starts.recv_timeout(Duration::from_secs(5)), Ok(1));
-        app.load_root_with(root, dashboard_read(2, None), read_health);
+        app.load_root_with(root, dashboard_read(2, None), crate::health::read_health);
         assert!(
             starts.recv_timeout(Duration::from_millis(200)).is_err(),
             "a second Dashboard read started while the first was running"
@@ -2278,6 +2310,7 @@ mod tests {
                     destination: r"E:\Replica".to_owned(),
                     situation: "Concluída",
                     date: Some("2026-01-02".to_owned()),
+                    current: true,
                 },
                 scheduler: crate::protection::Scheduler::Registered(
                     "LocalVault Daily Backup".to_owned(),
@@ -2342,8 +2375,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Six navigation buttons, the open action, eight checks, four indicators and one run.
-        for _ in 0..20 {
+        // Six navigation buttons, the open action, nine checks, four indicators and one run.
+        for _ in 0..21 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2367,7 +2400,7 @@ mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
         // Past the last run, which the test above reaches, the one indexed origin and the replica.
-        for _ in 0..23 {
+        for _ in 0..24 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2403,6 +2436,49 @@ mod tests {
     }
 
     #[test]
+    fn the_task_list_is_asked_only_when_health_is_opened_or_refreshed() {
+        static QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counted() -> Option<String> {
+            QUERIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(String::new())
+        }
+        let queries = || QUERIES.load(std::sync::atomic::Ordering::SeqCst);
+        let settled = |app: &DesktopApp| app.health.is_some() && !app.health_read.pending();
+
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "task-queries");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        app.query_tasks = counted;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, settled);
+        assert_eq!(queries(), 1);
+
+        index
+            .execute_batch(
+                "INSERT INTO backup_runs VALUES
+                     (1, 'photos', 'takeout', 'ok', '2026-01-03', '2026-01-03', 1, 0, 0, 9, NULL);",
+            )
+            .expect("record an external run");
+        follow_until(&mut harness, |app| {
+            app.health
+                .as_ref()
+                .is_some_and(|health| !health.runs.is_empty())
+        });
+        assert_eq!(queries(), 1, "a change in the vault must not ask again");
+
+        press(&mut harness, "Saúde");
+        step_until(&mut harness, settled);
+        assert_eq!(queries(), 2);
+
+        press(&mut harness, "Atualizar");
+        step_until(&mut harness, settled);
+        assert_eq!(queries(), 3);
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn opening_health_reads_it_again() {
         let (mut app, _, _) = vault_app(Screen::Dashboard, "health-reopen");
         let root = app.dashboard_root.clone().expect("synthetic root");
@@ -2433,7 +2509,7 @@ mod tests {
                     health_app(),
                 );
             // To the end of the list, where the replica and what is not evaluated are.
-            for _ in 0..23 {
+            for _ in 0..24 {
                 harness.key_press(egui::Key::Tab);
                 harness.run();
             }
@@ -3873,7 +3949,7 @@ mod tests {
                     .expect("record the run");
                 before
             },
-            read_health,
+            crate::health::read_health,
         );
         let mut harness = harness_for(app);
         step_until(&mut harness, |app| {
@@ -4168,8 +4244,9 @@ mod tests {
 
         std::fs::remove_file(&config).expect("remove the config");
         std::fs::create_dir(&config).expect("something that cannot be read as the file");
-        // Without an index there is no version to compare, so every look reads again.
-        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
+        // The config is not part of the version: opening the screen is what reads it again.
+        press(&mut harness, "Saúde");
+        press(&mut harness, "Configuração");
         step_until(&mut harness, DesktopApp::shows_an_old_read);
         harness.step();
 
@@ -4180,6 +4257,48 @@ mod tests {
         assert!(!harness.state().shows_an_old_read());
         assert!(harness.state().settings.is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn opening_settings_reads_the_files_again() {
+        let (app, _, _) = vault_app(Screen::Settings, "settings-reopen");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        std::fs::create_dir_all(root.join("config")).expect("synthetic config folder");
+        let config = root.join("config/config.yaml");
+        std::fs::write(&config, "viewer: {port: 9000}").expect("write synthetic config");
+        // An index, so that the version stays the same and nothing else asks for a read.
+        let index = synthetic_index(&root);
+        let mut app = app;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.settings.is_some()
+                && !app.settings_read.pending()
+        });
+        harness.step();
+
+        std::fs::write(&config, "viewer: {port: 9100}").expect("edit the config by hand");
+        press(&mut harness, "Saúde");
+        press(&mut harness, "Configuração");
+        step_until(&mut harness, |app| !app.settings_read.pending());
+        harness.step();
+
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Rede: 127.0.0.1:9100. Loopback local em HTTP por padrão.",
+        );
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sources_left_out_are_counted() {
+        let mut settings = synthetic_settings();
+        settings.config.as_mut().expect("config").more_sources = 4;
+        let harness = harness_for(settings_app(settings));
+
+        harness.get_by_label("Mais 4 fonte(s) não mostrada(s).");
     }
 
     #[test]
@@ -4274,6 +4393,49 @@ mod tests {
             drop(index);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn the_database_can_be_replaced_while_the_vault_is_open() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "replaced");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        drop(synthetic_index(&root));
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        let idle = |app: &DesktopApp| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.health.is_some()
+                && app.history.is_some()
+                && !app.probe.pending()
+                && !app.dashboard_read.pending()
+                && !app.health_read.pending()
+                && !app.history_read.pending()
+        };
+        step_until(&mut harness, idle);
+
+        // Another index, built elsewhere, takes the place of the open one.
+        let restored = root.join("restored");
+        let index = synthetic_index(&restored);
+        import_photo(&root, &index, "restored.jpg");
+        drop(index);
+        std::fs::rename(
+            restored.join("db/localvault.sqlite"),
+            root.join("db/localvault.sqlite"),
+        )
+        .expect("replace the database of an open vault");
+
+        follow_until(&mut harness, |app| {
+            matches!(&app.dashboard, DashboardState::Loaded(data)
+                if data.recent_files.iter().any(|file| file.name == "restored.jpg"))
+        });
+
+        // And one that disappears, as with a disk unplugged, is not passed off as current.
+        step_until(&mut harness, idle);
+        std::fs::remove_file(root.join("db/localvault.sqlite")).expect("remove the database");
+        follow_until(&mut harness, |app| app.dashboard_failed);
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4488,6 +4650,7 @@ mod tests {
                 allow_lan: false,
                 gmail_api_enabled: true,
                 sources: vec![folder("C:/synthetic/Downloads", FolderState::Found)],
+                more_sources: 0,
                 tasks: vec![crate::settings::Task {
                     name: "Daily Backup".to_owned(),
                     frequency: "daily".to_owned(),
@@ -4592,20 +4755,56 @@ mod tests {
 
     #[test]
     fn settings_screen_has_a_1280_pixel_render() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                let app = settings_app(synthetic_settings());
+                let name = format!("settings-{shade}-{width}x{height}.png");
+                render_evidence(app, theme, (width, height), 0, &name);
+            }
+        }
+    }
+
+    #[test]
+    fn health_origins_has_a_1280_pixel_render() {
+        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+            // Tab to the indexed origin, which scrolls it into view.
+            let mut app = health_app();
+            app.health.as_mut().expect("synthetic health").sources.push(
+                crate::health::SourceTotal {
+                    source: "gmail_api".to_owned(),
+                    files: 6,
+                    bytes: 1_048_576,
+                },
+            );
+            let name = format!("health-sources-dark-{width}x{height}.png");
+            render_evidence(app, egui::Theme::Dark, (width, height), 22, &name);
+        }
+    }
+
+    fn render_evidence(
+        app: DesktopApp,
+        theme: egui::Theme,
+        (width, height): (u16, u16),
+        tabs: usize,
+        name: &str,
+    ) {
         let mut harness = Harness::builder()
-            .with_size(egui::vec2(1280.0, 800.0))
-            .with_theme(egui::Theme::Dark)
+            .with_size(egui::vec2(f32::from(width), f32::from(height)))
+            .with_theme(theme)
             .build_ui_state(
                 |ui, app: &mut DesktopApp| {
                     egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
                 },
-                settings_app(synthetic_settings()),
+                app,
             );
         harness.run();
-
-        let image = harness.render().expect("render the settings screen");
-        assert_eq!(image.dimensions(), (1280, 800));
-        if let Some(path) = evidence_path("settings-dark-1280x800.png") {
+        for _ in 0..tabs {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        let image = harness.render().expect("render a screen");
+        assert_eq!(image.dimensions(), (width.into(), height.into()));
+        if let Some(path) = evidence_path(name) {
             image.save(path).expect("save desktop screenshot evidence");
         }
     }
