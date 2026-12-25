@@ -13,6 +13,7 @@ use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TASK_LIMIT,
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
+use crate::watch::{Stamp, Watch};
 
 const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
@@ -120,9 +121,8 @@ pub struct DesktopApp {
     // Each read publishes on its own, so a slow one does not hold the other screen back.
     dashboard_read: Reader<DashboardData>,
     health_read: Reader<HealthData>,
-    // As `history_failed`, for the health and settings screens.
-    health_failed: bool,
     health_retries: u8,
+    // As `history_failed`, for the settings screen.
     settings_failed: bool,
     // Shared by backups and reports. `None` with no read pending means it could not be read.
     history: Option<HistoryData>,
@@ -132,11 +132,15 @@ pub struct DesktopApp {
     settings_read: Reader<SettingsData>,
     // The last read failed, so reading again must not bring the loading card back.
     history_failed: bool,
-    // What a run changed since it was read. It is read again behind what is on screen.
-    dashboard_stale: bool,
-    health_stale: bool,
-    settings_stale: bool,
-    timeline_stale: bool,
+    health_failed: bool,
+    // The vault's version each screen was read at. One behind is read again, behind what is on
+    // screen, whatever changed the vault and whenever it did.
+    watch: Watch,
+    dashboard_stamp: Stamp,
+    health_stamp: Stamp,
+    settings_stamp: Stamp,
+    history_stamp: Stamp,
+    timeline_stamp: Stamp,
     // The timeline read under way keeps the list shown and its scroll position.
     timeline_refreshing: bool,
     // `None` with no timeline read pending means the catalog could not be read.
@@ -178,7 +182,6 @@ impl Default for DesktopApp {
             health: None,
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
-            health_failed: false,
             health_retries: 0,
             settings_failed: false,
             history: None,
@@ -186,10 +189,13 @@ impl Default for DesktopApp {
             settings: None,
             settings_read: Reader::new("lvault-settings-read"),
             history_failed: false,
-            dashboard_stale: false,
-            health_stale: false,
-            settings_stale: false,
-            timeline_stale: false,
+            health_failed: false,
+            watch: Watch::default(),
+            dashboard_stamp: Stamp::default(),
+            health_stamp: Stamp::default(),
+            settings_stamp: Stamp::default(),
+            history_stamp: Stamp::default(),
+            timeline_stamp: Stamp::default(),
             timeline_refreshing: false,
             timeline: None,
             timeline_read: Reader::new("lvault-timeline-read"),
@@ -370,10 +376,6 @@ impl DesktopApp {
         }
     }
 
-    fn health_loading(&self) -> bool {
-        self.health.is_none() && !self.health_failed && self.health_read.pending()
-    }
-
     fn settings_loading(&self) -> bool {
         self.settings.is_none() && !self.settings_failed && self.settings_read.pending()
     }
@@ -456,6 +458,10 @@ impl DesktopApp {
         }
     }
 
+    fn health_loading(&self) -> bool {
+        self.health.is_none() && !self.health_failed && self.health_read.pending()
+    }
+
     // A read asked for by the user, as opposed to one that only brings the list up to date.
     fn timeline_loading(&self) -> bool {
         self.timeline_read.pending() && !self.timeline_refreshing
@@ -464,8 +470,8 @@ impl DesktopApp {
     fn load_timeline(&mut self) {
         if let Some(root) = self.dashboard_root.clone() {
             self.timeline_invalidated = false;
-            self.timeline_stale = false;
             self.timeline_refreshing = false;
+            self.timeline_stamp.ask(self.watch.version(&root));
             let query = self.timeline_query.clone();
             self.timeline_read
                 .start(move || read_timeline(&root, &query));
@@ -614,11 +620,7 @@ impl DesktopApp {
     // Publishes the end of a run and reads the runs again while one is going on.
     fn follow_runs(&mut self, context: &egui::Context) {
         if let Some(busy) = self.busy_read.poll(context) {
-            let busy = busy.unwrap_or(false);
-            if busy != self.busy {
-                self.mark_stale();
-            }
-            self.busy = busy;
+            self.busy = busy.unwrap_or(false);
         }
         if let Some(running) = &self.running {
             let ended = match running.done.try_recv() {
@@ -638,26 +640,22 @@ impl DesktopApp {
                 };
                 let root = running.root.clone();
                 self.running = None;
-                if self.dashboard_root.as_ref() == Some(&root) {
-                    self.read_again_after_run(&root);
-                }
+                // Look at once; what the run changed is found by its version.
+                let now = Instant::now();
+                self.followed_at = now.checked_sub(FOLLOW_INTERVAL).unwrap_or(now);
                 self.notice = Some((root, notice));
                 context.request_repaint();
                 return;
             }
         }
-        // A run may be started elsewhere at any moment, and may end between two looks. A read that
-        // failed, as one can while a backup writes the index, is tried again here too.
+        // A run may be started elsewhere at any moment. A read that failed, as one can while a
+        // backup writes the index, is tried again here too.
         let watching = !matches!(self.dashboard, DashboardState::Loading);
         if watching && self.followed_at.elapsed() >= FOLLOW_INTERVAL {
             self.followed_at = Instant::now();
             if let Some(root) = self.dashboard_root.clone() {
+                self.read_outdated(&root);
                 // One read of each at a time: a queued one would discard the result under way.
-                if !self.history_read.pending() {
-                    let history_root = root.clone();
-                    self.history_read.start(move || read_history(&history_root));
-                }
-                self.refresh_stale(&root);
                 if !self.busy_read.pending() {
                     self.busy_read.start(move || Ok(backup_running(&root)));
                 }
@@ -712,12 +710,19 @@ impl DesktopApp {
         self.history_failed = false;
         self.health_failed = false;
         self.health_retries = 0;
-        self.settings_failed = false;
-        self.dashboard_stale = false;
-        self.health_stale = false;
-        self.settings_stale = false;
-        self.timeline_stale = false;
         self.timeline_refreshing = false;
+        self.watch = Watch::default();
+        let version = self.watch.version(&root);
+        self.dashboard_stamp = Stamp::default();
+        self.health_stamp = Stamp::default();
+        self.settings_stamp = Stamp::default();
+        self.settings_failed = false;
+        self.history_stamp = Stamp::default();
+        self.timeline_stamp = Stamp::default();
+        self.dashboard_stamp.ask(version);
+        self.health_stamp.ask(version);
+        self.settings_stamp.ask(version);
+        self.history_stamp.ask(version);
         self.timeline = None;
         self.timeline_invalidated = true;
         if self.screen == Screen::Timeline {
@@ -744,61 +749,57 @@ impl DesktopApp {
         self.follow_runs(context);
         if let Some(result) = self.dashboard_read.poll(context) {
             match result {
-                Ok(data) => self.dashboard = DashboardState::Loaded(data),
-                // A failed refresh, as while a backup writes, keeps the numbers and tries again.
-                Err(_) if matches!(self.dashboard, DashboardState::Loaded(_)) => {
-                    self.dashboard_stale = true;
+                Ok(data) => {
+                    self.dashboard = DashboardState::Loaded(data);
+                    self.dashboard_stamp.publish();
                 }
+                // A failed refresh, as while a backup writes, keeps the numbers.
+                Err(_) if matches!(self.dashboard, DashboardState::Loaded(_)) => {}
                 Err(_) => self.dashboard = DashboardState::Unavailable,
             }
         }
         if let Some(result) = self.health_read.poll(context) {
-            let partial = matches!(&result, Ok(health) if health.protection.partial());
-            self.health_failed =
-                result.is_err() || (partial && self.health_retries < PARTIAL_RETRIES);
+            self.health_failed = result.is_err();
+            // A partial read stays outdated, and so is tried again, a few times only.
             if let Ok(health) = &result {
-                self.health_retries = if health.protection.partial() {
-                    self.health_retries.saturating_add(1)
+                if health.protection.partial() && self.health_retries < PARTIAL_RETRIES {
+                    self.health_retries += 1;
                 } else {
-                    0
-                };
+                    if !health.protection.partial() {
+                        self.health_retries = 0;
+                    }
+                    self.health_stamp.publish();
+                }
             }
-            match result {
-                Ok(data) => self.health = Some(data),
-                Err(_) if self.health.is_some() => self.health_stale = true,
-                Err(_) => {}
-            }
+            self.health = result.ok().or_else(|| self.health.take());
         }
         if let Some(result) = self.history_read.poll(context) {
-            // A run recorded or finished since the last read, however short, changed the vault.
-            let changed = result.as_ref().is_ok_and(|read| match &self.history {
-                Some(shown) => shown != read,
-                None => self.history_failed,
-            });
-            if changed {
-                self.mark_stale();
-            }
             self.history_failed = result.is_err();
+            if result.is_ok() {
+                self.history_stamp.publish();
+            }
             // The index can be locked for a moment during a backup; keep the list already shown.
             self.history = result.ok().or_else(|| self.history.take());
         }
         if let Some(result) = self.settings_read.poll(context) {
-            // A file being written can be refused for a moment, so a partial read counts too.
-            self.settings_failed = result.as_ref().map_or(true, |settings| {
-                settings.config.is_none() || settings.password_configured.is_none()
+            // A file being written can be refused for a moment: a partial read stays outdated, so
+            // it is tried again.
+            let complete = result.as_ref().is_ok_and(|settings| {
+                settings.config.is_some() && settings.password_configured.is_some()
             });
-            match result {
-                Ok(data) => self.settings = Some(data),
-                Err(_) if self.settings.is_some() => self.settings_stale = true,
-                Err(_) => {}
+            if complete {
+                self.settings_stamp.publish();
             }
+            self.settings_failed = !complete;
+            self.settings = result.ok().or_else(|| self.settings.take());
         }
         if let Some(result) = self.timeline_read.poll(context) {
             let refreshing = std::mem::take(&mut self.timeline_refreshing);
             if !self.timeline_invalidated {
-                if refreshing && result.is_err() {
-                    self.timeline_stale = true;
-                } else {
+                if result.is_ok() {
+                    self.timeline_stamp.publish();
+                }
+                if !(refreshing && result.is_err()) {
                     self.timeline_reset_scroll = !refreshing && result.is_ok();
                     self.timeline = result.ok();
                 }
@@ -806,50 +807,34 @@ impl DesktopApp {
         }
     }
 
-    // What the run changed is read behind what is on screen, which stays until then.
-    fn read_again_after_run(&mut self, root: &Path) {
-        self.followed_at = Instant::now();
-        self.mark_stale();
-        // These replace a read under way, which may have started before the run ended.
-        let history_root = root.to_owned();
-        self.history_read.start(move || read_history(&history_root));
-        let busy_root = root.to_owned();
-        self.busy_read.start(move || Ok(backup_running(&busy_root)));
-        self.refresh_stale(root);
-    }
-
-    fn mark_stale(&mut self) {
-        self.dashboard_stale = true;
-        self.health_stale = true;
-        self.settings_stale = true;
-        self.timeline_stale = true;
-    }
-
-    fn refresh_stale(&mut self, root: &Path) {
-        let unavailable = matches!(self.dashboard, DashboardState::Unavailable);
-        if (self.dashboard_stale || unavailable) && !self.dashboard_read.pending() {
-            self.dashboard_stale = false;
+    // Reads again each screen that is behind the vault. The timeline waits until it is on screen.
+    fn read_outdated(&mut self, root: &Path) {
+        let version = self.watch.version(root);
+        if self.dashboard_stamp.outdated(version) && !self.dashboard_read.pending() {
+            self.dashboard_stamp.ask(version);
             let root = root.to_owned();
             self.dashboard_read.start(move || read_dashboard(&root));
         }
-        if (self.settings_stale || self.settings_failed) && !self.settings_read.pending() {
-            self.settings_stale = false;
-            let root = root.to_owned();
-            self.settings_read.start(move || read_settings(&root));
-        }
-        if (self.health_stale || self.health_failed) && !self.health_read.pending() {
-            self.health_stale = false;
+        if self.health_stamp.outdated(version) && !self.health_read.pending() {
+            self.health_stamp.ask(version);
             let root = root.to_owned();
             self.health_read.start(move || read_health(&root));
         }
-        if !self.timeline_stale {
-            return;
+        if self.settings_stamp.outdated(version) && !self.settings_read.pending() {
+            self.settings_stamp.ask(version);
+            let root = root.to_owned();
+            self.settings_read.start(move || read_settings(&root));
         }
-        if self.screen != Screen::Timeline {
-            // Read when the screen is next opened.
-            self.timeline_stale = false;
-            self.timeline_invalidated = true;
-        } else if !self.timeline_read.pending() {
+        if self.history_stamp.outdated(version) && !self.history_read.pending() {
+            self.history_stamp.ask(version);
+            let root = root.to_owned();
+            self.history_read.start(move || read_history(&root));
+        }
+        if self.screen == Screen::Timeline
+            && !self.timeline_invalidated
+            && self.timeline_stamp.outdated(version)
+            && !self.timeline_read.pending()
+        {
             self.load_timeline();
             self.timeline_refreshing = true;
         }
@@ -886,6 +871,7 @@ impl DesktopApp {
             if let Some(root) = self.dashboard_root.clone()
                 && !self.health_read.pending()
             {
+                self.health_stamp.ask(self.watch.version(&root));
                 self.health_read.start(move || read_health(&root));
             }
         }
@@ -912,8 +898,6 @@ impl DesktopApp {
                 || (self.timeline.is_none() && !self.timeline_read.pending())
             {
                 self.load_timeline();
-                // A list already read stays on screen while it is brought up to date.
-                self.timeline_refreshing = self.timeline.is_some();
             }
         }
 
@@ -3691,6 +3675,56 @@ mod tests {
     }
 
     #[test]
+    fn a_run_recorded_between_the_first_reads_reaches_every_screen() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "between");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let index = synthetic_index(&root);
+        // The import is committed after the dashboard read its numbers; the history may or may not
+        // have been read by then.
+        let importing = root.clone();
+        app.load_root_with(
+            root.clone(),
+            move |root| {
+                let before = read_dashboard(root);
+                let index = rusqlite::Connection::open(importing.join("db/localvault.sqlite"))
+                    .expect("open synthetic index");
+                import_photo(&importing, &index, "between.jpg");
+                index
+                    .execute_batch(
+                        "INSERT INTO backup_runs VALUES
+                             (1, 'photos', 'takeout', 'ok', '2026-01-03', '2026-01-03', 1, 0, 0,
+                              9, NULL);",
+                    )
+                    .expect("record the run");
+                before
+            },
+            read_health,
+        );
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.history.is_some()
+                && app.health.is_some()
+        });
+
+        follow_until(&mut harness, |app| {
+            let dashboard = matches!(&app.dashboard, DashboardState::Loaded(data)
+                if data.recent_files.iter().any(|file| file.name == "between.jpg"));
+            dashboard
+                && app
+                    .history
+                    .as_ref()
+                    .is_some_and(|history| history.runs.len() == 1)
+                && app
+                    .health
+                    .as_ref()
+                    .is_some_and(|health| health.indexed_files == 1)
+        });
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_failed_first_read_is_tried_again_without_the_user() {
         let (mut app, _, _) = vault_app(Screen::Backups, "retry");
         app.history = None;
@@ -3744,8 +3778,7 @@ mod tests {
                      (99, 'gmail', 'api', 'ok', '2026-01-03', '2026-01-03', 0, 0, 0, 0, NULL);",
             )
             .expect("record the external run");
-        harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
-        step_until(&mut harness, |app| {
+        follow_until(&mut harness, |app| {
             !app.busy
                 && app
                     .history
