@@ -7,8 +7,6 @@ on:
   pull_request:
     branches:
       - main
-      # Temporary, for the stacked #109: remove when its base becomes main.
-      - bielxdh3/l99f
       # Temporary, for the stacked Saúde branch: remove when its base becomes main.
       - bielxdh3/l99g
       - gptop02/rust-integrity-foundation
