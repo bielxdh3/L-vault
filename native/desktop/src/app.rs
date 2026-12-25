@@ -4563,9 +4563,12 @@ mod tests {
                 .query_by_label("Texto completo de fonte 1")
                 .is_none()
         );
+        // Focus scrolls the header into the window, where Enter opens it.
         harness
             .get_by_label("Início do texto cortado de fonte 1")
-            .click();
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
         harness.run();
         harness.get_by_label("Copiar só o início de fonte 1");
     }
