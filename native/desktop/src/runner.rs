@@ -11,9 +11,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
 use crate::timeline::parse_instant;
+use crate::yaml;
 
 // Same limit as the lock and the web panel: older than this is a leftover, not a running backup.
 const STALE_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
@@ -258,7 +259,7 @@ pub fn backup_running(root: &Path) -> bool {
 
 // The age counts from the `started_at` the run recorded, and from the file's own time only when it
 // records none, as `locks.py` and the web panel do. A copied or restored vault has new file times.
-fn is_fresh(path: &Path) -> bool {
+pub(crate) fn is_fresh(path: &Path) -> bool {
     recorded_start(path)
         .or_else(|| {
             fs::metadata(path)
@@ -285,8 +286,7 @@ fn read_record(path: &Path) -> Option<Yaml> {
         return None;
     }
     let text = fs::read_to_string(path).ok()?;
-    YamlLoader::load_from_str(text.trim_start_matches('\u{feff}'))
-        .ok()?
+    yaml::load(text.trim_start_matches('\u{feff}'))?
         .into_iter()
         .next()
 }

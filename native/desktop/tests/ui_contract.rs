@@ -31,6 +31,7 @@ fn dashboard_open_action_is_keyboard_reachable() {
         "Backups",
         "Linha do tempo",
         "Relatórios",
+        "Configuração",
         "Abrir cofre",
     ] {
         harness.key_press(eframe::egui::Key::Tab);
@@ -102,6 +103,7 @@ fn minimum_window_keeps_all_screens_reachable() {
     harness.get_by_role_and_label(Role::Button, "Linha do tempo");
     harness.get_by_role_and_label(Role::Button, "Backups");
     harness.get_by_role_and_label(Role::Button, "Relatórios");
+    harness.get_by_role_and_label(Role::Button, "Configuração");
 }
 
 #[test]

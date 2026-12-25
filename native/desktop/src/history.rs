@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use rusqlite::Row;
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
 use crate::dashboard::{DashboardError, open_index};
+use crate::yaml;
 
 /// The backups screen lists fewer runs than the reports, as the web pages do.
 pub const RECENT_RUN_LIMIT: usize = 20;
@@ -107,10 +108,7 @@ fn warnings_from(recorded: Option<String>) -> Vec<String> {
     let Some(recorded) = recorded.filter(|text| !text.trim().is_empty()) else {
         return Vec::new();
     };
-    match YamlLoader::load_from_str(&recorded)
-        .ok()
-        .and_then(|documents| documents.into_iter().next())
-    {
+    match yaml::load(&recorded).and_then(|documents| documents.into_iter().next()) {
         Some(Yaml::Array(items)) => items.into_iter().filter_map(Yaml::into_string).collect(),
         _ => vec![recorded],
     }

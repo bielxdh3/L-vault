@@ -201,8 +201,11 @@ jobs:
           mkdir "$RUNNER_TEMP/screens"
           mv ../../docs/desktop-evidence/issue-99/*.png "$RUNNER_TEMP/screens/"
           git checkout -- ../../docs/desktop-evidence
-          for screen in dashboard-dark health-dark backups-dark timeline-light timeline-dark reports-dark; do
+          for screen in dashboard-dark health-dark backups-dark timeline-light timeline-dark reports-dark settings-dark; do
             test -f "$RUNNER_TEMP/screens/$screen-1280x800.png" || { echo "Missing render: $screen" >&2; exit 1; }
+          done
+          for render in settings-dark-900x620 settings-light-1280x800 settings-light-900x620 health-sources-dark-1280x800 health-sources-dark-900x620; do
+            test -f "$RUNNER_TEMP/screens/$render.png" || { echo "Missing render: $render" >&2; exit 1; }
           done
           for state in idle confirm running failed; do
             for size in 1280x800 900x620; do
