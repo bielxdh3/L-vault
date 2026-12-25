@@ -1048,6 +1048,13 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Settings;
+            // Its files are not part of the vault's version, so opening the screen reads them.
+            if let Some(root) = self.dashboard_root.clone() {
+                let read = self
+                    .settings_stamp
+                    .before(&self.watch, &root, read_settings);
+                self.settings_read.start(read);
+            }
         }
     }
 }
@@ -1428,6 +1435,12 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     for (index, folder) in config.sources.iter().enumerate() {
         let name = format!("Fonte {}", index + 1);
         folder_row(ui, &format!("fonte {}", index + 1), &name, folder);
+    }
+    if config.more_sources > 0 {
+        ui.label(format!(
+            "Mais {} fonte(s) não mostrada(s).",
+            config.more_sources
+        ));
     }
 
     ui.add_space(20.0);
@@ -4039,6 +4052,48 @@ mod tests {
     }
 
     #[test]
+    fn opening_settings_reads_the_files_again() {
+        let (app, _, _) = vault_app(Screen::Settings, "settings-reopen");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        std::fs::create_dir_all(root.join("config")).expect("synthetic config folder");
+        let config = root.join("config/config.yaml");
+        std::fs::write(&config, "viewer: {port: 9000}").expect("write synthetic config");
+        // An index, so that the version stays the same and nothing else asks for a read.
+        let index = synthetic_index(&root);
+        let mut app = app;
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            matches!(app.dashboard, DashboardState::Loaded(_))
+                && app.settings.is_some()
+                && !app.settings_read.pending()
+        });
+        harness.step();
+
+        std::fs::write(&config, "viewer: {port: 9100}").expect("edit the config by hand");
+        press(&mut harness, "Saúde");
+        press(&mut harness, "Configuração");
+        step_until(&mut harness, |app| !app.settings_read.pending());
+        harness.step();
+
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Rede: 127.0.0.1:9100. Loopback local em HTTP por padrão.",
+        );
+        drop(index);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sources_left_out_are_counted() {
+        let mut settings = synthetic_settings();
+        settings.config.as_mut().expect("config").more_sources = 4;
+        let harness = harness_for(settings_app(settings));
+
+        harness.get_by_label("Mais 4 fonte(s) não mostrada(s).");
+    }
+
+    #[test]
     fn settings_say_when_there_is_nothing_configured_to_list() {
         let mut settings = synthetic_settings();
         let config = settings.config.as_mut().expect("config");
@@ -4369,6 +4424,7 @@ mod tests {
                 allow_lan: false,
                 gmail_api_enabled: true,
                 sources: vec![folder("C:/synthetic/Downloads", FolderState::Found)],
+                more_sources: 0,
                 tasks: vec![crate::settings::Task {
                     name: "Daily Backup".to_owned(),
                     frequency: "daily".to_owned(),
@@ -4473,20 +4529,56 @@ mod tests {
 
     #[test]
     fn settings_screen_has_a_1280_pixel_render() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                let app = settings_app(synthetic_settings());
+                let name = format!("settings-{shade}-{width}x{height}.png");
+                render_evidence(app, theme, (width, height), 0, &name);
+            }
+        }
+    }
+
+    #[test]
+    fn health_origins_has_a_1280_pixel_render() {
+        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+            // Tab to the indexed origin, which scrolls it into view.
+            let mut app = health_app();
+            app.health.as_mut().expect("synthetic health").sources.push(
+                crate::health::SourceTotal {
+                    source: "gmail_api".to_owned(),
+                    files: 6,
+                    bytes: 1_048_576,
+                },
+            );
+            let name = format!("health-sources-dark-{width}x{height}.png");
+            render_evidence(app, egui::Theme::Dark, (width, height), 19, &name);
+        }
+    }
+
+    fn render_evidence(
+        app: DesktopApp,
+        theme: egui::Theme,
+        (width, height): (u16, u16),
+        tabs: usize,
+        name: &str,
+    ) {
         let mut harness = Harness::builder()
-            .with_size(egui::vec2(1280.0, 800.0))
-            .with_theme(egui::Theme::Dark)
+            .with_size(egui::vec2(f32::from(width), f32::from(height)))
+            .with_theme(theme)
             .build_ui_state(
                 |ui, app: &mut DesktopApp| {
                     egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
                 },
-                settings_app(synthetic_settings()),
+                app,
             );
         harness.run();
-
-        let image = harness.render().expect("render the settings screen");
-        assert_eq!(image.dimensions(), (1280, 800));
-        if let Some(path) = evidence_path("settings-dark-1280x800.png") {
+        for _ in 0..tabs {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        let image = harness.render().expect("render a screen");
+        assert_eq!(image.dimensions(), (width.into(), height.into()));
+        if let Some(path) = evidence_path(name) {
             image.save(path).expect("save desktop screenshot evidence");
         }
     }

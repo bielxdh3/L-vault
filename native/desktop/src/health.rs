@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _};
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
 use crate::dashboard::{DashboardError, ManagedRoots, open_index, read_file_sizes};
 use crate::runner::is_fresh;
+use crate::yaml;
 
 const FRESHNESS_DAYS: f64 = 30.0;
 const DEFAULT_MINIMUM_FREE_GB: f64 = 20.0;
@@ -406,7 +407,7 @@ fn minimum_free_gb(root: &Path) -> Option<f64> {
         return default;
     }
     let text = std::fs::read_to_string(contained(root, "config/config.yaml")?).ok()?;
-    let documents = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let documents = yaml::load(text.trim_start_matches('\u{feff}'))?;
     let config = match documents.as_slice() {
         [] | [Yaml::Null] => return default,
         [config @ Yaml::Hash(_)] => config,

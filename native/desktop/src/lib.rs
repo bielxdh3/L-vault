@@ -7,5 +7,6 @@ pub mod runner;
 pub mod settings;
 pub mod timeline;
 mod watch;
+mod yaml;
 
 pub use app::{DesktopApp, Screen};
