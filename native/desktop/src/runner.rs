@@ -11,7 +11,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
 use yaml_rust2::Yaml;
 
 use crate::timeline::parse_instant;
@@ -271,9 +270,7 @@ pub(crate) fn is_fresh(path: &Path) -> bool {
 }
 
 fn recorded_start(path: &Path) -> Option<SystemTime> {
-    // `locks.py` reads only JSON: what is merely YAML records nothing.
-    let text = read_text(path).filter(|text| is_json(text))?;
-    let record = parse_record(&text)?;
+    let record = read_record(path)?;
     let text = record["started_at"].as_str()?.replacen(' ', "T", 1);
     // Python reads `-00:00`, or no zone at all, as UTC.
     let text = text.strip_suffix("-00:00").unwrap_or(&text);
@@ -281,29 +278,14 @@ fn recorded_start(path: &Path) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_micros(u64::try_from(micros).unwrap_or(0)))
 }
 
-// Lock and status files are JSON, which is also YAML; PowerShell writes them with a byte order
-// mark. Only a small plain file is read.
+// Lock and status files are JSON; PowerShell writes them with a byte order mark. Only a small plain file is read.
 fn read_record(path: &Path) -> Option<Yaml> {
-    parse_record(&read_text(path)?)
-}
-
-fn read_text(path: &Path) -> Option<String> {
     let entry = fs::symlink_metadata(path).ok()?;
     if !entry.is_file() || entry.len() > RECORD_SIZE_LIMIT {
         return None;
     }
     let text = fs::read_to_string(path).ok()?;
-    Some(text.trim_start_matches('\u{feff}').to_owned())
-}
-
-fn parse_record(text: &str) -> Option<Yaml> {
-    yaml::load(text)?.into_iter().next()
-}
-
-fn is_json(text: &str) -> bool {
-    Connection::open_in_memory()
-        .and_then(|db| db.query_row("SELECT json_valid(?1)", [text], |row| row.get(0)))
-        .unwrap_or(false)
+    yaml::load_json(text.trim_start_matches('\u{feff}'))
 }
 
 fn says_backup_running(path: &Path) -> bool {
@@ -375,5 +357,18 @@ mod tests {
         assert_eq!(first, b"first");
         assert!(root.join("manual_1_verify_1.log").is_file());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_lock_that_is_not_json_is_aged_by_its_file_time() {
+        let lock = std::env::temp_dir().join(format!("lvault-yaml-lock-{}", std::process::id()));
+        // `locks.py` cannot read this, so the old time written in it does not count.
+        std::fs::write(&lock, "started_at: '2000-01-01T00:00:00+00:00'")
+            .expect("write synthetic lock");
+
+        let fresh = is_fresh(&lock);
+        let _ = std::fs::remove_file(&lock);
+
+        assert!(fresh);
     }
 }

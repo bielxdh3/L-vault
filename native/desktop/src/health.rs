@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use yaml_rust2::Yaml;
 
 use crate::dashboard::{DashboardError, ManagedRoots, open_index, read_file_sizes};
+use crate::protection::{Drill, Protection, Replica, Scheduler, read_protection, windows_tasks};
 use crate::runner::is_fresh;
 use crate::yaml;
 
@@ -86,6 +87,7 @@ pub struct HealthData {
     pub stale_runs: u64,
     pub runs: Vec<Run>,
     pub sources: Vec<SourceTotal>,
+    pub protection: Protection,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -118,7 +120,22 @@ impl HealthData {
                 self.unchecked_files
             ));
         }
-        vec![
+        let (task_ok, task) = match &self.protection.scheduler {
+            Scheduler::Registered(name) => (true, format!("“{name}” registrada no Windows")),
+            Scheduler::Disabled(name) => (false, format!("“{name}” está desativada no Windows")),
+            Scheduler::NotRegistered(name) => {
+                (false, format!("“{name}” não está registrada no Windows"))
+            }
+            Scheduler::Failed => (
+                false,
+                "Não foi possível ler as tarefas do Windows".to_owned(),
+            ),
+            Scheduler::NotChecked => (
+                false,
+                "Não verificada: configuração ilegível ou prefixo fora do padrão".to_owned(),
+            ),
+        };
+        let mut checks = vec![
             check("Espaço livre", space_ok, space),
             check(
                 "Índice do cofre",
@@ -155,11 +172,50 @@ impl HealthData {
                 }
                 .to_owned(),
             ),
-        ]
+            check(
+                "Ensaio de restauração",
+                self.protection.drill == Drill::Current,
+                self.protection.drill.describe().to_owned(),
+            ),
+            check("Agendador do Windows", task_ok, task),
+        ];
+        // As the web page: a configured replica without a recent completed copy asks for attention.
+        let replica = match &self.protection.replica {
+            Replica::NotConfigured => None,
+            Replica::Recorded { current: true, .. } => {
+                Some((true, "Cópia concluída nos últimos 30 dias".to_owned()))
+            }
+            Replica::Recorded { situation, .. } => Some((
+                false,
+                format!("Registrada como {situation}; sem cópia concluída nos últimos 30 dias"),
+            )),
+            Replica::Unavailable(_) => Some((
+                false,
+                "Destino configurado, manifesto indisponível".to_owned(),
+            )),
+            Replica::NotChecked(_) => Some((
+                false,
+                "Destino configurado não pôde ser verificado".to_owned(),
+            )),
+            Replica::Unreadable => Some((
+                false,
+                "Não foi possível ler a configuração ou o manifesto".to_owned(),
+            )),
+        };
+        checks.extend(replica.map(|(ok, detail)| check("Réplica de arquivos", ok, detail)));
+        checks
     }
 }
 
 pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
+    read_health_with(root, windows_tasks)
+}
+
+// `tasks` returns the Windows task list; the screen keeps one answer instead of asking again.
+pub(crate) fn read_health_with(
+    root: &Path,
+    tasks: impl FnOnce() -> Option<String>,
+) -> Result<HealthData, DashboardError> {
     let (configured_root, root, connection) = open_index(root)?;
     let managed = ManagedRoots::new(&configured_root, &root, &["vault", "inbox/google_takeout"]);
 
@@ -198,7 +254,11 @@ pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
         ..HealthData::default()
     };
     health.lock = lock_state(&root);
+    // What follows can take long, so the index is closed and free to be replaced.
     drop(snapshot);
+    drop(connection);
+    let clock = Connection::open_in_memory().map_err(unreadable)?;
+    health.protection = read_protection(&root, &clock, tasks);
 
     for (path, size) in file_sizes {
         health.indexed_files += 1;
@@ -487,5 +547,79 @@ mod tests {
             Evidence::Failed.describe(),
             "A última execução teve alerta, falhou, foi interrompida ou tem data no futuro"
         );
+    }
+
+    #[test]
+    fn a_configured_replica_without_a_recent_copy_asks_for_attention() {
+        use super::{HealthData, Protection, Replica};
+
+        let check = |replica| {
+            HealthData {
+                protection: Protection {
+                    replica,
+                    ..Protection::default()
+                },
+                ..HealthData::default()
+            }
+            .checks()
+            .into_iter()
+            .find(|check| check.name == "Réplica de arquivos")
+            .map(|check| check.ok)
+        };
+        let recorded = |current| Replica::Recorded {
+            destination: "copy".to_owned(),
+            situation: "Concluída",
+            date: None,
+            current,
+        };
+
+        assert_eq!(check(Replica::NotConfigured), None);
+        assert_eq!(check(recorded(true)), Some(true));
+        for failing in [
+            recorded(false),
+            Replica::Unavailable("copy".to_owned()),
+            Replica::NotChecked("copy".to_owned()),
+            Replica::Unreadable,
+        ] {
+            assert_eq!(check(failing.clone()), Some(false), "{failing:?}");
+        }
+    }
+
+    // SQLite's handle does not share deletion on Windows, so a rename tells whether it is open.
+    #[cfg(windows)]
+    #[test]
+    fn the_index_is_closed_before_the_task_list_is_asked_for() {
+        let root = std::env::temp_dir().join(format!("lvault-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("db")).expect("create disposable test root");
+        let database = root.join("db/localvault.sqlite");
+        rusqlite::Connection::open(&database)
+            .expect("create synthetic index")
+            .execute_batch(
+                "CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, size INTEGER, source TEXT);
+                 CREATE TABLE backup_runs (
+                     id INTEGER PRIMARY KEY, source TEXT, mode TEXT, status TEXT,
+                     started_at TEXT, finished_at TEXT
+                 );
+                 CREATE TABLE import_errors (id INTEGER PRIMARY KEY, created_at TEXT);
+                 CREATE TABLE duplicate_groups (id INTEGER PRIMARY KEY, total_size INTEGER);
+                 CREATE TABLE duplicate_files (group_id INTEGER, file_id INTEGER);",
+            )
+            .expect("create synthetic schema");
+
+        let mut replaceable = None;
+        let health = super::read_health_with(&root, || {
+            let aside = root.join("db/aside.sqlite");
+            replaceable = Some(
+                std::fs::rename(&database, &aside)
+                    .and_then(|()| std::fs::rename(&aside, &database))
+                    .is_ok(),
+            );
+            Some(String::new())
+        });
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(health.is_ok());
+        assert_eq!(replaceable, Some(true));
     }
 }

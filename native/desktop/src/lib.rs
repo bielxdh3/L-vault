@@ -3,6 +3,7 @@ mod app;
 pub mod dashboard;
 pub mod health;
 pub mod history;
+pub mod protection;
 pub mod runner;
 pub mod settings;
 pub mod timeline;
