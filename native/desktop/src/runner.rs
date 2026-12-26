@@ -313,6 +313,22 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_is_only_yaml_is_aged_by_the_file_as_the_command_line_does() {
+        let root = test_root("yaml-record");
+        let lock = root.join("lock");
+        for record in [
+            "started_at: 2000-01-01T00:00:00Z",
+            r#"{"started_at": "2000-01-01T00:00:00Z",}"#,
+        ] {
+            fs::write(&lock, record).expect("synthetic lock");
+            assert!(is_fresh(&lock), "{record}");
+        }
+        fs::write(&lock, r#"{"started_at": "2000-01-01T00:00:00Z"}"#).expect("synthetic lock");
+        assert!(!is_fresh(&lock));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn nothing_is_started_when_it_could_not_be_followed() {
         let root = test_root("monitor");
         let program = std::env::current_exe().expect("test executable");
