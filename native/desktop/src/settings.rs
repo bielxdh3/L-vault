@@ -224,16 +224,41 @@ fn port_or(mapping: Option<&Yaml>, default: i64) -> Option<i64> {
     }
 }
 
+// The zero of each run of ten decimal digits (Unicode 16.0.0, category Nd), all of which
+// Python's `int` reads.
+const DIGIT_ZEROS: [u32; 76] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
+    0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+    0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
+    0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0,
+    0x11650, 0x116c0, 0x116d0, 0x116da, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50, 0x11d50,
+    0x11da0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0, 0x1d7ce, 0x1d7d8,
+    0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
+];
+
+fn digit_value(character: char) -> Option<i64> {
+    let code = u32::from(character);
+    DIGIT_ZEROS
+        .iter()
+        .find_map(|zero| code.checked_sub(*zero).filter(|value| *value < 10))
+        .map(i64::from)
+}
+
 // Python's `int` of a text: spaces around it, a sign and single underscores between digits.
 fn python_int(text: &str) -> Option<i64> {
     let text = text.trim();
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let grouped = digits
-        .split('_')
-        .all(|group| !group.is_empty() && group.bytes().all(|byte| byte.is_ascii_digit()));
-    grouped
-        .then(|| text.replace('_', "").parse().ok())
-        .flatten()
+    let sign = if text.starts_with('-') { -1 } else { 1 };
+    digits.split('_').try_fold(0_i64, |total, group| {
+        if group.is_empty() {
+            return None;
+        }
+        group.chars().try_fold(total, |total, character| {
+            total
+                .checked_mul(10)?
+                .checked_add(sign * digit_value(character)?)
+        })
+    })
 }
 
 fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
@@ -543,6 +568,23 @@ mod tests {
     // `str()` of the value, as the web page and the command line apply them. `None` is a document
     // `safe_load` refuses.
     #[test]
+    fn a_textual_port_takes_any_decimal_digit_as_int_does() {
+        for (text, port) in [
+            ("\u{669}\u{660}\u{660}\u{660}", Some(9000)),
+            ("-\u{ff19}_\u{966}", Some(-90)),
+            ("\u{1d7d7}0", Some(90)),
+            // Numbers that are not decimal digits, as `int()` also refuses them.
+            ("\u{b2}", None),
+            ("\u{2168}", None),
+            ("9223372036854775807", Some(i64::MAX)),
+            ("-9223372036854775808", Some(i64::MIN)),
+            ("9223372036854775808", None),
+        ] {
+            assert_eq!(python_int(text), port, "{text:?}");
+        }
+    }
+
+    #[test]
     fn scalars_resolve_and_convert_as_pyyaml_and_the_command_line_do() {
         let cases: &[(&str, Option<(bool, Option<i64>, &str)>)] = &[
             ("", Some((false, None, "None"))),
@@ -688,6 +730,7 @@ mod tests {
             ("'1 0'", Some((true, None, "1 0"))),
             ("\"\\t9000\\n\"", Some((true, Some(9000), "\t9000\n"))),
             ("'yes'", Some((true, None, "yes"))),
+            ("'９０００'", Some((true, Some(9000), "９０００"))),
             ("abc", Some((true, None, "abc"))),
             ("127.0.0.1", Some((true, None, "127.0.0.1"))),
             ("1.2.3", Some((true, None, "1.2.3"))),
