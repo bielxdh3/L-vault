@@ -348,12 +348,14 @@ fn read_replica(root: &Path, config: &Yaml, home: Option<&Path>, index: &Connect
     }
 }
 
-// The daily backup task of `scheduler.py`. A prefix outside ASCII cannot be compared with what
-// the console tool prints, so it is not looked up.
+// The daily backup task as `scheduler.py` registers it: the prefix and the configured name. One
+// outside ASCII cannot be compared with what the console tool prints, so it is not looked up.
 fn task_name(config: &Yaml) -> Option<String> {
     let automation = value(Some(config), "automation")?;
     let prefix = text_or(automation, "task_prefix", "LocalVault")?;
-    prefix.is_ascii().then(|| format!("{prefix} Daily Backup"))
+    let daily = value(value(automation, "tasks")?, "daily_backup")?;
+    let name = format!("{prefix} {}", text_or(daily, "name", "Daily Backup")?);
+    name.is_ascii().then_some(name)
 }
 
 // Lines are `"\folder\name","next run","status"`; the status is in the Windows language.
@@ -697,6 +699,24 @@ mod tests {
         ] {
             assert_eq!(vault.read(&list(line)).scheduler, expected);
         }
+    }
+
+    #[test]
+    fn a_renamed_daily_task_is_looked_up_by_its_configured_name() {
+        let vault = Vault::new("renamed-task");
+        let list = r#""\LocalVault Backup diario","N/A","Ready""#;
+        let configure = |name: &str| {
+            let text = format!("automation: {{tasks: {{daily_backup: {{name: {name}}}}}}}");
+            vault.write("config/config.yaml", &text);
+            vault.read(list).scheduler
+        };
+
+        assert_eq!(
+            configure("Backup diario"),
+            Scheduler::Registered("LocalVault Backup diario".to_owned())
+        );
+        // A name the console tool could not print back is not reported as missing.
+        assert_eq!(configure("Backup diário"), Scheduler::NotChecked);
     }
 
     #[test]
