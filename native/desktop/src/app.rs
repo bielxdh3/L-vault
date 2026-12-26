@@ -842,12 +842,14 @@ impl DesktopApp {
         if self.dashboard_root.as_ref() != Some(&root) {
             self.timeline_draft = TimelineQuery::default();
             self.timeline_query = TimelineQuery::default();
+            // A refresh of the same vault keeps the last reading until the new one arrives.
+            self.settings = None;
+            self.settings_old = false;
         }
         self.start_probe(root.clone());
         self.dashboard_root = Some(root.clone());
         self.health = None;
         self.history = None;
-        self.settings = None;
         self.history_failed = false;
         self.health_failed = false;
         self.dashboard_failed = false;
@@ -855,7 +857,6 @@ impl DesktopApp {
         self.timeline_refreshing = false;
         self.settings_stamp = Stamp::default();
         self.settings_failed = false;
-        self.settings_old = false;
         self.timeline = None;
         self.timeline_invalidated = true;
         self.timeline_stamp = Stamp::default();
@@ -4066,6 +4067,34 @@ mod tests {
         harness.state_mut().load_root(root.join("another-vault"));
         assert!(!harness.state().shows_an_old_read());
         assert!(harness.state().settings.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_refresh_that_cannot_read_the_settings_keeps_the_last_reading() {
+        let (mut app, _, _) = vault_app(Screen::Settings, "settings-refresh");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let config = root.join("config/config.yaml");
+        std::fs::create_dir_all(root.join("config")).expect("synthetic config folder");
+        std::fs::write(&config, "viewer: {port: 9000}").expect("write synthetic config");
+        app.load_root(root.clone());
+        let mut harness = harness_for(app);
+        step_until(&mut harness, |app| {
+            app.settings.is_some() && !app.settings_read.pending()
+        });
+        harness.step();
+
+        std::fs::remove_file(&config).expect("remove the config");
+        std::fs::create_dir(&config).expect("something that cannot be read as the file");
+        press(&mut harness, "Atualizar");
+        step_until(&mut harness, |app| !app.settings_read.pending());
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Rede: 127.0.0.1:9000. Loopback local em HTTP por padrão.",
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
