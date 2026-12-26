@@ -11,9 +11,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use yaml_rust2::{Yaml, YamlLoader};
+use rusqlite::Connection;
+use yaml_rust2::Yaml;
 
 use crate::timeline::parse_instant;
+use crate::yaml;
 
 // Same limit as the lock and the web panel: older than this is a leftover, not a running backup.
 const STALE_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
@@ -258,7 +260,7 @@ pub fn backup_running(root: &Path) -> bool {
 
 // The age counts from the `started_at` the run recorded, and from the file's own time only when it
 // records none, as `locks.py` and the web panel do. A copied or restored vault has new file times.
-fn is_fresh(path: &Path) -> bool {
+pub(crate) fn is_fresh(path: &Path) -> bool {
     recorded_start(path)
         .or_else(|| {
             fs::metadata(path)
@@ -269,7 +271,9 @@ fn is_fresh(path: &Path) -> bool {
 }
 
 fn recorded_start(path: &Path) -> Option<SystemTime> {
-    let record = read_record(path)?;
+    // `locks.py` reads only JSON: what is merely YAML records nothing.
+    let text = read_text(path).filter(|text| is_json(text))?;
+    let record = parse_record(&text)?;
     let text = record["started_at"].as_str()?.replacen(' ', "T", 1);
     // Python reads `-00:00`, or no zone at all, as UTC.
     let text = text.strip_suffix("-00:00").unwrap_or(&text);
@@ -280,15 +284,26 @@ fn recorded_start(path: &Path) -> Option<SystemTime> {
 // Lock and status files are JSON, which is also YAML; PowerShell writes them with a byte order
 // mark. Only a small plain file is read.
 fn read_record(path: &Path) -> Option<Yaml> {
+    parse_record(&read_text(path)?)
+}
+
+fn read_text(path: &Path) -> Option<String> {
     let entry = fs::symlink_metadata(path).ok()?;
     if !entry.is_file() || entry.len() > RECORD_SIZE_LIMIT {
         return None;
     }
     let text = fs::read_to_string(path).ok()?;
-    YamlLoader::load_from_str(text.trim_start_matches('\u{feff}'))
-        .ok()?
-        .into_iter()
-        .next()
+    Some(text.trim_start_matches('\u{feff}').to_owned())
+}
+
+fn parse_record(text: &str) -> Option<Yaml> {
+    yaml::load(text)?.into_iter().next()
+}
+
+fn is_json(text: &str) -> bool {
+    Connection::open_in_memory()
+        .and_then(|db| db.query_row("SELECT json_valid(?1)", [text], |row| row.get(0)))
+        .unwrap_or(false)
 }
 
 fn says_backup_running(path: &Path) -> bool {
@@ -313,6 +328,22 @@ mod tests {
         fs::create_dir_all(root.join("db")).expect("create disposable test root");
         fs::write(root.join("db/localvault.sqlite"), "").expect("synthetic index");
         root
+    }
+
+    #[test]
+    fn a_record_that_is_only_yaml_is_aged_by_the_file_as_the_command_line_does() {
+        let root = test_root("yaml-record");
+        let lock = root.join("lock");
+        for record in [
+            "started_at: 2000-01-01T00:00:00Z",
+            r#"{"started_at": "2000-01-01T00:00:00Z",}"#,
+        ] {
+            fs::write(&lock, record).expect("synthetic lock");
+            assert!(is_fresh(&lock), "{record}");
+        }
+        fs::write(&lock, r#"{"started_at": "2000-01-01T00:00:00Z"}"#).expect("synthetic lock");
+        assert!(!is_fresh(&lock));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

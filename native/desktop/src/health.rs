@@ -1,13 +1,14 @@
 //! Read-only port of the index and filesystem checks in `health.py` and `recovery_freshness.py`.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _};
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
 
 use crate::dashboard::{DashboardError, ManagedRoots, open_index, read_file_sizes};
+use crate::runner::is_fresh;
+use crate::yaml;
 
 const FRESHNESS_DAYS: f64 = 30.0;
 const DEFAULT_MINIMUM_FREE_GB: f64 = 20.0;
@@ -57,6 +58,14 @@ pub struct Run {
     pub started_at: String,
 }
 
+/// Indexed files grouped by where they came from, as recorded in the index.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SourceTotal {
+    pub source: String,
+    pub files: u64,
+    pub bytes: i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HealthData {
     pub free_bytes: Option<u64>,
@@ -76,6 +85,7 @@ pub struct HealthData {
     pub import_errors: u64,
     pub stale_runs: u64,
     pub runs: Vec<Run>,
+    pub sources: Vec<SourceTotal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -158,10 +168,12 @@ pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
     let daily_backup = daily_backup(&snapshot).map_err(unreadable)?;
     let full_verification = full_verification(&snapshot).map_err(unreadable)?;
     let runs = read_runs(&snapshot).map_err(unreadable)?;
+    let sources = read_sources(&snapshot).map_err(unreadable)?;
     let mut health = HealthData {
         daily_backup,
         full_verification,
         runs,
+        sources,
         duplicate_groups: count(&snapshot, "SELECT COUNT(*) FROM duplicate_groups")?,
         duplicate_bytes: snapshot
             .query_row(
@@ -185,7 +197,7 @@ pub fn read_health(root: &Path) -> Result<HealthData, DashboardError> {
         )?,
         ..HealthData::default()
     };
-    health.lock = lock_state(&root, &snapshot);
+    health.lock = lock_state(&root);
     drop(snapshot);
 
     for (path, size) in file_sizes {
@@ -315,6 +327,21 @@ fn read_runs(connection: &Connection) -> rusqlite::Result<Vec<Run>> {
     Ok(runs)
 }
 
+fn read_sources(connection: &Connection) -> rusqlite::Result<Vec<SourceTotal>> {
+    let mut statement = connection.prepare(
+        "SELECT COALESCE(source, 'unknown') AS origin, COUNT(*), COALESCE(SUM(size), 0)
+         FROM files GROUP BY origin ORDER BY origin",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(SourceTotal {
+            source: row.get(0)?,
+            files: row.get::<_, i64>(1)?.max(0) as u64,
+            bytes: row.get(2)?,
+        })
+    })?;
+    rows.collect()
+}
+
 // A storage folder of the vault; links that leave the vault are not followed.
 fn contained(root: &Path, relative: &str) -> Option<PathBuf> {
     let path = std::fs::canonicalize(root.join(relative)).ok()?;
@@ -330,7 +357,7 @@ fn lookup<T>(result: std::io::Result<T>) -> Option<Option<T>> {
     }
 }
 
-fn lock_state(root: &Path, connection: &Connection) -> LockState {
+fn lock_state(root: &Path) -> LockState {
     let path = root.join("logs/localvault_backup.lock");
     let metadata = match lookup(std::fs::symlink_metadata(&path)) {
         Some(Some(metadata)) => metadata,
@@ -338,31 +365,20 @@ fn lock_state(root: &Path, connection: &Connection) -> LockState {
         None => return LockState::Unknown,
     };
 
-    let mut text = String::new();
-    if let Some(path) = contained(root, "logs/localvault_backup.lock")
-        && let Ok(file) = std::fs::File::open(path)
-    {
-        let _ = file.take(65_536).read_to_string(&mut text);
-    }
-    let age_days: Option<f64> = connection
-        .query_row(
-            "SELECT julianday('now') - julianday(json_extract(?1, '$.started_at'))",
-            [text.trim_start_matches('\u{feff}')],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
-
-    let stale = match age_days {
-        Some(age) => age * 86_400.0 > LOCK_STALE_AFTER.as_secs_f64(),
-        None => metadata.modified().map_or(true, |modified| {
-            modified.elapsed().is_ok_and(|age| age > LOCK_STALE_AFTER)
+    // Aged exactly as the Backups screen and the command line age it. A link out of the vault is
+    // not read, so only its own time counts.
+    let fresh = match contained(root, "logs/localvault_backup.lock") {
+        Some(path) => is_fresh(&path),
+        None => metadata.modified().is_ok_and(|modified| {
+            modified
+                .elapsed()
+                .map_or(true, |age| age <= LOCK_STALE_AFTER)
         }),
     };
-    if stale {
-        LockState::Stale
-    } else {
+    if fresh {
         LockState::Active
+    } else {
+        LockState::Stale
     }
 }
 
@@ -391,7 +407,7 @@ fn minimum_free_gb(root: &Path) -> Option<f64> {
         return default;
     }
     let text = std::fs::read_to_string(contained(root, "config/config.yaml")?).ok()?;
-    let documents = YamlLoader::load_from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let documents = yaml::load(text.trim_start_matches('\u{feff}'))?;
     let config = match documents.as_slice() {
         [] | [Yaml::Null] => return default,
         [config @ Yaml::Hash(_)] => config,
