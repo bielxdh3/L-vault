@@ -15,7 +15,16 @@ use crate::timeline::{date_range_problem, email_date, parse_instant};
 pub const PAGE_SIZE: usize = 20;
 // More text than this is not laid out on screen; the original stays in the archived file.
 pub const BODY_LIMIT: usize = 100_000;
-const FILE_LIMIT: u64 = 32 * 1024 * 1024;
+pub const FILE_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Why the message's file did not give its whole text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyGap {
+    /// Only the first `FILE_LIMIT` bytes were read.
+    Cut,
+    /// The file is there and could not be read.
+    Unread,
+}
 
 /// The filters as typed. An empty field does not filter.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,6 +76,8 @@ pub struct GmailMessage {
     /// `None` when no readable body was found.
     pub body: Option<String>,
     pub body_cut: bool,
+    /// The body may be partial or missing for a reason other than the message having none.
+    pub gap: Option<BodyGap>,
     /// The archived `.eml`, when it is on disk inside the vault.
     pub file: Option<PathBuf>,
     pub attachments: Vec<GmailAttachment>,
