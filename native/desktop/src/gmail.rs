@@ -150,7 +150,11 @@ fn read_rows(connection: &Connection) -> rusqlite::Result<Vec<Row>> {
     let rows = statement.query_map([], |row| {
         let date = column(row, 4)?;
         let value = email_date(&date).unwrap_or_else(|| date.clone());
-        let order = parse_instant(&value).map(|(order, _)| order);
+        // Sorting and filtering do not need a confirmed instant, so a time with no zone counts
+        // as UTC here (RFC 5322 `-0000`).
+        let order = parse_instant(&value)
+            .or_else(|| parse_instant(&format!("{value}Z")))
+            .map(|(order, _)| order);
         Ok(Row {
             day: order.and_then(|_| value.get(..10).map(str::to_owned)),
             order,

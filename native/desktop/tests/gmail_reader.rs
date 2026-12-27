@@ -109,6 +109,48 @@ fn messages_are_ordered_and_filtered_by_their_parsed_date() {
 }
 
 #[test]
+fn a_date_header_without_a_known_zone_is_still_ordered_and_filtered() {
+    let root = TestRoot::new();
+    let index = root.index();
+    for (subject, date) in [
+        ("menos zero", "Mon, 02 Feb 2026 02:40:00 -0000"),
+        ("sem fuso", "Mon, 02 Feb 2026 03:40:00"),
+        ("nome desconhecido", "Mon, 02 Feb 2026 04:40:00 BRT"),
+        ("iso sem fuso", "2026-02-02T05:40:00"),
+        ("com fuso", "Sun, 01 Feb 2026 10:00:00 +0000"),
+    ] {
+        add(&index, "a@example.invalid", subject, date, None);
+    }
+    add(&index, "b@example.invalid", "sem data", "", None);
+
+    assert_eq!(
+        subjects(root.path(), GmailQuery::default()),
+        [
+            "iso sem fuso",
+            "nome desconhecido",
+            "sem fuso",
+            "menos zero",
+            "com fuso",
+            "sem data"
+        ]
+    );
+    let written_day = GmailQuery {
+        date_from: "2026-02-02".to_owned(),
+        date_to: "2026-02-02".to_owned(),
+        ..GmailQuery::default()
+    };
+    assert_eq!(
+        subjects(root.path(), written_day),
+        [
+            "iso sem fuso",
+            "nome desconhecido",
+            "sem fuso",
+            "menos zero"
+        ]
+    );
+}
+
+#[test]
 fn text_sender_and_attachment_filters_narrow_the_list() {
     let root = TestRoot::new();
     let index = root.index();
