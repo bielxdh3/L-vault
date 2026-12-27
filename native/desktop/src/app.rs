@@ -651,7 +651,7 @@ impl DesktopApp {
         match &self.message {
             // A fixed id: the failure message above must not rename the buttons below it.
             Some(message) => {
-                let fixed = egui::UiBuilder::new().id(egui::Id::new("gmail-message"));
+                let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("gmail-message"));
                 reveal = ui
                     .scope_builder(fixed, |ui| render_message(ui, message))
                     .inner;

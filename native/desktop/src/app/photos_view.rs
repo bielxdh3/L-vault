@@ -48,7 +48,7 @@ pub(super) struct Photos {
     pub(super) incoming: Option<Receiver<(i64, Option<Preview>)>>,
     // Hands a photo or video to the application Windows opens it with. The tests replace it.
     pub(super) open: fn(&Path) -> std::io::Result<()>,
-    open_failed: bool,
+    pub(super) open_failed: bool,
     focus_back: bool,
     // The card to give the keyboard back to.
     return_to: Option<i64>,
@@ -375,7 +375,7 @@ impl DesktopApp {
             // The read under way may still be another item's.
             let reading = item.file.is_some() && photos.large_read.pending();
             // A fixed id: the failure message above must not rename the buttons below it.
-            let fixed = egui::UiBuilder::new().id(egui::Id::new("photo-detail"));
+            let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("photo-detail"));
             (open, reveal) = ui
                 .scope_builder(fixed, |ui| item_detail(ui, item, &photos.large, reading))
                 .inner;
