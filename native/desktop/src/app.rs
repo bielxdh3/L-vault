@@ -3827,7 +3827,7 @@ mod tests {
     }
 
     #[test]
-    fn gmail_screens_have_a_1280_pixel_render_and_one_at_the_minimum_window() {
+    fn gmail_screen_has_a_1280_pixel_render_and_one_at_the_minimum_window() {
         for (width, height) in [(1280, 800), (900, 620)] {
             let size = format!("{width}x{height}");
             render_evidence(
