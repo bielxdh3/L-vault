@@ -4258,9 +4258,11 @@ mod tests {
                  CREATE TABLE gmail_messages (
                      id INTEGER PRIMARY KEY, gmail_id TEXT, subject TEXT, sender TEXT,
                      recipients TEXT, cc TEXT, bcc TEXT, message_date TEXT, raw_sha256 TEXT,
-                     eml_path TEXT
+                     eml_path TEXT, snippet TEXT
                  );
-                 CREATE TABLE gmail_attachments (path TEXT);
+                 CREATE TABLE gmail_attachments (
+                     id INTEGER PRIMARY KEY, gmail_message_id INTEGER, path TEXT
+                 );
                  CREATE TABLE photo_items (
                      id INTEGER PRIMARY KEY, filename TEXT, media_type TEXT, path TEXT,
                      google_metadata_date TEXT, exif_date TEXT, creation_date TEXT, sha256 TEXT
@@ -5003,6 +5005,7 @@ mod tests {
             Screen::Health,
             Screen::Backups,
             Screen::Timeline,
+            Screen::Gmail,
             Screen::Settings,
         ] {
             let (mut app, _, _) = vault_app(screen, "failed-once");
@@ -5017,6 +5020,8 @@ mod tests {
                     && app.settings.is_some()
                     && !app.settings_read.pending()
                     && (app.screen != Screen::Timeline || app.timeline.is_some())
+                    && (app.screen != Screen::Gmail || app.gmail.is_some())
+                    && !app.gmail_read.pending()
                     && !app.dashboard_read.pending()
                     && !app.health_read.pending()
                     && !app.history_read.pending()
@@ -5031,6 +5036,7 @@ mod tests {
                 Screen::Dashboard => app.dashboard_read.start(move || Err(failure)),
                 Screen::Health => app.health_read.start(move || Err(failure)),
                 Screen::Timeline => app.timeline_read.start(move || Err(failure)),
+                Screen::Gmail => app.gmail_read.start(move || Err(failure)),
                 Screen::Backups | Screen::Reports => app.history_read.start(move || Err(failure)),
                 Screen::Settings => app.settings_read.start(move || Err(failure)),
             }
@@ -5038,6 +5044,7 @@ mod tests {
                 Screen::Dashboard => app.dashboard_failed,
                 Screen::Health => app.health_failed,
                 Screen::Timeline => app.timeline_failed,
+                Screen::Gmail => app.gmail_failed,
                 Screen::Backups | Screen::Reports => app.history_failed,
                 Screen::Settings => app.settings_failed,
             };
