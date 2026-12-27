@@ -190,6 +190,8 @@ pub struct DesktopApp {
     message: Option<GmailMessage>,
     message_read: Reader<GmailMessage>,
     focus_back: bool,
+    // The row to focus when the list is shown again after a message.
+    return_focus: Option<i64>,
     // Shows an archived file in the file manager. The tests replace it.
     reveal: fn(&Path) -> std::io::Result<()>,
     reveal_failed: bool,
@@ -266,6 +268,7 @@ impl Default for DesktopApp {
             message: None,
             message_read: Reader::new("lvault-gmail-message"),
             focus_back: false,
+            return_focus: None,
             reveal: show_in_folder,
             reveal_failed: false,
             launcher: Arc::new(launch),
@@ -569,7 +572,16 @@ impl DesktopApp {
             );
             return;
         }
-        let mut request = gmail_filters(ui, &mut self.gmail_draft);
+        // A message no longer listed hands the focus to the filter button.
+        let gone = !loading
+            && self.return_focus.is_some_and(|id| {
+                let listed = |data: &GmailData| data.items.iter().any(|item| item.id == id);
+                !self.gmail.as_ref().is_some_and(listed)
+            });
+        if gone {
+            self.return_focus = None;
+        }
+        let mut request = gmail_filters(ui, &mut self.gmail_draft, gone);
         ui.add_space(12.0);
         let mut open = None;
         match &self.gmail {
@@ -582,7 +594,7 @@ impl DesktopApp {
                     });
                 }
                 ui.add_space(12.0);
-                open = gmail_list(ui, data);
+                open = gmail_list(ui, data, &mut self.return_focus);
             }
             None if loading => loading_card(ui),
             None => message_card(
@@ -629,7 +641,9 @@ impl DesktopApp {
             ui.ctx().request_repaint();
         }
         if back.clicked() {
+            let from = self.opened;
             self.close_message();
+            self.return_focus = from;
             ui.ctx().request_repaint();
         }
     }
@@ -646,6 +660,7 @@ impl DesktopApp {
 
     fn close_message(&mut self) {
         self.opened = None;
+        self.return_focus = None;
         self.message = None;
         self.reveal_failed = false;
         // The read under way keeps its place, so the next one waits; its result is dropped.
@@ -2224,7 +2239,7 @@ fn show_in_folder(_: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-fn gmail_filters(ui: &mut egui::Ui, draft: &mut GmailQuery) -> Option<GmailQuery> {
+fn gmail_filters(ui: &mut egui::Ui, draft: &mut GmailQuery, focus: bool) -> Option<GmailQuery> {
     let mut submitted = false;
     egui::Grid::new("gmail-filters")
         .num_columns(4)
@@ -2243,10 +2258,15 @@ fn gmail_filters(ui: &mut egui::Ui, draft: &mut GmailQuery) -> Option<GmailQuery
     let problem = draft.problem();
     let mut cleared = false;
     ui.horizontal_wrapped(|ui| {
-        submitted |= ui
-            .add_enabled(problem.is_none(), egui::Button::new("Filtrar"))
-            .clicked();
-        cleared = ui.button("Limpar").clicked();
+        let filter = ui.add_enabled(problem.is_none(), egui::Button::new("Filtrar"));
+        let clear = ui.button("Limpar");
+        if focus {
+            // A draft with a problem disables "Filtrar".
+            let target = if problem.is_none() { &filter } else { &clear };
+            target.request_focus();
+        }
+        submitted |= filter.clicked();
+        cleared = clear.clicked();
         if let Some(problem) = problem {
             announced(ui, problem);
         }
@@ -2264,7 +2284,7 @@ fn or_else<'a>(text: &'a str, fallback: &'a str) -> &'a str {
 }
 
 // Returns the message the user asked to open.
-fn gmail_list(ui: &mut egui::Ui, data: &GmailData) -> Option<i64> {
+fn gmail_list(ui: &mut egui::Ui, data: &GmailData, focus: &mut Option<i64>) -> Option<i64> {
     if data.items.is_empty() {
         ui.label("Nenhum e-mail encontrado com esses filtros.");
         return None;
@@ -2295,7 +2315,11 @@ fn gmail_list(ui: &mut egui::Ui, data: &GmailData) -> Option<i64> {
                     let button = ui.button("Abrir mensagem");
                     let spoken = format!("Abrir mensagem: {subject}, de {sender}, {notes}");
                     button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
-                    if button.gained_focus() {
+                    let returning = focus.take_if(|id| *id == item.id).is_some();
+                    if returning {
+                        button.request_focus();
+                    }
+                    if returning || button.gained_focus() {
                         button.scroll_to_me(None);
                     }
                     if button.clicked() {
@@ -3862,6 +3886,68 @@ mod tests {
                 &format!("gmail-message-light-{size}.png"),
             );
         }
+    }
+
+    // Opens the row and goes back, both with the keyboard.
+    fn open_and_return(harness: &mut Harness<'_, DesktopApp>, row: &str) {
+        harness.get_by_role_and_label(Role::Button, row).focus();
+        for _ in 0..2 {
+            harness.step();
+            harness.key_press(egui::Key::Enter);
+            harness.step();
+            harness.step();
+        }
+        assert!(harness.state().opened.is_none());
+    }
+
+    #[test]
+    fn leaving_a_message_returns_focus_to_its_row() {
+        let mut app = gmail_app();
+        let data = app.gmail.as_mut().expect("list");
+        for (id, subject) in [(8, "Segunda"), (9, "Terceira")] {
+            let mut item = data.items[0].clone();
+            (item.id, item.subject) = (id, subject.to_owned());
+            data.items.push(item);
+        }
+        let row = |subject: &str| {
+            format!(
+                "Abrir mensagem: {subject}, de Ana <ana@example.invalid>, \
+                 Fri, 6 Feb 2026 10:00:00 -0300 · 1 anexo(s)"
+            )
+        };
+        let mut harness = harness_for(app);
+        harness.step();
+
+        open_and_return(&mut harness, &row("Segunda"));
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, &row("Segunda"))
+                .is_focused()
+        );
+
+        harness.key_press(egui::Key::Tab);
+        harness.step();
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, &row("Terceira"))
+                .is_focused()
+        );
+    }
+
+    #[test]
+    fn leaving_a_message_gone_from_the_list_focuses_the_filter_button() {
+        let mut app = open_message_app();
+        app.gmail.as_mut().expect("list").items.clear();
+        let mut harness = harness_for(app);
+        harness.step();
+
+        press(&mut harness, "Voltar para a lista");
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Filtrar")
+                .is_focused()
+        );
     }
 
     // A read of the open message that only ends when the test releases it.
