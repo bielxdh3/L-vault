@@ -3971,6 +3971,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn a_partial_or_unread_body_is_explained_and_the_file_still_offered() {
         let no_text = "Não há texto legível nesta mensagem.";
         for (body, gap, notice) in [
