@@ -116,8 +116,12 @@ pub fn read_photos(root: &Path, query: &PhotoQuery) -> Result<PhotoData, Dashboa
     let (from, to) = (query.date_from.trim(), query.date_to.trim());
     items.retain(|item| {
         let holds = |value: &str, wanted: &str| casefold(value).contains(wanted);
-        // Both ISO forms, with a space or a `T`, start with the day.
-        let day = item.date.get(..10);
+        // ISO and EXIF dates start with the day; EXIF writes it with colons.
+        let day = item
+            .date
+            .get(..10)
+            .map(|day| day.replace(':', "-"))
+            .filter(|day| parse_instant(day).is_some());
         (text.is_empty()
             || holds(&item.name, &text)
             || holds(&item.album, &text)
@@ -126,8 +130,8 @@ pub fn read_photos(root: &Path, query: &PhotoQuery) -> Result<PhotoData, Dashboa
             && (album.is_empty() || holds(&item.album, &album))
             && (camera.is_empty() || item.camera == camera)
             && (location.is_empty() || item.location == location)
-            && (from.is_empty() || day.is_some_and(|day| day >= from))
-            && (to.is_empty() || day.is_some_and(|day| day <= to))
+            && (from.is_empty() || day.as_deref().is_some_and(|day| day >= from))
+            && (to.is_empty() || day.as_deref().is_some_and(|day| day <= to))
     });
     // The rows come ordered by id, which a stable sort keeps among equals.
     match query.sort.as_str() {

@@ -141,6 +141,13 @@ fn mixed_date_forms_of_the_same_day_are_ordered_by_instant() {
     let mut newest_first = oldest_first;
     newest_first.reverse();
     assert_eq!(by(""), newest_first);
+    // Every one of them was written on that day, whatever the separators.
+    let one_day = PhotoQuery {
+        date_from: "2026-03-10".to_owned(),
+        date_to: "2026-03-10".to_owned(),
+        ..PhotoQuery::default()
+    };
+    assert_eq!(names(root.path(), one_day).len(), 5);
 }
 
 #[test]

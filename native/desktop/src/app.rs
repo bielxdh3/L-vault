@@ -4248,6 +4248,41 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_read_late_is_not_shown_on_another_item() {
+        let mut app = photos_app();
+        let data = app.photos.data.as_mut().expect("gallery");
+        data.items[1] = photo(2, "sumiu.jpg", false, None);
+        app.open_photo(1);
+        app.photos.large_read = Reader::new("lvault-photo-preview");
+        let (release, held) = mpsc::channel::<()>();
+        app.photos.large_read.start(move || {
+            let _ = held.recv();
+            let preview = Preview {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            };
+            Ok((1, Some(preview)))
+        });
+        app.open_photo(2);
+        let mut harness = harness_for(app);
+        harness.step();
+
+        // Nothing is being read for an item without a file.
+        assert!(
+            harness
+                .query_by_label("Carregando dados do cofre…")
+                .is_none()
+        );
+        release.send(()).expect("release the first preview");
+        step_until(&mut harness, |app| !app.photos.large_read.pending());
+        harness.step();
+
+        assert!(harness.state().photos.large.is_none());
+        harness.get_by_label("Prévia indisponível.");
+    }
+
+    #[test]
     fn a_file_that_is_not_a_photo_or_video_is_never_offered_for_opening() {
         let mut app = photos_app();
         app.open_photo(3);

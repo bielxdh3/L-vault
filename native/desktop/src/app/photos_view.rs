@@ -37,7 +37,8 @@ pub(super) struct Photos {
     // The item asked for; the gallery is shown while there is none.
     pub(super) opened: Option<i64>,
     pub(super) large: Texture,
-    pub(super) large_read: Reader<Option<Preview>>,
+    // The preview comes with the item it was read for, which may no longer be the one open.
+    pub(super) large_read: Reader<(i64, Option<Preview>)>,
     pub(super) thumbnails: HashMap<i64, Texture>,
     // Previews of the page shown, one at a time; dropping it stops the thread behind it.
     pub(super) incoming: Option<Receiver<(i64, Option<Preview>)>>,
@@ -128,9 +129,10 @@ impl Photos {
             }
         }
         if let Some(result) = self.large_read.poll(context)
-            && let Some(id) = self.opened
+            && let Ok((id, preview)) = result
+            && self.opened == Some(id)
         {
-            self.large = texture(context, format!("photo-large-{id}"), result.ok().flatten());
+            self.large = texture(context, format!("photo-large-{id}"), preview);
         }
         while let Some(incoming) = &self.incoming {
             match incoming.try_recv() {
@@ -292,7 +294,7 @@ impl DesktopApp {
         if let Some(file) = file {
             self.photos
                 .large_read
-                .start(move || Ok(read_preview(&file, DETAIL_SIDE)));
+                .start(move || Ok((id, read_preview(&file, DETAIL_SIDE))));
         }
     }
 
@@ -329,7 +331,9 @@ impl DesktopApp {
             announced(ui, "Não foi possível abrir o arquivo ou a pasta.");
         }
         if let Some(item) = position.and_then(|position| items.get(position)) {
-            (open, reveal) = item_detail(ui, item, &photos.large, photos.large_read.pending());
+            // The read under way may still be another item's.
+            let reading = item.file.is_some() && photos.large_read.pending();
+            (open, reveal) = item_detail(ui, item, &photos.large, reading);
         }
 
         if let Some(path) = open {
