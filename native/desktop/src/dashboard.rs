@@ -208,7 +208,7 @@ impl ManagedRoots {
 }
 
 // Removes `.`, `..` and the Windows verbatim prefix without touching the filesystem.
-fn lexical_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn lexical_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }

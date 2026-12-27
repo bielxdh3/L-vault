@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use crate::dashboard::{DashboardData, DashboardError, read_dashboard};
+use crate::gmail::{self, GmailData, GmailMessage, GmailQuery, read_gmail, read_gmail_message};
 use crate::health::{HealthData, read_health_with};
 use crate::history::{HistoryData, HistoryRun, RECENT_RUN_LIMIT, read_history};
 use crate::protection::{Replica, windows_tasks};
@@ -122,6 +123,7 @@ pub enum Screen {
     Dashboard,
     Health,
     Backups,
+    Gmail,
     Timeline,
     Reports,
     Settings,
@@ -175,6 +177,22 @@ pub struct DesktopApp {
     // The filters in the form, and the ones last applied to the list.
     timeline_draft: TimelineQuery,
     timeline_query: TimelineQuery,
+    // `None` with no Gmail read pending means the messages could not be read.
+    gmail: Option<GmailData>,
+    gmail_read: Reader<GmailData>,
+    gmail_stamp: Stamp,
+    gmail_failed: bool,
+    // The filters in the form, and the ones last applied to the list.
+    gmail_draft: GmailQuery,
+    gmail_query: GmailQuery,
+    // The message asked for; the list is shown while there is none.
+    opened: Option<i64>,
+    message: Option<GmailMessage>,
+    message_read: Reader<GmailMessage>,
+    focus_back: bool,
+    // Shows an archived file in the file manager. The tests replace it.
+    reveal: fn(&Path) -> std::io::Result<()>,
+    reveal_failed: bool,
     launcher: Launcher,
     // Where the command line is. The tests replace it.
     program: fn() -> Option<PathBuf>,
@@ -238,6 +256,18 @@ impl Default for DesktopApp {
             timeline_reset_scroll: false,
             timeline_draft: TimelineQuery::default(),
             timeline_query: TimelineQuery::default(),
+            gmail: None,
+            gmail_read: Reader::new("lvault-gmail-read"),
+            gmail_stamp: Stamp::default(),
+            gmail_failed: false,
+            gmail_draft: GmailQuery::default(),
+            gmail_query: GmailQuery::default(),
+            opened: None,
+            message: None,
+            message_read: Reader::new("lvault-gmail-message"),
+            focus_back: false,
+            reveal: show_in_folder,
+            reveal_failed: false,
             launcher: Arc::new(launch),
             program: installed_program,
             request: None,
@@ -295,6 +325,7 @@ impl DesktopApp {
             Screen::Dashboard => self.dashboard_content(ui),
             Screen::Health => self.health_content(ui),
             Screen::Backups => self.backups_content(ui),
+            Screen::Gmail => self.gmail_content(ui),
             Screen::Timeline => self.timeline_content(ui),
             Screen::Reports => self.reports_content(ui),
             Screen::Settings => self.settings_content(ui),
@@ -309,6 +340,7 @@ impl DesktopApp {
             Screen::Dashboard => matches!(self.dashboard, DashboardState::Loading),
             Screen::Health => self.health_loading(),
             Screen::Timeline => self.timeline_loading(),
+            Screen::Gmail => self.gmail_loading(),
             Screen::Settings => self.settings_loading(),
             // Following a run reads again behind the list, which stays on screen.
             Screen::Backups | Screen::Reports => self.history_loading(),
@@ -354,6 +386,7 @@ impl DesktopApp {
             Screen::Health => self.health_failed && self.health.is_some(),
             Screen::Backups | Screen::Reports => self.history_failed && self.history.is_some(),
             Screen::Timeline => self.timeline_failed && self.timeline.is_some(),
+            Screen::Gmail => self.gmail_failed && self.gmail.is_some(),
             Screen::Settings => self.settings_old && self.settings.is_some(),
         }
     }
@@ -493,7 +526,11 @@ impl DesktopApp {
         let mut request = timeline_filters(ui, &mut self.timeline_draft, data);
         ui.add_space(12.0);
         // Keep the same pager widgets during a read so disabling them preserves their identity.
-        if let Some(page) = timeline_pages(ui, data, !loading) {
+        if let Some(page) = page_bar(
+            ui,
+            (data.total, data.page, data.items.len(), PAGE_SIZE),
+            !loading,
+        ) {
             request = Some(TimelineQuery {
                 page,
                 ..self.timeline_query.clone()
@@ -510,6 +547,121 @@ impl DesktopApp {
             self.timeline_query = query;
             self.load_timeline();
             ui.ctx().request_repaint();
+        }
+    }
+
+    fn gmail_content(&mut self, ui: &mut egui::Ui) {
+        self.header(
+            ui,
+            "Gmail",
+            "E-mails guardados no cofre. Somente leitura; o conteúdo é exibido como texto.",
+        );
+        if self.opened.is_some() {
+            self.message_content(ui);
+            return;
+        }
+        let loading = self.gmail_loading();
+        if self.gmail.is_none() && self.dashboard_root.is_none() {
+            message_card(
+                ui,
+                "Nenhum cofre aberto",
+                "Abra um cofre para ver os e-mails.",
+            );
+            return;
+        }
+        let mut request = gmail_filters(ui, &mut self.gmail_draft);
+        ui.add_space(12.0);
+        let mut open = None;
+        match &self.gmail {
+            Some(data) => {
+                let pages = (data.total, data.page, data.items.len(), gmail::PAGE_SIZE);
+                if let Some(page) = page_bar(ui, pages, true) {
+                    request = Some(GmailQuery {
+                        page,
+                        ..self.gmail_query.clone()
+                    });
+                }
+                ui.add_space(12.0);
+                open = gmail_list(ui, data);
+            }
+            None if loading => loading_card(ui),
+            None => message_card(
+                ui,
+                "Gmail indisponível",
+                "Não foi possível ler os e-mails do índice local.",
+            ),
+        }
+
+        if let Some(query) = request {
+            self.gmail_query = query;
+            self.gmail = None;
+            self.gmail_failed = false;
+            self.load_gmail();
+            ui.ctx().request_repaint();
+        }
+        if let Some(id) = open {
+            self.open_message(id);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn message_content(&mut self, ui: &mut egui::Ui) {
+        let back = ui.button("Voltar para a lista");
+        if std::mem::take(&mut self.focus_back) {
+            back.request_focus();
+        }
+        ui.add_space(8.0);
+        if self.reveal_failed {
+            announced(ui, "Não foi possível abrir a pasta do arquivo.");
+        }
+        let mut reveal = None;
+        match &self.message {
+            Some(message) => reveal = render_message(ui, message),
+            None if self.message_read.pending() => loading_card(ui),
+            None => message_card(
+                ui,
+                "Mensagem indisponível",
+                "Não foi possível ler esta mensagem no índice local.",
+            ),
+        }
+        if let Some(path) = reveal {
+            self.reveal_failed = (self.reveal)(&path).is_err();
+            ui.ctx().request_repaint();
+        }
+        if back.clicked() {
+            self.close_message();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn open_message(&mut self, id: i64) {
+        if let Some(root) = self.dashboard_root.clone() {
+            self.close_message();
+            self.opened = Some(id);
+            self.focus_back = true;
+            self.message_read
+                .start(move || read_gmail_message(&root, id));
+        }
+    }
+
+    fn close_message(&mut self) {
+        self.opened = None;
+        self.message = None;
+        self.reveal_failed = false;
+        self.message_read = Reader::new(self.message_read.name);
+    }
+
+    fn gmail_loading(&self) -> bool {
+        self.gmail.is_none() && !self.gmail_failed && self.gmail_read.pending()
+    }
+
+    fn load_gmail(&mut self) {
+        if let Some(root) = self.dashboard_root.clone() {
+            let query = self.gmail_query.clone();
+            let read = self
+                .gmail_stamp
+                .before(&self.watch, &root, move |root| read_gmail(root, &query));
+            self.gmail_read.start(read);
         }
     }
 
@@ -870,6 +1022,8 @@ impl DesktopApp {
         if self.dashboard_root.as_ref() != Some(&root) {
             self.timeline_draft = TimelineQuery::default();
             self.timeline_query = TimelineQuery::default();
+            self.gmail_draft = GmailQuery::default();
+            self.gmail_query = GmailQuery::default();
             // A refresh of the same vault keeps the last reading until the new one arrives.
             self.settings = None;
             self.settings_old = false;
@@ -893,6 +1047,14 @@ impl DesktopApp {
             self.load_timeline();
         } else {
             self.timeline_read.queued = None;
+        }
+        self.close_message();
+        self.gmail = None;
+        self.gmail_failed = false;
+        self.gmail_stamp = Stamp::default();
+        self.gmail_read = Reader::new(self.gmail_read.name);
+        if self.screen == Screen::Gmail {
+            self.load_gmail();
         }
         self.dashboard_stamp = Stamp::default();
         self.health_stamp = Stamp::default();
@@ -978,6 +1140,14 @@ impl DesktopApp {
                 self.settings = Some(read);
             }
         }
+        if let Some(result) = self.gmail_read.poll(context) {
+            self.gmail_failed = result.is_err();
+            self.gmail_stamp.finish(result.is_ok());
+            self.gmail = result.ok().or_else(|| self.gmail.take());
+        }
+        if let Some(result) = self.message_read.poll(context) {
+            self.message = result.ok();
+        }
         if let Some(result) = self.timeline_read.poll(context) {
             let refreshing = std::mem::take(&mut self.timeline_refreshing);
             if !self.timeline_invalidated {
@@ -1011,6 +1181,12 @@ impl DesktopApp {
         if self.history_stamp.outdated(version) && !self.history_read.pending() {
             let read = self.history_stamp.before(&self.watch, root, read_history);
             self.history_read.start(read);
+        }
+        if self.screen == Screen::Gmail
+            && self.gmail_stamp.outdated(version)
+            && !self.gmail_read.pending()
+        {
+            self.load_gmail();
         }
         if self.screen == Screen::Timeline
             && !self.timeline_invalidated
@@ -1067,6 +1243,20 @@ impl DesktopApp {
             .clicked()
         {
             self.screen = Screen::Backups;
+        }
+
+        if ui
+            .add_sized(
+                [NAVIGATION_WIDTH - 28.0, 42.0],
+                egui::Button::new("Gmail").selected(self.screen == Screen::Gmail),
+            )
+            .clicked()
+        {
+            self.screen = Screen::Gmail;
+            if self.gmail.is_none() && !self.gmail_read.pending() {
+                self.gmail_failed = false;
+                self.load_gmail();
+            }
         }
 
         if ui
@@ -1854,22 +2044,26 @@ fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) -> bool
 }
 
 // The range shown and the page buttons. Returns the page the user asked for.
-fn timeline_pages(ui: &mut egui::Ui, data: &TimelineData, available: bool) -> Option<usize> {
-    if data.total == 0 {
+fn page_bar(
+    ui: &mut egui::Ui,
+    (total, page, shown, size): (usize, usize, usize, usize),
+    available: bool,
+) -> Option<usize> {
+    if total == 0 {
         return None;
     }
-    let first = (data.page - 1) * PAGE_SIZE + 1;
-    let last = first + data.items.len() - 1;
-    let pages = data.total.div_ceil(PAGE_SIZE);
+    let first = (page - 1) * size + 1;
+    let last = first + shown - 1;
+    let pages = total.div_ceil(size);
     let mut wanted = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("Itens {first}-{last} de {}", data.total));
-        if timeline_page_button(ui, "Página anterior", available, data.page > 1).clicked() {
-            wanted = Some(data.page - 1);
+        ui.label(format!("Itens {first}-{last} de {total}"));
+        if timeline_page_button(ui, "Página anterior", available, page > 1).clicked() {
+            wanted = Some(page - 1);
         }
-        ui.label(format!("Página {} de {pages}", data.page));
-        if timeline_page_button(ui, "Próxima página", available, data.page < pages).clicked() {
-            wanted = Some(data.page + 1);
+        ui.label(format!("Página {page} de {pages}"));
+        if timeline_page_button(ui, "Próxima página", available, page < pages).clicked() {
+            wanted = Some(page + 1);
         }
     });
     wanted
@@ -2001,6 +2195,200 @@ fn metric(ui: &mut egui::Ui, label: &'static str, value: String) {
             ui.label(label);
         });
     });
+}
+
+// The path is one argument of the system's file manager. Attachments are never opened or run here.
+#[cfg(windows)]
+fn show_in_folder(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+
+    let windows = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|folder| folder.is_absolute())
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    // A Windows file name cannot hold a quote, so the quoting cannot be broken out of.
+    std::process::Command::new(windows.join("explorer.exe"))
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(not(windows))]
+fn show_in_folder(_: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn gmail_filters(ui: &mut egui::Ui, draft: &mut GmailQuery) -> Option<GmailQuery> {
+    let mut submitted = false;
+    egui::Grid::new("gmail-filters")
+        .num_columns(4)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            submitted |= field(
+                ui,
+                "Buscar",
+                "Assunto, remetente ou trecho",
+                &mut draft.text,
+            );
+            submitted |= field(ui, "Remetente", "", &mut draft.sender);
+            ui.end_row();
+            submitted |= field(ui, "Data inicial", "AAAA-MM-DD", &mut draft.date_from);
+            submitted |= field(ui, "Data final", "AAAA-MM-DD", &mut draft.date_to);
+            ui.end_row();
+        });
+    ui.checkbox(&mut draft.with_attachments, "Com anexos");
+    ui.add_space(8.0);
+
+    let problem = draft.problem();
+    let mut cleared = false;
+    ui.horizontal_wrapped(|ui| {
+        submitted |= ui
+            .add_enabled(problem.is_none(), egui::Button::new("Filtrar"))
+            .clicked();
+        cleared = ui.button("Limpar").clicked();
+        if let Some(problem) = problem {
+            announced(ui, problem);
+        }
+    });
+
+    if cleared {
+        *draft = GmailQuery::default();
+        return Some(GmailQuery::default());
+    }
+    (submitted && problem.is_none()).then(|| draft.clone())
+}
+
+fn or_else<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    if text.is_empty() { fallback } else { text }
+}
+
+// Returns the message the user asked to open.
+fn gmail_list(ui: &mut egui::Ui, data: &GmailData) -> Option<i64> {
+    if data.items.is_empty() {
+        ui.label("Nenhum e-mail encontrado com esses filtros.");
+        return None;
+    }
+    let mut open = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("gmail", data.page))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for item in &data.items {
+                let sender = or_else(&item.sender, "(remetente desconhecido)");
+                let subject = or_else(&item.subject, "(sem assunto)");
+                let mut notes = or_else(&item.date, "Data não identificada").to_owned();
+                if item.attachments > 0 {
+                    notes += &format!(" · {} anexo(s)", item.attachments);
+                }
+                if !item.exists {
+                    notes += " · Arquivo ausente";
+                }
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(egui::RichText::new(subject).strong());
+                    ui.label(sender);
+                    if !item.snippet.is_empty() {
+                        ui.label(excerpt(&item.snippet));
+                    }
+                    ui.label(&notes);
+                    let button = ui.button("Abrir mensagem");
+                    let spoken = format!("Abrir mensagem: {subject}, de {sender}, {notes}");
+                    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
+                    if button.gained_focus() {
+                        button.scroll_to_me(None);
+                    }
+                    if button.clicked() {
+                        open = Some(item.id);
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+    open
+}
+
+// A button that asks for one archived file to be shown; the name keeps the buttons apart.
+fn reveal_button(ui: &mut egui::Ui, name: &str) -> bool {
+    let button = ui.button("Mostrar na pasta");
+    let spoken = format!("Mostrar na pasta: {name}");
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    button.clicked()
+}
+
+// Returns the file the user asked to see.
+fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> {
+    let mut reveal = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("gmail-message", message.id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let subject = or_else(&message.subject, "(sem assunto)");
+            let title = ui.heading(subject);
+            title.widget_info(|| WidgetInfo::labeled(Role::Heading, true, subject));
+            for (name, value) in [
+                ("De", &message.sender),
+                ("Para", &message.recipients),
+                ("Cc", &message.cc),
+                ("Data", &message.date),
+            ] {
+                if !value.is_empty() {
+                    ui.label(format!("{name}: {value}"));
+                }
+            }
+            match &message.file {
+                Some(file) => {
+                    if reveal_button(ui, "arquivo do e-mail") {
+                        reveal = Some(file.clone());
+                    }
+                }
+                None => {
+                    ui.label("Arquivo .eml ausente no disco.");
+                }
+            }
+            if !message.attachments.is_empty() {
+                ui.add_space(12.0);
+                heading(ui, "Anexos");
+                for (index, attachment) in message.attachments.iter().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.label(format!(
+                            "{} · {} · {} bytes",
+                            or_else(&attachment.name, "(sem nome)"),
+                            or_else(&attachment.mime_type, "tipo desconhecido"),
+                            attachment.size_bytes
+                        ));
+                        match &attachment.file {
+                            Some(file) => {
+                                if reveal_button(ui, &attachment.name) {
+                                    reveal = Some(file.clone());
+                                }
+                            }
+                            None => {
+                                ui.label("Anexo ausente no disco.");
+                            }
+                        }
+                    });
+                }
+            }
+            ui.add_space(12.0);
+            match &message.body {
+                Some(body) => {
+                    if ui.button("Copiar texto").clicked() {
+                        ui.ctx().copy_text(body.clone());
+                    }
+                    if message.body_cut {
+                        ui.label("Texto cortado por ser longo demais; o completo está no arquivo.");
+                    }
+                    ui.label(body);
+                }
+                None => {
+                    ui.label("Não há texto legível nesta mensagem.");
+                }
+            }
+        });
+    reveal
 }
 
 #[cfg(test)]
@@ -3339,6 +3727,126 @@ mod tests {
         }
     }
 
+    fn gmail_app() -> DesktopApp {
+        DesktopApp {
+            screen: Screen::Gmail,
+            dashboard_root: Some(PathBuf::from("C:/synthetic-missing-vault")),
+            gmail: Some(GmailData {
+                items: vec![gmail::GmailSummary {
+                    id: 7,
+                    sender: "Ana <ana@example.invalid>".to_owned(),
+                    subject: "Orçamento sintético".to_owned(),
+                    snippet: "Segue o orçamento".to_owned(),
+                    date: "Fri, 6 Feb 2026 10:00:00 -0300".to_owned(),
+                    attachments: 1,
+                    exists: true,
+                }],
+                total: 1,
+                page: 1,
+            }),
+            ..DesktopApp::default()
+        }
+    }
+
+    fn synthetic_message() -> GmailMessage {
+        GmailMessage {
+            id: 7,
+            sender: "Ana <ana@example.invalid>".to_owned(),
+            recipients: "bia@example.invalid".to_owned(),
+            subject: "Orçamento sintético".to_owned(),
+            date: "Fri, 6 Feb 2026 10:00:00 -0300".to_owned(),
+            body: Some("Olá, segue o orçamento.".to_owned()),
+            file: Some(PathBuf::from("C:/synthetic/vault/mensagem.eml")),
+            attachments: vec![gmail::GmailAttachment {
+                name: "orcamento.pdf".to_owned(),
+                mime_type: "application/pdf".to_owned(),
+                size_bytes: 1024,
+                file: Some(PathBuf::from("C:/synthetic/vault/orcamento.pdf")),
+            }],
+            ..GmailMessage::default()
+        }
+    }
+
+    fn open_message_app() -> DesktopApp {
+        DesktopApp {
+            opened: Some(7),
+            message: Some(synthetic_message()),
+            ..gmail_app()
+        }
+    }
+
+    #[test]
+    fn gmail_lists_messages_with_a_named_open_action() {
+        let mut harness = harness_for(gmail_app());
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Heading, "Gmail");
+        harness.get_by_role_and_label(Role::Button, "Filtrar");
+        harness.get_by_role_and_label(
+            Role::Button,
+            "Abrir mensagem: Orçamento sintético, de Ana <ana@example.invalid>, \
+             Fri, 6 Feb 2026 10:00:00 -0300 · 1 anexo(s)",
+        );
+    }
+
+    #[test]
+    fn an_open_message_shows_its_text_and_reveals_only_the_chosen_file() {
+        static SHOWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let mut app = open_message_app();
+        app.reveal = |path| {
+            SHOWN.lock().expect("record").push(path.to_owned());
+            Ok(())
+        };
+        let mut harness = harness_for(app);
+        harness.step();
+
+        harness.get_by_label("Olá, segue o orçamento.");
+        press(&mut harness, "Mostrar na pasta: orcamento.pdf");
+        assert_eq!(
+            *SHOWN.lock().expect("record"),
+            [PathBuf::from("C:/synthetic/vault/orcamento.pdf")]
+        );
+
+        press(&mut harness, "Voltar para a lista");
+        assert!(harness.state().opened.is_none());
+        assert!(harness.query_by_label("Olá, segue o orçamento.").is_none());
+    }
+
+    #[test]
+    fn another_vault_closes_the_message_and_clears_the_gmail_filters() {
+        let mut app = open_message_app();
+        app.gmail_draft.text = "antigo".to_owned();
+        app.gmail_query.text = "antigo".to_owned();
+
+        app.load_root(PathBuf::from("C:/another-synthetic-vault"));
+
+        assert!(app.opened.is_none());
+        assert!(app.message.is_none());
+        assert_eq!(app.gmail_draft, GmailQuery::default());
+        assert_eq!(app.gmail_query, GmailQuery::default());
+    }
+
+    #[test]
+    fn gmail_screens_have_a_1280_pixel_render_and_one_at_the_minimum_window() {
+        for (width, height) in [(1280, 800), (900, 620)] {
+            let size = format!("{width}x{height}");
+            render_evidence(
+                gmail_app(),
+                egui::Theme::Dark,
+                (width, height),
+                0,
+                &format!("gmail-dark-{size}"),
+            );
+            render_evidence(
+                open_message_app(),
+                egui::Theme::Light,
+                (width, height),
+                0,
+                &format!("gmail-message-light-{size}"),
+            );
+        }
+    }
+
     fn synthetic_history(runs: i64) -> HistoryData {
         HistoryData {
             runs: (1..=runs)
@@ -4464,6 +4972,7 @@ mod tests {
             Screen::Dashboard,
             Screen::Health,
             Screen::Backups,
+            Screen::Gmail,
             Screen::Timeline,
             Screen::Reports,
         ] {
@@ -4471,6 +4980,7 @@ mod tests {
             let (mut app, _, _) = vault_app(screen, "old-read");
             app.health = Some(synthetic_health());
             app.timeline = Some(synthetic_timeline());
+            app.gmail = gmail_app().gmail;
             let root = app.dashboard_root.clone().expect("synthetic root");
             let mut harness = harness_for(app);
             assert!(harness.query_by_label(NOT_UPDATED).is_none());

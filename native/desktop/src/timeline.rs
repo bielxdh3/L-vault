@@ -27,16 +27,21 @@ pub struct TimelineQuery {
 impl TimelineQuery {
     /// Why the dates cannot be applied, in the words shown to the user.
     pub fn problem(&self) -> Option<&'static str> {
-        let (from, to) = (self.date_from.trim(), self.date_to.trim());
-        if [from, to]
-            .iter()
-            .any(|value| !value.is_empty() && parse_date(value).is_none())
-        {
-            return Some("Use datas no formato AAAA-MM-DD.");
-        }
-        (!from.is_empty() && !to.is_empty() && from > to)
-            .then_some("A data inicial não pode ser depois da data final.")
+        date_range_problem(&self.date_from, &self.date_to)
     }
+}
+
+// Why a typed date range cannot be applied, in the words shown to the user.
+pub(crate) fn date_range_problem(from: &str, to: &str) -> Option<&'static str> {
+    let (from, to) = (from.trim(), to.trim());
+    if [from, to]
+        .iter()
+        .any(|value| !value.is_empty() && parse_date(value).is_none())
+    {
+        return Some("Use datas no formato AAAA-MM-DD.");
+    }
+    (!from.is_empty() && !to.is_empty() && from > to)
+        .then_some("A data inicial não pode ser depois da data final.")
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -618,7 +623,7 @@ fn parse_offset(value: &str) -> Option<i64> {
 }
 
 // An e-mail `Date` header (RFC 2822) as ISO text. `None` for anything else.
-fn email_date(header: &str) -> Option<String> {
+pub(crate) fn email_date(header: &str) -> Option<String> {
     let header = header.split('(').next()?;
     // The optional weekday ends at the first comma.
     let header = header.split_once(',').map_or(header, |(_, rest)| rest);

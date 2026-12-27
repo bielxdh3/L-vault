@@ -1,0 +1,278 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use lvault_desktop::gmail::{BODY_LIMIT, GmailQuery, PAGE_SIZE, read_gmail, read_gmail_message};
+use rusqlite::{Connection, params};
+
+static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("lvault-gmail-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(root.join("db")).expect("create disposable test root");
+        std::fs::create_dir_all(root.join("vault")).expect("create vault folder");
+        Self(root)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    // Returns the path as the index records it.
+    fn file(&self, name: &str, content: &[u8]) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, content).expect("write synthetic file");
+        path.to_string_lossy().into_owned()
+    }
+
+    // The columns of `db.py` that the Gmail screen reads.
+    fn index(&self) -> Connection {
+        let connection =
+            Connection::open(self.0.join("db/localvault.sqlite")).expect("create synthetic index");
+        connection
+            .execute_batch(
+                "CREATE TABLE gmail_messages (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT, sender TEXT,
+                     recipients TEXT, cc TEXT, message_date TEXT, snippet TEXT, eml_path TEXT
+                 );
+                 CREATE TABLE gmail_attachments (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, gmail_message_id INTEGER,
+                     filename TEXT, path TEXT, size INTEGER, mime_type TEXT
+                 );
+                 CREATE TABLE gmail_bodies (
+                     gmail_message_id INTEGER PRIMARY KEY, body_text TEXT, body_html_path TEXT
+                 );",
+            )
+            .expect("create synthetic schema");
+        connection
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn add(index: &Connection, sender: &str, subject: &str, date: &str, eml: Option<&str>) -> i64 {
+    index
+        .execute(
+            "INSERT INTO gmail_messages (sender, subject, message_date, eml_path, snippet)
+             VALUES (?1, ?2, ?3, ?4, 'Fish &amp; chips &#39;hoje&#39;')",
+            params![sender, subject, date, eml],
+        )
+        .expect("insert synthetic message");
+    index.last_insert_rowid()
+}
+
+fn subjects(root: &Path, query: GmailQuery) -> Vec<String> {
+    let data = read_gmail(root, &query).expect("read synthetic mail");
+    data.items.into_iter().map(|item| item.subject).collect()
+}
+
+#[test]
+fn messages_are_ordered_and_filtered_by_their_parsed_date() {
+    let root = TestRoot::new();
+    let index = root.index();
+    // As text these sort "Tue" > "Fri"; as dates the Friday one is newer.
+    add(
+        &index,
+        "a@example.invalid",
+        "antiga",
+        "Tue, 6 Jan 2026 10:00:00 -0300",
+        None,
+    );
+    add(
+        &index,
+        "b@example.invalid",
+        "nova",
+        "Fri, 6 Feb 2026 10:00:00 -0300",
+        None,
+    );
+    add(&index, "c@example.invalid", "sem data", "", None);
+
+    let all = GmailQuery::default();
+    assert_eq!(subjects(root.path(), all), ["nova", "antiga", "sem data"]);
+
+    let january = GmailQuery {
+        date_from: "2026-01-01".to_owned(),
+        date_to: "2026-01-31".to_owned(),
+        ..GmailQuery::default()
+    };
+    assert_eq!(subjects(root.path(), january), ["antiga"]);
+}
+
+#[test]
+fn text_sender_and_attachment_filters_narrow_the_list() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let with = add(&index, "Ana <ana@example.invalid>", "Orçamento", "", None);
+    add(&index, "Bia <bia@example.invalid>", "Viagem", "", None);
+    index
+        .execute(
+            "INSERT INTO gmail_attachments (gmail_message_id, filename) VALUES (?1, 'a.pdf')",
+            [with],
+        )
+        .expect("insert synthetic attachment");
+
+    let by = |text: &str, sender: &str, with_attachments| GmailQuery {
+        text: text.to_owned(),
+        sender: sender.to_owned(),
+        with_attachments,
+        ..GmailQuery::default()
+    };
+    assert_eq!(subjects(root.path(), by("ORÇA", "", false)), ["Orçamento"]);
+    assert_eq!(subjects(root.path(), by("", "bia@", false)), ["Viagem"]);
+    assert_eq!(subjects(root.path(), by("", "", true)), ["Orçamento"]);
+    // The snippet's entities are decoded, and searched as shown.
+    assert_eq!(
+        subjects(root.path(), by("fish & chips 'hoje'", "", false)).len(),
+        2
+    );
+    let data = read_gmail(root.path(), &by("", "ana", false)).expect("read synthetic mail");
+    assert_eq!(data.items[0].sender, "Ana <ana@example.invalid>");
+    assert_eq!(data.items[0].snippet, "Fish & chips 'hoje'");
+    assert_eq!(data.items[0].attachments, 1);
+}
+
+#[test]
+fn the_list_is_paged_and_a_page_past_the_end_shows_the_last() {
+    let root = TestRoot::new();
+    let index = root.index();
+    for number in 0..PAGE_SIZE + 1 {
+        add(&index, "a@example.invalid", &number.to_string(), "", None);
+    }
+
+    let data = read_gmail(
+        root.path(),
+        &GmailQuery {
+            page: 9,
+            ..GmailQuery::default()
+        },
+    )
+    .expect("read synthetic mail");
+
+    assert_eq!(
+        (data.page, data.total, data.items.len()),
+        (2, PAGE_SIZE + 1, 1)
+    );
+}
+
+#[test]
+fn a_message_without_a_stored_body_is_read_from_its_file() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let eml = root.file(
+        "vault/takeout.eml",
+        b"From: a@example.invalid\r\nSubject: oi\r\nMIME-Version: 1.0\r\n\
+          Content-Type: text/plain; charset=iso-8859-1\r\n\
+          Content-Transfer-Encoding: quoted-printable\r\n\r\nOl=E1, tudo bem?\r\n",
+    );
+    let id = add(&index, "a@example.invalid", "oi", "", Some(&eml));
+
+    let message = read_gmail_message(root.path(), id).expect("read synthetic message");
+
+    assert_eq!(
+        message.body.as_deref().map(str::trim),
+        Some("Olá, tudo bem?")
+    );
+    assert!(message.file.is_some());
+    assert!(!message.body_cut);
+}
+
+#[test]
+fn an_html_body_is_shown_as_text_without_markup_or_scripts() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let html = root.file(
+        "vault/body.html",
+        b"<html><head><style>p{color:red}</style></head><body><p>Ol&aacute;</p>\
+          <script>steal()</script><img src=\"http://tracker.invalid/x\"></body></html>",
+    );
+    let id = add(&index, "a@example.invalid", "html", "", None);
+    index
+        .execute(
+            "INSERT INTO gmail_bodies VALUES (?1, '', ?2)",
+            params![id, html],
+        )
+        .expect("insert synthetic body");
+
+    let body = read_gmail_message(root.path(), id)
+        .expect("read synthetic message")
+        .body
+        .expect("a body");
+
+    assert!(body.contains("Olá"), "{body}");
+    for hidden in ["<", "steal", "color", "tracker"] {
+        assert!(!body.contains(hidden), "{hidden} in {body}");
+    }
+}
+
+#[test]
+fn files_outside_the_vault_are_neither_read_nor_offered() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let outside = root.file("outside.eml", b"Subject: x\r\n\r\nsegredo\r\n");
+    let id = add(&index, "a@example.invalid", "fora", "", Some(&outside));
+    index
+        .execute(
+            "INSERT INTO gmail_bodies VALUES (?1, NULL, ?2)",
+            params![id, outside],
+        )
+        .expect("insert synthetic body");
+    index
+        .execute(
+            "INSERT INTO gmail_attachments (gmail_message_id, filename, path)
+             VALUES (?1, 'x.txt', ?2)",
+            params![id, outside],
+        )
+        .expect("insert synthetic attachment");
+
+    let message = read_gmail_message(root.path(), id).expect("read synthetic message");
+
+    assert_eq!(message.body, None);
+    assert_eq!(message.file, None);
+    assert_eq!(message.attachments[0].name, "x.txt");
+    assert_eq!(message.attachments[0].file, None);
+    let list = read_gmail(root.path(), &GmailQuery::default()).expect("read synthetic mail");
+    assert!(!list.items[0].exists);
+}
+
+#[test]
+fn a_huge_body_is_cut_for_the_screen() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let id = add(&index, "a@example.invalid", "grande", "", None);
+    index
+        .execute(
+            "INSERT INTO gmail_bodies VALUES (?1, ?2, NULL)",
+            params![id, "á".repeat(BODY_LIMIT + 1)],
+        )
+        .expect("insert synthetic body");
+
+    let message = read_gmail_message(root.path(), id).expect("read synthetic message");
+
+    assert!(message.body_cut);
+    assert_eq!(
+        message.body.map(|body| body.chars().count()),
+        Some(BODY_LIMIT)
+    );
+}
+
+#[test]
+fn reading_leaves_the_index_unchanged() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let id = add(&index, "a@example.invalid", "oi", "", None);
+    drop(index);
+    let database = root.path().join("db/localvault.sqlite");
+    let before = std::fs::read(&database).expect("read index");
+
+    read_gmail(root.path(), &GmailQuery::default()).expect("read synthetic mail");
+    read_gmail_message(root.path(), id).expect("read synthetic message");
+
+    assert_eq!(std::fs::read(database).expect("read index"), before);
+}

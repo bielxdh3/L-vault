@@ -1,6 +1,7 @@
 mod app;
 
 pub mod dashboard;
+pub mod gmail;
 pub mod health;
 pub mod history;
 pub mod protection;
