@@ -31,6 +31,10 @@ pub(super) struct Photos {
     pub(super) read: Reader<PhotoData>,
     pub(super) stamp: Stamp,
     pub(super) failed: bool,
+    // The user asked for another page or filter; the old data only holds the screen meanwhile.
+    requested: bool,
+    // The page asked for could not be read, so "Filtrar" takes the keyboard.
+    refocus: bool,
     // The filters in the form, and the ones last applied to the gallery.
     pub(super) draft: PhotoQuery,
     pub(super) query: PhotoQuery,
@@ -57,6 +61,8 @@ impl Default for Photos {
             read: Reader::new("lvault-photos-read"),
             stamp: Stamp::default(),
             failed: false,
+            requested: false,
+            refocus: false,
             draft: PhotoQuery::default(),
             query: PhotoQuery::default(),
             opened: None,
@@ -86,6 +92,8 @@ impl Photos {
         self.close();
         self.data = None;
         self.failed = false;
+        self.requested = false;
+        self.refocus = false;
         self.stamp = Stamp::default();
         self.thumbnails.clear();
         self.incoming = None;
@@ -114,6 +122,7 @@ impl Photos {
             .opened
             .is_some_and(|id| !data.items.iter().any(|item| item.id == id))
         {
+            self.return_to = self.opened;
             self.close();
         }
         self.data = Some(data);
@@ -123,9 +132,18 @@ impl Photos {
         if let Some(result) = self.read.poll(context) {
             self.failed = result.is_err();
             self.stamp.finish(result.is_ok());
-            // A failed refresh, as while a backup writes, keeps the gallery.
-            if let Ok(data) = result {
-                self.publish(data);
+            // A failed refresh, as while a backup writes, keeps the gallery, but the old one
+            // never stands for another request.
+            let requested = std::mem::take(&mut self.requested);
+            match result {
+                Ok(data) => self.publish(data),
+                Err(_) if requested => {
+                    self.data = None;
+                    self.thumbnails.clear();
+                    self.incoming = None;
+                    self.refocus = true;
+                }
+                Err(_) => {}
             }
         }
         if let Some(result) = self.large_read.poll(context)
@@ -203,7 +221,8 @@ fn open_with_default(_: &Path) -> std::io::Result<()> {
 
 impl DesktopApp {
     pub(super) fn photos_loading(&self) -> bool {
-        self.photos.data.is_none() && !self.photos.failed && self.photos.read.pending()
+        let photos = &self.photos;
+        (photos.requested || photos.data.is_none() && !photos.failed) && photos.read.pending()
     }
 
     pub(super) fn load_photos(&mut self) {
@@ -236,15 +255,26 @@ impl DesktopApp {
             );
             return;
         }
-        let request = filters(ui, &mut self.photos.draft, self.photos.data.as_ref());
-        let mut request = request;
+        // A card no longer listed, or a page that failed, hands the focus to the filter button.
+        let photos = &mut self.photos;
+        let gone = !loading
+            && photos.return_to.is_some_and(|id| {
+                let listed = |data: &PhotoData| data.items.iter().any(|item| item.id == id);
+                !photos.data.as_ref().is_some_and(listed)
+            });
+        if gone {
+            photos.return_to = None;
+        }
+        // Someone already typing the next search keeps the field.
+        let refocus = std::mem::take(&mut photos.refocus) && !ui.ctx().text_edit_focused();
+        let mut request = filters(ui, &mut photos.draft, photos.data.as_ref(), gone || refocus);
         ui.add_space(12.0);
         let mut open = None;
-        let photos = &mut self.photos;
         match &photos.data {
             Some(data) => {
                 let pages = (data.total, data.page, data.items.len(), PAGE_SIZE);
-                if let Some(page) = page_bar(ui, pages, true) {
+                // The same pager widgets stay through a read, so the focused one keeps its identity.
+                if let Some(page) = page_bar(ui, pages, !loading) {
                     request = Some(PhotoQuery {
                         page,
                         ..photos.query.clone()
@@ -252,14 +282,18 @@ impl DesktopApp {
                 }
                 ui.add_space(8.0);
                 let by_month = matches!(photos.query.sort.as_str(), "" | "date_asc");
-                open = gallery(
-                    ui,
-                    data,
-                    &photos.thumbnails,
-                    photos.incoming.is_some(),
-                    by_month,
-                    &mut photos.return_to,
-                );
+                if loading {
+                    loading_card(ui);
+                } else {
+                    open = gallery(
+                        ui,
+                        data,
+                        &photos.thumbnails,
+                        photos.incoming.is_some(),
+                        by_month,
+                        &mut photos.return_to,
+                    );
+                }
             }
             None if loading => loading_card(ui),
             None => message_card(
@@ -271,12 +305,18 @@ impl DesktopApp {
 
         if let Some(query) = request {
             self.photos.query = query;
-            self.photos.forget();
+            self.photos.failed = false;
+            self.photos.return_to = None;
             self.load_photos();
+            self.photos.requested = self.photos.read.pending();
+            if !self.photos.requested {
+                self.photos.forget();
+            }
             ui.ctx().request_repaint();
         }
         if let Some(id) = open {
             self.open_photo(id);
+            self.photos.focus_back = true;
             ui.ctx().request_repaint();
         }
     }
@@ -284,7 +324,6 @@ impl DesktopApp {
     pub(super) fn open_photo(&mut self, id: i64) {
         self.photos.close();
         self.photos.opened = Some(id);
-        self.photos.focus_back = true;
         let file = self
             .photos
             .data
@@ -318,10 +357,12 @@ impl DesktopApp {
             }
             back = button.clicked();
             for (label, id) in [("Anterior", previous), ("Próxima", next)] {
-                if ui
-                    .add_enabled(id.is_some(), egui::Button::new(label))
-                    .clicked()
-                {
+                let step = ui.add_enabled(id.is_some(), egui::Button::new(label));
+                // At an end of the list the button under the keyboard stops working.
+                if id.is_none() && step.lost_focus() {
+                    button.request_focus();
+                }
+                if step.clicked() {
                     go = id;
                 }
             }
@@ -333,7 +374,11 @@ impl DesktopApp {
         if let Some(item) = position.and_then(|position| items.get(position)) {
             // The read under way may still be another item's.
             let reading = item.file.is_some() && photos.large_read.pending();
-            (open, reveal) = item_detail(ui, item, &photos.large, reading);
+            // A fixed id: the failure message above must not rename the buttons below it.
+            let fixed = egui::UiBuilder::new().id(egui::Id::new("photo-detail"));
+            (open, reveal) = ui
+                .scope_builder(fixed, |ui| item_detail(ui, item, &photos.large, reading))
+                .inner;
         }
 
         if let Some(path) = open {
@@ -383,6 +428,7 @@ fn filters(
     ui: &mut egui::Ui,
     draft: &mut PhotoQuery,
     data: Option<&PhotoData>,
+    focus: bool,
 ) -> Option<PhotoQuery> {
     let mut submitted = false;
     let kinds = ["photo".to_owned(), "video".to_owned()];
@@ -441,10 +487,15 @@ fn filters(
     let problem = draft.problem();
     let mut cleared = false;
     ui.horizontal_wrapped(|ui| {
-        submitted |= ui
-            .add_enabled(problem.is_none(), egui::Button::new("Filtrar"))
-            .clicked();
-        cleared = ui.button("Limpar").clicked();
+        let filter = ui.add_enabled(problem.is_none(), egui::Button::new("Filtrar"));
+        let clear = ui.button("Limpar");
+        if focus {
+            // A draft with a problem disables "Filtrar".
+            let target = if problem.is_none() { &filter } else { &clear };
+            target.request_focus();
+        }
+        submitted |= filter.clicked();
+        cleared = clear.clicked();
         if let Some(problem) = problem {
             announced(ui, problem);
         }

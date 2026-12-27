@@ -649,7 +649,13 @@ impl DesktopApp {
         }
         let mut reveal = None;
         match &self.message {
-            Some(message) => reveal = render_message(ui, message),
+            // A fixed id: the failure message above must not rename the buttons below it.
+            Some(message) => {
+                let fixed = egui::UiBuilder::new().id(egui::Id::new("gmail-message"));
+                reveal = ui
+                    .scope_builder(fixed, |ui| render_message(ui, message))
+                    .inner;
+            }
             None if self.message_read.pending() => loading_card(ui),
             None => message_card(
                 ui,
@@ -2133,11 +2139,20 @@ fn page_bar(
     let mut wanted = None;
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Itens {first}-{last} de {total}"));
-        if timeline_page_button(ui, "Página anterior", available, page > 1).clicked() {
+        let previous = timeline_page_button(ui, "Página anterior", available, page > 1);
+        ui.label(format!("Página {page} de {pages}"));
+        let next = timeline_page_button(ui, "Próxima página", available, page < pages);
+        // At an end of the list the focused button stops working; the other one takes over.
+        if available && page <= 1 && previous.lost_focus() {
+            next.request_focus();
+        }
+        if available && page >= pages && next.lost_focus() {
+            previous.request_focus();
+        }
+        if previous.clicked() {
             wanted = Some(page - 1);
         }
-        ui.label(format!("Página {page} de {pages}"));
-        if timeline_page_button(ui, "Próxima página", available, page < pages).clicked() {
+        if next.clicked() {
             wanted = Some(page + 1);
         }
     });
@@ -3983,6 +3998,19 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_fails_to_open_keeps_the_button_focused() {
+        let mut app = open_message_app();
+        app.reveal = |_| Err(std::io::ErrorKind::NotFound.into());
+        let mut harness = harness_for(app);
+        harness.step();
+
+        enter_on(&mut harness, "Mostrar na pasta: orcamento.pdf");
+
+        assert!(harness.state().reveal_failed);
+        assert_focused(&harness, "Mostrar na pasta: orcamento.pdf");
+    }
+
+    #[test]
     fn another_vault_closes_the_message_and_clears_the_gmail_filters() {
         let mut app = open_message_app();
         app.gmail_draft.text = "antigo".to_owned();
@@ -4280,6 +4308,135 @@ mod tests {
 
         press(&mut harness, "Voltar para a galeria");
         assert!(harness.state().photos.opened.is_none());
+    }
+
+    // Activates the focused button by keyboard.
+    fn enter_on(harness: &mut Harness<'_, DesktopApp>, button: &str) {
+        harness.get_by_role_and_label(Role::Button, button).focus();
+        harness.step();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+    }
+
+    fn assert_focused(harness: &Harness<'_, DesktopApp>, button: &str) {
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, button)
+                .is_focused(),
+            "{button} should keep the keyboard"
+        );
+    }
+
+    fn paged_photos_app(page: usize) -> DesktopApp {
+        let mut app = photos_app();
+        let data = app.photos.data.as_mut().expect("gallery");
+        data.total = crate::photos::PAGE_SIZE * 3;
+        data.page = page;
+        app
+    }
+
+    // Presses the focused pager button while another read holds the reader, so that the page asked
+    // for stays pending until the returned sender is used.
+    fn turn_photo_page(harness: &mut Harness<'_, DesktopApp>, button: &str) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel::<()>();
+        harness.state_mut().photos.read.start(move || {
+            let _ = held.recv();
+            Err(DashboardError::IndexUnreadable)
+        });
+        enter_on(harness, button);
+        release
+    }
+
+    fn finish_photo_page(
+        harness: &mut Harness<'_, DesktopApp>,
+        release: mpsc::Sender<()>,
+        page: usize,
+    ) {
+        let data = paged_photos_app(page).photos.data.expect("gallery");
+        harness.state_mut().photos.read.queued = Some(Box::new(move || Ok(data)));
+        release.send(()).expect("release the page");
+        step_until(harness, |app| !app.photos.read.pending());
+        harness.run_steps(2);
+    }
+
+    #[test]
+    fn gallery_paging_keeps_keyboard_focus_while_the_page_is_read_and_at_the_end() {
+        let mut harness = harness_for(paged_photos_app(1));
+        harness.step();
+
+        for page in [2, 3] {
+            let release = turn_photo_page(&mut harness, "Próxima página");
+            assert_focused(&harness, "Próxima página");
+            harness.get_by_role_and_label(Role::Status, "Carregando dados do cofre…");
+            finish_photo_page(&mut harness, release, page);
+        }
+
+        // The last page disables "Próxima página".
+        assert_focused(&harness, "Página anterior");
+    }
+
+    #[test]
+    fn a_failed_gallery_page_is_not_shown_as_the_old_one() {
+        let mut harness = harness_for(paged_photos_app(1));
+        harness.step();
+
+        let release = turn_photo_page(&mut harness, "Próxima página");
+        release.send(()).expect("release the held read");
+        step_until(&mut harness, |app| !app.photos.read.pending());
+        harness.run_steps(2);
+
+        assert!(harness.state().photos.data.is_none());
+        assert!(harness.state().photos.failed);
+        assert_focused(&harness, "Filtrar");
+    }
+
+    #[test]
+    fn stepping_through_items_keeps_keyboard_focus_until_the_end() {
+        let mut harness = harness_for(photos_app());
+        harness.step();
+        enter_on(&mut harness, "Abrir: praia.jpg, Foto, 2026-02-06 10:00:00");
+        assert_focused(&harness, "Voltar para a galeria");
+
+        enter_on(&mut harness, "Próxima");
+        assert_eq!(harness.state().photos.opened, Some(2));
+        assert_focused(&harness, "Próxima");
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(harness.state().photos.opened, Some(3));
+        assert_focused(&harness, "Voltar para a galeria");
+
+        enter_on(&mut harness, "Anterior");
+        assert_focused(&harness, "Anterior");
+    }
+
+    #[test]
+    fn an_open_item_removed_by_a_refresh_hands_the_focus_to_the_filter_button() {
+        let mut harness = harness_for(photos_app());
+        harness.step();
+        enter_on(&mut harness, "Abrir: praia.jpg, Foto, 2026-02-06 10:00:00");
+
+        let mut data = photos_app().photos.data.expect("gallery");
+        data.items.remove(0);
+        harness.state_mut().photos.read.start(move || Ok(data));
+        step_until(&mut harness, |app| !app.photos.read.pending());
+        harness.run_steps(2);
+
+        assert!(harness.state().photos.opened.is_none());
+        assert_focused(&harness, "Filtrar");
+    }
+
+    #[test]
+    fn a_file_that_fails_to_open_keeps_the_button_focused() {
+        let mut app = photos_app();
+        app.photos.open = |_| Err(std::io::ErrorKind::NotFound.into());
+        let mut harness = harness_for(app);
+        harness.step();
+        enter_on(&mut harness, "Abrir: praia.jpg, Foto, 2026-02-06 10:00:00");
+
+        enter_on(&mut harness, "Abrir no aplicativo padrão");
+
+        assert!(harness.state().photos.open_failed);
+        assert_focused(&harness, "Abrir no aplicativo padrão");
     }
 
     #[test]
