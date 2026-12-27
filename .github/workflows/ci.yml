@@ -215,6 +215,11 @@ jobs:
               test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
             done
           done
+          for size in 1280x800 900x620; do
+            for render in photos-dark photo-item-light; do
+              test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
+            done
+          done
           for state in idle confirm running failed; do
             for size in 1280x800 900x620; do
               for screen in backup backups; do

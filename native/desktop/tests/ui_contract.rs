@@ -31,6 +31,7 @@ fn dashboard_open_action_is_keyboard_reachable() {
         "Backups",
         "Gmail",
         "Linha do tempo",
+        "Fotos e vídeos",
         "Relatórios",
         "Configuração",
         "Abrir cofre",

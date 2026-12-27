@@ -17,6 +17,10 @@ use crate::timeline::{
 };
 use crate::watch::{Stamp, Version, Watch};
 
+mod photos_view;
+
+use photos_view::Photos;
+
 const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
@@ -125,6 +129,7 @@ pub enum Screen {
     Backups,
     Gmail,
     Timeline,
+    Photos,
     Reports,
     Settings,
 }
@@ -190,6 +195,7 @@ pub struct DesktopApp {
     message: Option<GmailMessage>,
     message_read: Reader<GmailMessage>,
     focus_back: bool,
+    photos: Photos,
     // Shows an archived file in the file manager. The tests replace it.
     reveal: fn(&Path) -> std::io::Result<()>,
     reveal_failed: bool,
@@ -266,6 +272,7 @@ impl Default for DesktopApp {
             message: None,
             message_read: Reader::new("lvault-gmail-message"),
             focus_back: false,
+            photos: Photos::default(),
             reveal: show_in_folder,
             reveal_failed: false,
             launcher: Arc::new(launch),
@@ -327,6 +334,7 @@ impl DesktopApp {
             Screen::Backups => self.backups_content(ui),
             Screen::Gmail => self.gmail_content(ui),
             Screen::Timeline => self.timeline_content(ui),
+            Screen::Photos => self.photos_content(ui),
             Screen::Reports => self.reports_content(ui),
             Screen::Settings => self.settings_content(ui),
         }
@@ -341,6 +349,7 @@ impl DesktopApp {
             Screen::Health => self.health_loading(),
             Screen::Timeline => self.timeline_loading(),
             Screen::Gmail => self.gmail_loading(),
+            Screen::Photos => self.photos_loading(),
             Screen::Settings => self.settings_loading(),
             // Following a run reads again behind the list, which stays on screen.
             Screen::Backups | Screen::Reports => self.history_loading(),
@@ -387,6 +396,7 @@ impl DesktopApp {
             Screen::Backups | Screen::Reports => self.history_failed && self.history.is_some(),
             Screen::Timeline => self.timeline_failed && self.timeline.is_some(),
             Screen::Gmail => self.gmail_failed && self.gmail.is_some(),
+            Screen::Photos => self.photos.failed && self.photos.data.is_some(),
             Screen::Settings => self.settings_old && self.settings.is_some(),
         }
     }
@@ -1004,6 +1014,7 @@ impl DesktopApp {
         self.gmail_read = Reader::new(self.gmail_read.name);
         self.message_read = Reader::new(self.message_read.name);
         self.probe = Reader::new(self.probe.name);
+        self.photos.leave();
         self.program_read = Reader::new(self.program_read.name);
         self.watch = Watch::default();
         self.preparing = None;
@@ -1059,6 +1070,12 @@ impl DesktopApp {
             self.load_gmail();
         } else {
             self.gmail_read.queued = None;
+        }
+        self.photos.forget();
+        if self.screen == Screen::Photos {
+            self.load_photos();
+        } else {
+            self.photos.read.queued = None;
         }
         self.dashboard_stamp = Stamp::default();
         self.health_stamp = Stamp::default();
@@ -1154,6 +1171,7 @@ impl DesktopApp {
         {
             self.message = result.ok();
         }
+        self.photos.poll(context);
         if let Some(result) = self.timeline_read.poll(context) {
             let refreshing = std::mem::take(&mut self.timeline_refreshing);
             if !self.timeline_invalidated {
@@ -1193,6 +1211,12 @@ impl DesktopApp {
             && !self.gmail_read.pending()
         {
             self.load_gmail();
+        }
+        if self.screen == Screen::Photos
+            && self.photos.stamp.outdated(version)
+            && !self.photos.read.pending()
+        {
+            self.load_photos();
         }
         if self.screen == Screen::Timeline
             && !self.timeline_invalidated
@@ -1277,6 +1301,20 @@ impl DesktopApp {
                 || (self.timeline.is_none() && !self.timeline_read.pending())
             {
                 self.load_timeline();
+            }
+        }
+
+        if ui
+            .add_sized(
+                [NAVIGATION_WIDTH - 28.0, 42.0],
+                egui::Button::new("Fotos e vídeos").selected(self.screen == Screen::Photos),
+            )
+            .clicked()
+        {
+            self.screen = Screen::Photos;
+            if self.photos.data.is_none() && !self.photos.read.pending() {
+                self.photos.failed = false;
+                self.load_photos();
             }
         }
 
@@ -2394,6 +2432,7 @@ fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> 
 
 #[cfg(test)]
 mod tests {
+    use crate::photos::{PhotoData, PhotoItem, PhotoQuery, Preview};
     use eframe::egui::accesskit::Role;
     use egui_kittest::{
         Harness,
@@ -3954,6 +3993,149 @@ mod tests {
         release.send(()).ok();
     }
 
+    fn photo(id: i64, name: &str, video: bool, file: Option<&str>) -> PhotoItem {
+        PhotoItem {
+            id,
+            name: name.to_owned(),
+            video,
+            date: "2026-02-06 10:00:00".to_owned(),
+            size_bytes: 2 * 1024 * 1024,
+            album: "Férias".to_owned(),
+            camera: "Canon".to_owned(),
+            path: format!("C:/synthetic/vault/{name}"),
+            file: file.map(PathBuf::from),
+            ..PhotoItem::default()
+        }
+    }
+
+    fn photos_app() -> DesktopApp {
+        let mut app = DesktopApp {
+            screen: Screen::Photos,
+            dashboard_root: Some(PathBuf::from("C:/synthetic-missing-vault")),
+            ..DesktopApp::default()
+        };
+        app.photos.data = Some(PhotoData {
+            items: vec![
+                photo(1, "praia.jpg", false, Some("C:/synthetic/vault/praia.jpg")),
+                photo(2, "festa.mp4", true, Some("C:/synthetic/vault/festa.mp4")),
+                photo(
+                    3,
+                    "estranho.exe",
+                    false,
+                    Some("C:/synthetic/vault/estranho.exe"),
+                ),
+            ],
+            total: 3,
+            page: 1,
+            cameras: vec!["Canon".to_owned()],
+            locations: Vec::new(),
+        });
+        // A preview already waiting, so the render shows one without any file.
+        let (sender, receiver) = mpsc::channel();
+        let rgba = [40, 120, 200, 255].repeat(240 * 160);
+        sender
+            .send((
+                1,
+                Some(Preview {
+                    width: 240,
+                    height: 160,
+                    rgba,
+                }),
+            ))
+            .expect("queue a preview");
+        app.photos.incoming = Some(receiver);
+        app
+    }
+
+    #[test]
+    fn the_gallery_names_each_item_and_draws_its_preview() {
+        let mut harness = harness_for(photos_app());
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Heading, "Fotos e vídeos");
+        harness.get_by_role_and_label(Role::Heading, "02/2026");
+        harness.get_by_role_and_label(Role::Button, "Filtrar");
+        harness.get_by_label("Prévia de praia.jpg");
+        harness.get_by_role_and_label(Role::Button, "Abrir: festa.mp4, Vídeo, 2026-02-06 10:00:00");
+    }
+
+    #[test]
+    fn an_item_shows_its_metadata_and_opens_only_when_asked() {
+        static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let mut app = photos_app();
+        app.photos.open = |path| {
+            OPENED.lock().expect("record").push(path.to_owned());
+            Ok(())
+        };
+        let mut harness = harness_for(app);
+        harness.step();
+
+        press(&mut harness, "Abrir: praia.jpg, Foto, 2026-02-06 10:00:00");
+        harness.get_by_label("Câmera: Canon");
+        assert!(OPENED.lock().expect("record").is_empty());
+        press(&mut harness, "Abrir no aplicativo padrão");
+        assert_eq!(
+            *OPENED.lock().expect("record"),
+            [PathBuf::from("C:/synthetic/vault/praia.jpg")]
+        );
+
+        press(&mut harness, "Voltar para a galeria");
+        assert!(harness.state().photos.opened.is_none());
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_photo_or_video_is_never_offered_for_opening() {
+        let mut app = photos_app();
+        app.open_photo(3);
+        let mut harness = harness_for(app);
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Button, "Mostrar na pasta: estranho.exe");
+        assert!(
+            harness
+                .query_by_label("Abrir no aplicativo padrão")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn another_vault_closes_the_item_and_clears_the_photo_filters() {
+        let mut app = photos_app();
+        app.open_photo(1);
+        app.photos.draft.text = "antigo".to_owned();
+        app.photos.query.text = "antigo".to_owned();
+
+        app.load_root(PathBuf::from("C:/another-synthetic-vault"));
+
+        assert!(app.photos.opened.is_none());
+        assert!(app.photos.data.is_none());
+        assert_eq!(app.photos.draft, PhotoQuery::default());
+        assert_eq!(app.photos.query, PhotoQuery::default());
+    }
+
+    #[test]
+    fn photos_screen_has_a_1280_pixel_render_and_one_at_the_minimum_window() {
+        for (width, height) in [(1280, 800), (900, 620)] {
+            let size = format!("{width}x{height}");
+            render_evidence(
+                photos_app(),
+                egui::Theme::Dark,
+                (width, height),
+                0,
+                &format!("photos-dark-{size}.png"),
+            );
+            let mut app = photos_app();
+            app.open_photo(1);
+            render_evidence(
+                app,
+                egui::Theme::Light,
+                (width, height),
+                0,
+                &format!("photo-item-light-{size}.png"),
+            );
+        }
+    }
+
     fn synthetic_history(runs: i64) -> HistoryData {
         HistoryData {
             runs: (1..=runs)
@@ -4372,7 +4554,9 @@ mod tests {
                  );
                  CREATE TABLE photo_items (
                      id INTEGER PRIMARY KEY, filename TEXT, media_type TEXT, path TEXT,
-                     google_metadata_date TEXT, exif_date TEXT, creation_date TEXT, sha256 TEXT
+                     google_metadata_date TEXT, exif_date TEXT, creation_date TEXT, sha256 TEXT,
+                     file_size INTEGER, mime_type TEXT, width INTEGER, height INTEGER,
+                     album TEXT, imported_at TEXT
                  );
                  CREATE TABLE files (
                      id INTEGER PRIMARY KEY, path TEXT, size INTEGER, media_type TEXT,
@@ -5083,6 +5267,7 @@ mod tests {
             Screen::Backups,
             Screen::Gmail,
             Screen::Timeline,
+            Screen::Photos,
             Screen::Reports,
         ] {
             // The root has no index, so every refresh fails.
@@ -5090,6 +5275,7 @@ mod tests {
             app.health = Some(synthetic_health());
             app.timeline = Some(synthetic_timeline());
             app.gmail = gmail_app().gmail;
+            app.photos.data = photos_app().photos.data;
             let root = app.dashboard_root.clone().expect("synthetic root");
             let mut harness = harness_for(app);
             assert!(harness.query_by_label(NOT_UPDATED).is_none());
@@ -5113,6 +5299,7 @@ mod tests {
             Screen::Backups,
             Screen::Timeline,
             Screen::Gmail,
+            Screen::Photos,
             Screen::Settings,
         ] {
             let (mut app, _, _) = vault_app(screen, "failed-once");
@@ -5129,6 +5316,8 @@ mod tests {
                     && (app.screen != Screen::Timeline || app.timeline.is_some())
                     && (app.screen != Screen::Gmail || app.gmail.is_some())
                     && !app.gmail_read.pending()
+                    && (app.screen != Screen::Photos || app.photos.data.is_some())
+                    && !app.photos.read.pending()
                     && !app.dashboard_read.pending()
                     && !app.health_read.pending()
                     && !app.history_read.pending()
@@ -5144,6 +5333,7 @@ mod tests {
                 Screen::Health => app.health_read.start(move || Err(failure)),
                 Screen::Timeline => app.timeline_read.start(move || Err(failure)),
                 Screen::Gmail => app.gmail_read.start(move || Err(failure)),
+                Screen::Photos => app.photos.read.start(move || Err(failure)),
                 Screen::Backups | Screen::Reports => app.history_read.start(move || Err(failure)),
                 Screen::Settings => app.settings_read.start(move || Err(failure)),
             }
@@ -5152,6 +5342,7 @@ mod tests {
                 Screen::Health => app.health_failed,
                 Screen::Timeline => app.timeline_failed,
                 Screen::Gmail => app.gmail_failed,
+                Screen::Photos => app.photos.failed,
                 Screen::Backups | Screen::Reports => app.history_failed,
                 Screen::Settings => app.settings_failed,
             };
