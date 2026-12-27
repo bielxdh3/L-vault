@@ -3835,14 +3835,14 @@ mod tests {
                 egui::Theme::Dark,
                 (width, height),
                 0,
-                &format!("gmail-dark-{size}"),
+                &format!("gmail-dark-{size}.png"),
             );
             render_evidence(
                 open_message_app(),
                 egui::Theme::Light,
                 (width, height),
                 0,
-                &format!("gmail-message-light-{size}"),
+                &format!("gmail-message-light-{size}.png"),
             );
         }
     }
