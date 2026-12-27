@@ -3941,7 +3941,9 @@ mod tests {
     fn a_message_of_a_new_vault_does_not_wait_for_the_old_one() {
         let (mut app, release) = held_message_app();
 
-        app.load_root(PathBuf::from("C:/other-synthetic-vault-that-does-not-exist"));
+        app.load_root(PathBuf::from(
+            "C:/other-synthetic-vault-that-does-not-exist",
+        ));
         app.open_message(8);
 
         assert!(
