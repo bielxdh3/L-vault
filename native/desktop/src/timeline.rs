@@ -622,6 +622,20 @@ fn parse_offset(value: &str) -> Option<i64> {
     (hour < 24 && minute < 60).then_some(sign * (hour * 3600 + minute * 60))
 }
 
+// Seconds east of UTC of the zone names RFC 5322 defines.
+fn named_offset(zone: &str) -> Option<i64> {
+    let hours = match zone.to_ascii_uppercase().as_str() {
+        "UT" | "UTC" | "GMT" | "Z" => 0,
+        "EDT" => -4,
+        "EST" | "CDT" => -5,
+        "CST" | "MDT" => -6,
+        "MST" | "PDT" => -7,
+        "PST" => -8,
+        _ => return None,
+    };
+    Some(hours * 3600)
+}
+
 // An e-mail `Date` header (RFC 2822) as ISO text. `None` for anything else.
 pub(crate) fn email_date(header: &str) -> Option<String> {
     let header = header.split('(').next()?;
@@ -657,19 +671,15 @@ pub(crate) fn email_date(header: &str) -> Option<String> {
     let zone = match zone {
         // `-0000` states that the zone is unknown.
         Some("-0000") | None => String::new(),
+        // So does a zone name RFC 5322 gives no offset for, such as `BRT` or `CET`.
+        Some(zone)
+            if zone.bytes().all(|byte| byte.is_ascii_alphabetic())
+                && named_offset(zone).is_none() =>
+        {
+            String::new()
+        }
         Some(zone) => {
-            let seconds = parse_offset(zone).or_else(|| {
-                let hours = match zone.to_ascii_uppercase().as_str() {
-                    "UT" | "UTC" | "GMT" | "Z" => 0,
-                    "EDT" => -4,
-                    "EST" | "CDT" => -5,
-                    "CST" | "MDT" => -6,
-                    "MST" | "PDT" => -7,
-                    "PST" => -8,
-                    _ => return None,
-                };
-                Some(hours * 3600)
-            })?;
+            let seconds = parse_offset(zone).or_else(|| named_offset(zone))?;
             let sign = if seconds < 0 { '-' } else { '+' };
             let seconds = seconds.abs();
             format!("{sign}{:02}:{:02}", seconds / 3600, seconds % 3600 / 60)
