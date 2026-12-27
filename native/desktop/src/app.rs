@@ -1002,6 +1002,7 @@ impl DesktopApp {
         self.history_read = Reader::new(self.history_read.name);
         self.timeline_read = Reader::new(self.timeline_read.name);
         self.gmail_read = Reader::new(self.gmail_read.name);
+        self.message_read = Reader::new(self.message_read.name);
         self.probe = Reader::new(self.probe.name);
         self.program_read = Reader::new(self.program_read.name);
         self.watch = Watch::default();
@@ -3935,6 +3936,22 @@ mod tests {
             "a refresh must not start a second Gmail read"
         );
         release.send(()).expect("release");
+    }
+
+    #[test]
+    fn a_message_of_a_new_vault_does_not_wait_for_the_old_one() {
+        let (mut app, release) = held_message_app();
+
+        app.load_root(PathBuf::from(
+            "C:/other-synthetic-vault-that-does-not-exist",
+        ));
+        app.open_message(8);
+
+        assert!(
+            app.message_read.queued.is_none(),
+            "a read stuck on the old vault must not hold the new one"
+        );
+        release.send(()).ok();
     }
 
     fn synthetic_history(runs: i64) -> HistoryData {
