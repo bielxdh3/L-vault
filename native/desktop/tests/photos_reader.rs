@@ -107,6 +107,43 @@ fn items_are_ordered_by_the_first_recorded_date_or_by_the_chosen_sort() {
 }
 
 #[test]
+fn mixed_date_forms_of_the_same_day_are_ordered_by_instant() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let missing = root.path().join("vault/ausente");
+    for (name, date) in [
+        ("offset.jpg", "2026-03-10T21:00:00-03:00"),
+        ("space.jpg", "2026-03-10 23:00:00"),
+        ("exif.jpg", "2026:03:10 10:00:00"),
+        ("naive.jpg", "2026-03-10T12:00:00"),
+        ("iso.jpg", "2026-03-10T08:00:00+00:00"),
+    ] {
+        add(&index, name, Some(date), 1, "photo", &missing);
+    }
+    let by = |sort: &str| {
+        names(
+            root.path(),
+            PhotoQuery {
+                sort: sort.to_owned(),
+                ..PhotoQuery::default()
+            },
+        )
+    };
+
+    let oldest_first = [
+        "iso.jpg",
+        "exif.jpg",
+        "naive.jpg",
+        "space.jpg",
+        "offset.jpg",
+    ];
+    assert_eq!(by("date_asc"), oldest_first);
+    let mut newest_first = oldest_first;
+    newest_first.reverse();
+    assert_eq!(by(""), newest_first);
+}
+
+#[test]
 fn the_filters_combine_and_the_last_day_is_included_in_both_date_forms() {
     let root = library();
     let only = |query: PhotoQuery| names(root.path(), query);
