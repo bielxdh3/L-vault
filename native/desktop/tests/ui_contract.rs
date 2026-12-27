@@ -29,6 +29,7 @@ fn dashboard_open_action_is_keyboard_reachable() {
         "Dashboard",
         "Saúde",
         "Backups",
+        "Gmail",
         "Linha do tempo",
         "Relatórios",
         "Configuração",
