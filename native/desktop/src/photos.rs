@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use unicode_casefold::UnicodeCaseFold as _;
 
 use crate::dashboard::{DashboardError, ManagedRoots, lexical_path, open_index};
-use crate::timeline::date_range_problem;
+use crate::timeline::{date_range_problem, parse_instant};
 
 pub const PAGE_SIZE: usize = 40;
 // The web preview's limit: a larger picture is not decoded.
@@ -131,12 +131,12 @@ pub fn read_photos(root: &Path, query: &PhotoQuery) -> Result<PhotoData, Dashboa
     });
     // The rows come ordered by id, which a stable sort keeps among equals.
     match query.sort.as_str() {
-        "date_asc" => items.sort_by(|left, right| left.date.cmp(&right.date)),
+        "date_asc" => items.sort_by_cached_key(|item| date_key(&item.date)),
         "name_asc" => items.sort_by(|left, right| left.name.cmp(&right.name)),
         "name_desc" => items.sort_by(|left, right| right.name.cmp(&left.name)),
         "size_asc" => items.sort_by_key(|item| item.size_bytes),
         "size_desc" => items.sort_by_key(|item| std::cmp::Reverse(item.size_bytes)),
-        _ => items.sort_by(|left, right| right.date.cmp(&left.date)),
+        _ => items.sort_by_cached_key(|item| std::cmp::Reverse(date_key(&item.date))),
     }
 
     let total = items.len();
@@ -161,6 +161,22 @@ pub fn read_photos(root: &Path, query: &PhotoQuery) -> Result<PhotoData, Dashboa
         cameras,
         locations,
     })
+}
+
+// The index mixes ISO, SQLite's `date time` and EXIF's `YYYY:MM:DD time`, so their text does not
+// order them. A time without a zone counts as UTC, which SQLite's import date is.
+fn date_key(value: &str) -> Option<i64> {
+    let (day, time) = match value.split_once(['T', ' ']) {
+        Some((day, time)) => (day, Some(time)),
+        None => (value, None),
+    };
+    let mut iso = day.replace(':', "-");
+    if let Some(time) = time {
+        let zoned = time.ends_with('Z') || time.contains(['+', '-']);
+        let zone = if zoned { "" } else { "Z" };
+        iso = format!("{iso}T{time}{zone}");
+    }
+    parse_instant(&iso).map(|(instant, _)| instant)
 }
 
 fn read_rows(connection: &Connection) -> rusqlite::Result<Vec<PhotoItem>> {
