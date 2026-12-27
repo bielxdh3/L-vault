@@ -2224,12 +2224,7 @@ fn gmail_filters(ui: &mut egui::Ui, draft: &mut GmailQuery) -> Option<GmailQuery
         .num_columns(4)
         .spacing([12.0, 8.0])
         .show(ui, |ui| {
-            submitted |= field(
-                ui,
-                "Buscar",
-                "Assunto ou remetente",
-                &mut draft.text,
-            );
+            submitted |= field(ui, "Buscar", "Assunto ou remetente", &mut draft.text);
             submitted |= field(ui, "Remetente", "", &mut draft.sender);
             ui.end_row();
             submitted |= field(ui, "Data inicial", "AAAA-MM-DD", &mut draft.date_from);
