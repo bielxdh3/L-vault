@@ -648,7 +648,8 @@ impl DesktopApp {
         self.opened = None;
         self.message = None;
         self.reveal_failed = false;
-        self.message_read = Reader::new(self.message_read.name);
+        // The read under way keeps its place, so the next one waits; its result is dropped.
+        self.message_read.queued = None;
     }
 
     fn gmail_loading(&self) -> bool {
@@ -1000,6 +1001,7 @@ impl DesktopApp {
         self.settings_read = Reader::new(self.settings_read.name);
         self.history_read = Reader::new(self.history_read.name);
         self.timeline_read = Reader::new(self.timeline_read.name);
+        self.gmail_read = Reader::new(self.gmail_read.name);
         self.probe = Reader::new(self.probe.name);
         self.program_read = Reader::new(self.program_read.name);
         self.watch = Watch::default();
@@ -1052,9 +1054,10 @@ impl DesktopApp {
         self.gmail = None;
         self.gmail_failed = false;
         self.gmail_stamp = Stamp::default();
-        self.gmail_read = Reader::new(self.gmail_read.name);
         if self.screen == Screen::Gmail {
             self.load_gmail();
+        } else {
+            self.gmail_read.queued = None;
         }
         self.dashboard_stamp = Stamp::default();
         self.health_stamp = Stamp::default();
@@ -1145,7 +1148,9 @@ impl DesktopApp {
             self.gmail_stamp.finish(result.is_ok());
             self.gmail = result.ok().or_else(|| self.gmail.take());
         }
-        if let Some(result) = self.message_read.poll(context) {
+        if let Some(result) = self.message_read.poll(context)
+            && self.opened.is_some()
+        {
             self.message = result.ok();
         }
         if let Some(result) = self.timeline_read.poll(context) {
@@ -3856,6 +3861,80 @@ mod tests {
                 &format!("gmail-message-light-{size}.png"),
             );
         }
+    }
+
+    // A read of the open message that only ends when the test releases it.
+    fn held_message_app() -> (DesktopApp, mpsc::Sender<()>) {
+        let (release, held) = mpsc::channel::<()>();
+        let mut app = DesktopApp {
+            message: None,
+            dashboard_root: Some(PathBuf::from("C:/synthetic-vault-that-does-not-exist")),
+            ..open_message_app()
+        };
+        app.message_read.start(move || {
+            let _ = held.recv();
+            Ok(synthetic_message())
+        });
+        (app, release)
+    }
+
+    fn finish_message_reads(app: &mut DesktopApp) {
+        let context = egui::Context::default();
+        for _ in 0..500 {
+            app.poll_reads(&context);
+            assert!(app.message.is_none(), "a left message must not come back");
+            if !app.message_read.pending() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the message read did not finish");
+    }
+
+    #[test]
+    fn a_message_opened_after_closing_one_waits_for_the_read_under_way() {
+        let (mut app, release) = held_message_app();
+        app.close_message();
+        app.open_message(8);
+        app.close_message();
+        app.open_message(9);
+
+        assert!(
+            app.message_read.queued.is_some(),
+            "only one message may be read at a time"
+        );
+        release.send(()).expect("release");
+        finish_message_reads(&mut app);
+    }
+
+    #[test]
+    fn a_closed_message_ignores_the_read_that_finishes_later() {
+        let (mut app, release) = held_message_app();
+        app.close_message();
+        release.send(()).expect("release");
+        finish_message_reads(&mut app);
+    }
+
+    #[test]
+    fn refreshing_the_vault_waits_for_the_gmail_read_under_way() {
+        let (release, held) = mpsc::channel::<()>();
+        let root = PathBuf::from("C:/synthetic-vault-that-does-not-exist");
+        let mut app = DesktopApp {
+            dashboard_root: Some(root.clone()),
+            ..gmail_app()
+        };
+        app.gmail_read.start(move || {
+            let _ = held.recv();
+            Err(DashboardError::IndexUnreadable)
+        });
+
+        app.load_root(root);
+
+        assert!(
+            app.gmail_read.queued.is_some(),
+            "a refresh must not start a second Gmail read"
+        );
+        release.send(()).expect("release");
     }
 
     fn synthetic_history(runs: i64) -> HistoryData {
