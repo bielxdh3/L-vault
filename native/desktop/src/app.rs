@@ -2627,8 +2627,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Six navigation buttons and the open action come before the 25 rows.
-        for _ in 0..32 {
+        // Seven navigation buttons and the open action come before the 25 rows.
+        for _ in 0..33 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2789,8 +2789,8 @@ mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Six navigation buttons, the open action, nine checks, four indicators and one run.
-        for _ in 0..21 {
+        // Seven navigation buttons, the open action, nine checks, four indicators and one run.
+        for _ in 0..22 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2814,7 +2814,7 @@ mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
         // Past the last run, which the test above reaches, the one indexed origin and the replica.
-        for _ in 0..24 {
+        for _ in 0..25 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3949,8 +3949,8 @@ mod tests {
                 history_app(Screen::Reports, 12),
             );
 
-        // Six navigation buttons, the open action, twelve runs and one error.
-        for _ in 0..20 {
+        // Seven navigation buttons, the open action, twelve runs and one error.
+        for _ in 0..21 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3980,8 +3980,8 @@ mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
         assert!(harness.query_by_label_contains("causa real").is_none());
 
-        // Six navigation buttons, the open action, one run, one error and then its details.
-        for _ in 0..10 {
+        // Seven navigation buttons, the open action, one run, one error and then its details.
+        for _ in 0..11 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -5272,8 +5272,8 @@ mod tests {
         let (app, launches, _) = vault_app(Screen::Backups, "keyboard");
         let mut harness = harness_for(app);
 
-        // Six navigation buttons, refresh, open and then the first routine.
-        for _ in 0..9 {
+        // Seven navigation buttons, refresh, open and then the first routine.
+        for _ in 0..10 {
             harness.key_press(egui::Key::Tab);
             harness.step();
         }
