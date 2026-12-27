@@ -5754,6 +5754,7 @@ pub(super) mod tests {
                 Screen::Photos => app.photos.read.start(move || Err(failure)),
                 Screen::Backups | Screen::Reports => app.history_read.start(move || Err(failure)),
                 Screen::Settings => app.settings_read.start(move || Err(failure)),
+                Screen::Restore | Screen::Replica => unreachable!("nothing is read"),
             }
             let failed = |app: &DesktopApp| match app.screen {
                 Screen::Dashboard => app.dashboard_failed,
@@ -5763,6 +5764,7 @@ pub(super) mod tests {
                 Screen::Photos => app.photos.failed,
                 Screen::Backups | Screen::Reports => app.history_failed,
                 Screen::Settings => app.settings_failed,
+                Screen::Restore | Screen::Replica => unreachable!("nothing is read"),
             };
             step_until(&mut harness, failed);
             follow_until(&mut harness, |app| !failed(app) && settled(app));
