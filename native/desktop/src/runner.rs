@@ -126,9 +126,13 @@ fn installed_with(exe: &Path) -> Vec<&Path> {
 
 /// The arguments go straight to the program, never through a shell.
 pub fn command_for(program: &Path, root: &Path, choice: BackupChoice) -> Command {
+    plain_command(program, root, choice.command())
+}
+
+fn plain_command(program: &Path, root: &Path, name: &str) -> Command {
     let mut command = Command::new(program);
     command
-        .arg(choice.command())
+        .arg(name)
         .arg("--root")
         .arg(root)
         .current_dir(root)
@@ -153,12 +157,24 @@ pub fn launch(
     root: &Path,
     choice: BackupChoice,
 ) -> io::Result<Receiver<Option<i32>>> {
-    launch_with(program, root, choice, |wait| {
-        std::thread::Builder::new()
-            .name("lvault-backup-wait".to_owned())
-            .spawn(wait)
-            .map(drop)
-    })
+    launch_with(program, root, choice, spawn_monitor)
+}
+
+fn spawn_monitor(wait: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("lvault-backup-wait".to_owned())
+        .spawn(wait)
+        .map(drop)
+}
+
+/// As `launch`, for any command of the command line. Also returns the file its output goes to.
+pub(crate) fn launch_command(
+    program: &Path,
+    root: &Path,
+    name: &str,
+    options: &[OsString],
+) -> io::Result<(Receiver<Option<i32>>, PathBuf)> {
+    start(program, root, name, options, spawn_monitor)
 }
 
 fn launch_with(
@@ -167,6 +183,16 @@ fn launch_with(
     choice: BackupChoice,
     start_monitor: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
 ) -> io::Result<Receiver<Option<i32>>> {
+    start(program, root, choice.command(), &[], start_monitor).map(|(done, _)| done)
+}
+
+fn start(
+    program: &Path,
+    root: &Path,
+    name: &str,
+    options: &[OsString],
+    start_monitor: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) -> io::Result<(Receiver<Option<i32>>, PathBuf)> {
     // The command line would create an empty vault in a folder that has none.
     if !is_inside(root, "db/localvault.sqlite") {
         return Err(io::Error::new(
@@ -196,14 +222,15 @@ fn launch_with(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
-    let log = create_log(&logs, &format!("manual_{stamp}_{}", choice.command()))?;
-    let child = command_for(program, root, choice)
+    let (path, log) = create_log(&logs, &format!("manual_{stamp}_{name}"))?;
+    let child = plain_command(program, root, name)
+        .args(options)
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
     // The monitor is waiting for exactly this.
     let _ = hand_over.send(child);
-    Ok(receiver)
+    Ok((receiver, path))
 }
 
 // Whether the entry, with every link followed, is still inside the vault.
@@ -218,11 +245,12 @@ fn is_inside(root: &Path, relative: &str) -> bool {
 }
 
 // Always a new file: an existing one, or a link planted under the name, is never written to.
-fn create_log(logs: &Path, stem: &str) -> io::Result<File> {
+fn create_log(logs: &Path, stem: &str) -> io::Result<(PathBuf, File)> {
     for attempt in 0..100 {
-        match File::create_new(logs.join(format!("{stem}_{attempt}.log"))) {
+        let path = logs.join(format!("{stem}_{attempt}.log"));
+        match File::create_new(&path) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            result => return result,
+            result => return result.map(|file| (path, file)),
         }
     }
     Err(io::ErrorKind::AlreadyExists.into())
@@ -348,6 +376,7 @@ mod tests {
         let root = test_root("log");
         create_log(&root, "manual_1_verify")
             .expect("first log")
+            .1
             .write_all(b"first")
             .expect("write the first log");
 

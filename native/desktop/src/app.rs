@@ -15,11 +15,14 @@ use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TEXT_LIMIT,
 use crate::timeline::{
     Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
 };
+use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
 
 mod photos_view;
+mod transfer_view;
 
 use photos_view::Photos;
+use transfer_view::Transfers;
 
 const NAVIGATION_WIDTH: f32 = 224.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
@@ -131,6 +134,8 @@ pub enum Screen {
     Timeline,
     Photos,
     Reports,
+    Restore,
+    Replica,
     Settings,
 }
 
@@ -198,6 +203,7 @@ pub struct DesktopApp {
     message_read: Reader<GmailMessage>,
     focus_back: bool,
     photos: Photos,
+    transfers: Transfers,
     // The row to focus when the list is shown again after a message.
     return_focus: Option<i64>,
     // Shows an archived file in the file manager. The tests replace it.
@@ -278,6 +284,7 @@ impl Default for DesktopApp {
             message_read: Reader::new("lvault-gmail-message"),
             focus_back: false,
             photos: Photos::default(),
+            transfers: Transfers::default(),
             return_focus: None,
             reveal: show_in_folder,
             reveal_failed: false,
@@ -342,6 +349,8 @@ impl DesktopApp {
             Screen::Timeline => self.timeline_content(ui),
             Screen::Photos => self.photos_content(ui),
             Screen::Reports => self.reports_content(ui),
+            Screen::Restore => self.transfer_content(ui, Kind::Restore),
+            Screen::Replica => self.transfer_content(ui, Kind::Replica),
             Screen::Settings => self.settings_content(ui),
         }
     }
@@ -357,6 +366,8 @@ impl DesktopApp {
             Screen::Gmail => self.gmail_loading(),
             Screen::Photos => self.photos_loading(),
             Screen::Settings => self.settings_loading(),
+            // These screens show nothing read in the background from the vault.
+            Screen::Restore | Screen::Replica => false,
             // Following a run reads again behind the list, which stays on screen.
             Screen::Backups | Screen::Reports => self.history_loading(),
         };
@@ -404,6 +415,7 @@ impl DesktopApp {
             Screen::Gmail => self.gmail_failed && self.gmail.is_some(),
             Screen::Photos => self.photos.failed && self.photos.data.is_some(),
             Screen::Settings => self.settings_old && self.settings.is_some(),
+            Screen::Restore | Screen::Replica => false,
         }
     }
 
@@ -1071,6 +1083,7 @@ impl DesktopApp {
             self.timeline_query = TimelineQuery::default();
             self.gmail_draft = GmailQuery::default();
             self.gmail_query = GmailQuery::default();
+            self.transfers.forget_forms();
             // A refresh of the same vault keeps the last reading until the new one arrives.
             self.settings = None;
             self.settings_old = false;
@@ -1135,6 +1148,7 @@ impl DesktopApp {
 
     fn poll_reads(&mut self, context: &egui::Context) {
         self.follow_runs(context);
+        self.transfers.poll(context);
         if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard_failed = result.is_err();
             self.dashboard_stamp.finish(result.is_ok());
@@ -1365,6 +1379,18 @@ impl DesktopApp {
             self.screen = Screen::Reports;
         }
 
+        for (screen, label) in [(Screen::Restore, "Restaurar"), (Screen::Replica, "Réplica")] {
+            if ui
+                .add_sized(
+                    [NAVIGATION_WIDTH - 28.0, 42.0],
+                    egui::Button::new(label).selected(self.screen == screen),
+                )
+                .clicked()
+            {
+                self.screen = screen;
+            }
+        }
+
         if ui
             .add_sized(
                 [NAVIGATION_WIDTH - 28.0, 42.0],
@@ -1391,6 +1417,7 @@ impl eframe::App for DesktopApp {
             self.choose_root(frame);
             ui.ctx().request_repaint();
         }
+        self.choose_destination(frame);
     }
 }
 
@@ -2498,7 +2525,7 @@ fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::photos::{PhotoData, PhotoItem, PhotoQuery, Preview};
     use eframe::egui::accesskit::Role;
     use egui_kittest::{
@@ -6351,7 +6378,7 @@ mod tests {
     }
 
     // Where CI asks the render tests to leave their screenshots.
-    fn evidence_path(name: &str) -> Option<PathBuf> {
+    pub(super) fn evidence_path(name: &str) -> Option<PathBuf> {
         std::env::var_os("LV_DESKTOP_CAPTURE")?;
         let folder =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/desktop-evidence/issue-99");
