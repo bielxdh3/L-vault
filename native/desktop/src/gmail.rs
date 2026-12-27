@@ -220,6 +220,8 @@ pub fn read_gmail_message(root: &Path, id: i64) -> Result<GmailMessage, Dashboar
                 Some(html_to_text(&String::from_utf8_lossy(&bytes)))
             })
         })
+        // Blank stored text, as from an empty HTML file, must still let the `.eml` be read.
+        .filter(|body| !body.trim().is_empty())
         .or_else(|| {
             let bytes = read_limited(message.file.as_deref()?)?;
             let parsed = MessageParser::default().parse(&bytes)?;

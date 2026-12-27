@@ -212,6 +212,31 @@ fn an_html_body_is_shown_as_text_without_markup_or_scripts() {
 }
 
 #[test]
+fn a_blank_html_body_falls_back_to_the_archived_file() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let html = root.file("vault/blank.html", b" \r\n");
+    let eml = root.file(
+        "vault/blank.eml",
+        b"From: a@example.invalid\r\nSubject: oi\r\n\r\ntexto do arquivo\r\n",
+    );
+    let id = add(&index, "a@example.invalid", "oi", "", Some(&eml));
+    index
+        .execute(
+            "INSERT INTO gmail_bodies VALUES (?1, NULL, ?2)",
+            params![id, html],
+        )
+        .expect("insert synthetic body");
+
+    let message = read_gmail_message(root.path(), id).expect("read synthetic message");
+
+    assert_eq!(
+        message.body.as_deref().map(str::trim),
+        Some("texto do arquivo")
+    );
+}
+
+#[test]
 fn files_outside_the_vault_are_neither_read_nor_offered() {
     let root = TestRoot::new();
     let index = root.index();
