@@ -15,7 +15,16 @@ use crate::timeline::{date_range_problem, email_date, parse_instant};
 pub const PAGE_SIZE: usize = 20;
 // More text than this is not laid out on screen; the original stays in the archived file.
 pub const BODY_LIMIT: usize = 100_000;
-const FILE_LIMIT: u64 = 32 * 1024 * 1024;
+pub const FILE_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Why the message's file did not give its whole text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyGap {
+    /// Only the first `FILE_LIMIT` bytes were read.
+    Cut,
+    /// The file is there and could not be read.
+    Unread,
+}
 
 /// The filters as typed. An empty field does not filter.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -67,6 +76,8 @@ pub struct GmailMessage {
     /// `None` when no readable body was found.
     pub body: Option<String>,
     pub body_cut: bool,
+    /// The body may be partial or missing for a reason other than the message having none.
+    pub gap: Option<BodyGap>,
     /// The archived `.eml`, when it is on disk inside the vault.
     pub file: Option<PathBuf>,
     pub attachments: Vec<GmailAttachment>,
@@ -213,21 +224,29 @@ pub fn read_gmail_message(root: &Path, id: i64) -> Result<GmailMessage, Dashboar
         )
         .optional()
         .unwrap_or(None);
-    let body = stored
+    let mut gap = None;
+    let mut body = stored
         .and_then(|(text, html)| {
             text.filter(|text| !text.trim().is_empty()).or_else(|| {
-                let bytes = read_limited(&archived(&managed, html.as_deref())?)?;
+                let (bytes, unread) = read_limited(&archived(&managed, html.as_deref())?);
+                gap = unread;
                 Some(html_to_text(&String::from_utf8_lossy(&bytes)))
             })
         })
         // Blank stored text, as from an empty HTML file, must still let the `.eml` be read.
-        .filter(|body| !body.trim().is_empty())
-        .or_else(|| {
-            let bytes = read_limited(message.file.as_deref()?)?;
-            let parsed = MessageParser::default().parse(&bytes)?;
-            parsed.body_text(0).map(|text| text.into_owned())
-        })
         .filter(|body| !body.trim().is_empty());
+    if body.is_none()
+        && let Some(file) = message.file.as_deref()
+    {
+        // The `.eml` now answers for the body, whatever happened to the HTML.
+        let (bytes, unread) = read_limited(file);
+        gap = unread;
+        body = MessageParser::default()
+            .parse(&bytes)
+            .and_then(|parsed| parsed.body_text(0).map(|text| text.into_owned()))
+            .filter(|body| !body.trim().is_empty());
+    }
+    message.gap = gap;
     if let Some(mut body) = body {
         if let Some((end, _)) = body.char_indices().nth(BODY_LIMIT) {
             body.truncate(end);
@@ -245,14 +264,18 @@ fn archived(managed: &ManagedRoots, value: Option<&str>) -> Option<PathBuf> {
     path.is_file().then(|| lexical_path(&path)).flatten()
 }
 
-fn read_limited(path: &Path) -> Option<Vec<u8>> {
+// The first `FILE_LIMIT` bytes, and why they are not the whole file, if they are not. One byte
+// more is asked for, so that a cut is told apart from a file of exactly the limit.
+fn read_limited(path: &Path) -> (Vec<u8>, Option<BodyGap>) {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(FILE_LIMIT)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(FILE_LIMIT + 1).read_to_end(&mut bytes));
+    if read.is_err() {
+        return (Vec::new(), Some(BodyGap::Unread));
+    }
+    let cut = bytes.len() as u64 > FILE_LIMIT;
+    bytes.truncate(FILE_LIMIT as usize);
+    (bytes, cut.then_some(BodyGap::Cut))
 }
 
 fn column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {

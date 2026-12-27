@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lvault_desktop::gmail::{BODY_LIMIT, GmailQuery, PAGE_SIZE, read_gmail, read_gmail_message};
+use lvault_desktop::gmail::{
+    BODY_LIMIT, BodyGap, FILE_LIMIT, GmailMessage, GmailQuery, PAGE_SIZE, read_gmail,
+    read_gmail_message,
+};
 use rusqlite::{Connection, params};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
@@ -285,6 +288,122 @@ fn a_huge_body_is_cut_for_the_screen() {
         message.body.map(|body| body.chars().count()),
         Some(BODY_LIMIT)
     );
+}
+
+// Pads `content` with text lines up to `length` bytes.
+fn padded(content: &str, length: u64) -> Vec<u8> {
+    let mut bytes = content.as_bytes().to_vec();
+    let line = b"0123456789012345678901234567890123456789012345678901234567890\r\n";
+    while (bytes.len() as u64) < length {
+        bytes.extend_from_slice(line);
+    }
+    bytes.truncate(length as usize);
+    bytes
+}
+
+fn read_with(eml: Option<&[u8]>, html: Option<&[u8]>) -> GmailMessage {
+    let root = TestRoot::new();
+    let index = root.index();
+    let eml = eml.map(|content| root.file("vault/m.eml", content));
+    let id = add(&index, "a@example.invalid", "oi", "", eml.as_deref());
+    if let Some(content) = html {
+        let path = root.file("vault/m.html", content);
+        index
+            .execute(
+                "INSERT INTO gmail_bodies VALUES (?1, NULL, ?2)",
+                params![id, path],
+            )
+            .expect("insert synthetic body");
+    }
+    read_gmail_message(root.path(), id).expect("read synthetic message")
+}
+
+const ATTACHMENT_THEN_TEXT: &str = "MIME-Version: 1.0\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+    Content-Type: application/octet-stream\r\n\
+    Content-Disposition: attachment; filename=a.bin\r\n\r\n";
+
+#[test]
+fn text_past_the_file_limit_is_not_reported_as_no_text() {
+    let mut eml = padded(ATTACHMENT_THEN_TEXT, FILE_LIMIT);
+    eml.extend_from_slice(b"\r\n--b\r\nContent-Type: text/plain\r\n\r\nfim\r\n--b--\r\n");
+
+    let message = read_with(Some(&eml), None);
+
+    assert_eq!(message.gap, Some(BodyGap::Cut));
+    assert!(message.file.is_some());
+}
+
+#[test]
+fn a_body_from_a_cut_file_is_marked_as_possibly_partial() {
+    let eml = padded(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\ncomeco\r\n--b\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Disposition: attachment; filename=a.bin\r\n\r\n",
+        FILE_LIMIT + 1,
+    );
+    let message = read_with(Some(&eml), None);
+    assert_eq!(message.body.as_deref().map(str::trim), Some("comeco"));
+    assert_eq!(message.gap, Some(BodyGap::Cut));
+
+    let html = padded("<p>comeco</p><!--", FILE_LIMIT + 1);
+    let message = read_with(None, Some(&html));
+    assert_eq!(message.gap, Some(BodyGap::Cut));
+}
+
+#[test]
+fn a_file_of_exactly_the_limit_is_whole() {
+    let eml = padded("Subject: oi\r\n\r\n", FILE_LIMIT);
+
+    let message = read_with(Some(&eml), None);
+
+    assert!(message.body.is_some());
+    assert_eq!(message.gap, None);
+}
+
+// Holds the file so that no one else can open it, as another program may on Windows.
+#[cfg(windows)]
+fn lock(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .expect("lock synthetic file")
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unreadable_file_is_not_reported_as_no_text() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let eml = root.file("vault/m.eml", b"Subject: oi\r\n\r\ntexto\r\n");
+    let html = root.file("vault/m.html", b"<p>html</p>");
+    let id = add(&index, "a@example.invalid", "oi", "", Some(&eml));
+    index
+        .execute(
+            "INSERT INTO gmail_bodies VALUES (?1, NULL, ?2)",
+            params![id, html],
+        )
+        .expect("insert synthetic body");
+    let read = || read_gmail_message(root.path(), id).expect("read synthetic message");
+
+    let held_html = lock(Path::new(&html));
+    // The whole `.eml` answers for the HTML that could not be read.
+    let message = read();
+    assert_eq!(message.body.as_deref().map(str::trim), Some("texto"));
+    assert_eq!(message.gap, None);
+
+    let _held_eml = lock(Path::new(&eml));
+    let message = read();
+    assert_eq!((message.body, message.gap), (None, Some(BodyGap::Unread)));
+
+    drop(held_html);
+    // The HTML is shown, and it is whole.
+    let message = read();
+    assert_eq!(message.body.as_deref().map(str::trim), Some("html"));
+    assert_eq!(message.gap, None);
 }
 
 #[test]

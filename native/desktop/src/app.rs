@@ -2359,6 +2359,10 @@ fn reveal_button(ui: &mut egui::Ui, name: &str) -> bool {
     button.clicked()
 }
 
+const CUT_NOTICE: &str = "O arquivo é grande demais e só o começo foi lido; o texto pode estar \
+                          incompleto ou faltar. Confira o original.";
+const UNREAD_NOTICE: &str = "Não foi possível ler o arquivo desta mensagem.";
+
 // Returns the file the user asked to see.
 fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> {
     let mut reveal = None;
@@ -2414,6 +2418,12 @@ fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> 
                 }
             }
             ui.add_space(12.0);
+            if let Some(gap) = message.gap {
+                ui.label(match gap {
+                    gmail::BodyGap::Cut => CUT_NOTICE,
+                    gmail::BodyGap::Unread => UNREAD_NOTICE,
+                });
+            }
             match &message.body {
                 Some(body) => {
                     if ui.button("Copiar texto").clicked() {
@@ -2425,7 +2435,9 @@ fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> 
                     ui.label(body);
                 }
                 None => {
-                    ui.label("Não há texto legível nesta mensagem.");
+                    if message.gap.is_none() {
+                        ui.label("Não há texto legível nesta mensagem.");
+                    }
                 }
             }
         });
@@ -3963,6 +3975,29 @@ mod tests {
                 0,
                 &format!("gmail-message-light-{size}.png"),
             );
+        }
+    }
+
+    #[test]
+    fn a_partial_or_unread_body_is_explained_and_the_file_still_offered() {
+        let no_text = "Não há texto legível nesta mensagem.";
+        for (body, gap, notice) in [
+            (None, gmail::BodyGap::Cut, CUT_NOTICE),
+            (Some("começo".to_owned()), gmail::BodyGap::Cut, CUT_NOTICE),
+            (None, gmail::BodyGap::Unread, UNREAD_NOTICE),
+        ] {
+            let mut app = open_message_app();
+            app.message = Some(GmailMessage {
+                body,
+                gap: Some(gap),
+                ..synthetic_message()
+            });
+            let mut harness = harness_for(app);
+            harness.step();
+
+            harness.get_by_label(notice);
+            assert!(harness.query_by_label(no_text).is_none());
+            harness.get_by_label("Mostrar na pasta: arquivo do e-mail");
         }
     }
 
