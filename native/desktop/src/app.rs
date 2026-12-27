@@ -2227,7 +2227,7 @@ fn gmail_filters(ui: &mut egui::Ui, draft: &mut GmailQuery) -> Option<GmailQuery
             submitted |= field(
                 ui,
                 "Buscar",
-                "Assunto, remetente ou trecho",
+                "Assunto ou remetente",
                 &mut draft.text,
             );
             submitted |= field(ui, "Remetente", "", &mut draft.sender);
