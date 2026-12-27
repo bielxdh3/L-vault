@@ -182,6 +182,8 @@ pub struct DesktopApp {
     gmail_read: Reader<GmailData>,
     gmail_stamp: Stamp,
     gmail_failed: bool,
+    // The user asked for another list; the old one only keeps the pager in place meanwhile.
+    gmail_requested: bool,
     // The filters in the form, and the ones last applied to the list.
     gmail_draft: GmailQuery,
     gmail_query: GmailQuery,
@@ -262,6 +264,7 @@ impl Default for DesktopApp {
             gmail_read: Reader::new("lvault-gmail-read"),
             gmail_stamp: Stamp::default(),
             gmail_failed: false,
+            gmail_requested: false,
             gmail_draft: GmailQuery::default(),
             gmail_query: GmailQuery::default(),
             opened: None,
@@ -586,15 +589,20 @@ impl DesktopApp {
         let mut open = None;
         match &self.gmail {
             Some(data) => {
+                // Keep the same pager widgets during a read so disabling them preserves their identity.
                 let pages = (data.total, data.page, data.items.len(), gmail::PAGE_SIZE);
-                if let Some(page) = page_bar(ui, pages, true) {
+                if let Some(page) = page_bar(ui, pages, !loading) {
                     request = Some(GmailQuery {
                         page,
                         ..self.gmail_query.clone()
                     });
                 }
                 ui.add_space(12.0);
-                open = gmail_list(ui, data, &mut self.return_focus);
+                if loading {
+                    loading_card(ui);
+                } else {
+                    open = gmail_list(ui, data, &mut self.return_focus);
+                }
             }
             None if loading => loading_card(ui),
             None => message_card(
@@ -606,9 +614,12 @@ impl DesktopApp {
 
         if let Some(query) = request {
             self.gmail_query = query;
-            self.gmail = None;
             self.gmail_failed = false;
             self.load_gmail();
+            self.gmail_requested = self.gmail_read.pending();
+            if !self.gmail_requested {
+                self.gmail = None;
+            }
             ui.ctx().request_repaint();
         }
         if let Some(id) = open {
@@ -668,7 +679,8 @@ impl DesktopApp {
     }
 
     fn gmail_loading(&self) -> bool {
-        self.gmail.is_none() && !self.gmail_failed && self.gmail_read.pending()
+        (self.gmail_requested || self.gmail.is_none() && !self.gmail_failed)
+            && self.gmail_read.pending()
     }
 
     fn load_gmail(&mut self) {
@@ -1069,6 +1081,7 @@ impl DesktopApp {
         self.close_message();
         self.gmail = None;
         self.gmail_failed = false;
+        self.gmail_requested = false;
         self.gmail_stamp = Stamp::default();
         if self.screen == Screen::Gmail {
             self.load_gmail();
@@ -1162,7 +1175,10 @@ impl DesktopApp {
         if let Some(result) = self.gmail_read.poll(context) {
             self.gmail_failed = result.is_err();
             self.gmail_stamp.finish(result.is_ok());
-            self.gmail = result.ok().or_else(|| self.gmail.take());
+            // A failed refresh keeps the list, but the old one never stands for another request.
+            let requested = std::mem::take(&mut self.gmail_requested);
+            let old = self.gmail.take().filter(|_| !requested);
+            self.gmail = result.ok().or(old);
         }
         if let Some(result) = self.message_read.poll(context)
             && self.opened.is_some()
@@ -3812,6 +3828,68 @@ mod tests {
             "Abrir mensagem: Orçamento sintético, de Ana <ana@example.invalid>, \
              Fri, 6 Feb 2026 10:00:00 -0300 · 1 anexo(s)",
         );
+    }
+
+    // Presses the focused pager button while another read holds the reader, so that the page asked
+    // for stays pending until the returned sender is used.
+    fn turn_gmail_page(harness: &mut Harness<'_, DesktopApp>, button: &str) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel::<()>();
+        harness.state_mut().gmail_read.start(move || {
+            let _ = held.recv();
+            Err(DashboardError::IndexUnreadable)
+        });
+        harness.get_by_role_and_label(Role::Button, button).focus();
+        harness.step();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        release
+    }
+
+    fn assert_pager_held(harness: &Harness<'_, DesktopApp>, button: &str) {
+        let button = harness.get_by_role_and_label(Role::Button, button);
+        assert!(button.is_focused());
+        assert!(button.accesskit_node().is_disabled());
+        harness.get_by_role_and_label(Role::Status, "Carregando dados do cofre…");
+    }
+
+    fn paged_gmail_app() -> DesktopApp {
+        let mut app = gmail_app();
+        app.gmail.as_mut().expect("list").total = gmail::PAGE_SIZE * 3;
+        app
+    }
+
+    #[test]
+    fn gmail_paging_keeps_keyboard_focus_while_the_page_is_read() {
+        let mut harness = harness_for(paged_gmail_app());
+        harness.step();
+
+        let release = turn_gmail_page(&mut harness, "Próxima página");
+        assert_pager_held(&harness, "Próxima página");
+        let mut second = paged_gmail_app().gmail.expect("list");
+        second.page = 2;
+        harness.state_mut().gmail_read.queued = Some(Box::new(move || Ok(second)));
+        release.send(()).expect("release the second page");
+        step_until(&mut harness, |app| !app.gmail_read.pending());
+        harness.step();
+
+        let release = turn_gmail_page(&mut harness, "Próxima página");
+        assert_eq!(harness.state().gmail_query.page, 3);
+        assert_pager_held(&harness, "Próxima página");
+        drop(release);
+    }
+
+    #[test]
+    fn a_failed_gmail_page_is_not_shown_as_the_old_one() {
+        let mut harness = harness_for(paged_gmail_app());
+        harness.step();
+
+        let release = turn_gmail_page(&mut harness, "Próxima página");
+        release.send(()).expect("release the held read");
+        step_until(&mut harness, |app| !app.gmail_read.pending());
+        harness.step();
+
+        assert!(harness.state().gmail.is_none());
+        assert!(harness.state().gmail_failed);
     }
 
     #[test]
