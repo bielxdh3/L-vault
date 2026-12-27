@@ -3864,6 +3864,68 @@ mod tests {
         }
     }
 
+    // Opens the row and goes back, both with the keyboard.
+    fn open_and_return(harness: &mut Harness<'_, DesktopApp>, row: &str) {
+        harness.get_by_role_and_label(Role::Button, row).focus();
+        for _ in 0..2 {
+            harness.step();
+            harness.key_press(egui::Key::Enter);
+            harness.step();
+            harness.step();
+        }
+        assert!(harness.state().opened.is_none());
+    }
+
+    #[test]
+    fn leaving_a_message_returns_focus_to_its_row() {
+        let mut app = gmail_app();
+        let data = app.gmail.as_mut().expect("list");
+        for (id, subject) in [(8, "Segunda"), (9, "Terceira")] {
+            let mut item = data.items[0].clone();
+            (item.id, item.subject) = (id, subject.to_owned());
+            data.items.push(item);
+        }
+        let row = |subject: &str| {
+            format!(
+                "Abrir mensagem: {subject}, de Ana <ana@example.invalid>, \
+                 Fri, 6 Feb 2026 10:00:00 -0300 · 1 anexo(s)"
+            )
+        };
+        let mut harness = harness_for(app);
+        harness.step();
+
+        open_and_return(&mut harness, &row("Segunda"));
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, &row("Segunda"))
+                .is_focused()
+        );
+
+        harness.key_press(egui::Key::Tab);
+        harness.step();
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, &row("Terceira"))
+                .is_focused()
+        );
+    }
+
+    #[test]
+    fn leaving_a_message_gone_from_the_list_focuses_the_filter_button() {
+        let mut app = open_message_app();
+        app.gmail.as_mut().expect("list").items.clear();
+        let mut harness = harness_for(app);
+        harness.step();
+
+        press(&mut harness, "Voltar para a lista");
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Filtrar")
+                .is_focused()
+        );
+    }
+
     // A read of the open message that only ends when the test releases it.
     fn held_message_app() -> (DesktopApp, mpsc::Sender<()>) {
         let (release, held) = mpsc::channel::<()>();
