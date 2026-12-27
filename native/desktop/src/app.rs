@@ -2032,11 +2032,11 @@ fn field(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String) -> bool
         let text_color = ui.visuals().text_color();
         ui.visuals_mut().weak_text_color = Some(text_color);
     }
+    // A grid column holding only text fields would otherwise squeeze them to its minimum width.
     let response = ui
-        .add(
-            egui::TextEdit::singleline(value)
-                .hint_text(hint)
-                .desired_width(160.0),
+        .add_sized(
+            [160.0, ui.spacing().interact_size.y],
+            egui::TextEdit::singleline(value).hint_text(hint),
         )
         .labelled_by(label.id);
     ui.visuals_mut().weak_text_color = weak_text_color;
@@ -3787,6 +3787,22 @@ mod tests {
             "Abrir mensagem: Orçamento sintético, de Ana <ana@example.invalid>, \
              Fri, 6 Feb 2026 10:00:00 -0300 · 1 anexo(s)",
         );
+    }
+
+    #[test]
+    fn every_gmail_filter_is_wide_enough_to_read() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), gmail_app());
+        harness.run();
+
+        for label in ["Buscar", "Remetente", "Data inicial", "Data final"] {
+            let width = harness
+                .get_by_role_and_label(Role::TextInput, label)
+                .rect()
+                .width();
+            assert!(width >= 140.0, "{label} is {width} wide");
+        }
     }
 
     #[test]
