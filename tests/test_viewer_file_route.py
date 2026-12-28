@@ -137,16 +137,22 @@ def test_gmail_delete_confirmation_explains_related_email_files(tmp_path: Path):
             "INSERT INTO gmail_messages (gmail_id,subject,eml_path) VALUES (?,?,?)",
             ("synthetic-message", "Synthetic", str(message_file)),
         )
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,size,source) VALUES (?,?,?,?,?)",
+            ("synthetic-message", str(message_file), "email", message_file.stat().st_size, "gmail_api"),
+        )
     set_password(p.root, "test-password")
     client = TestClient(create_app(p.root))
     client.post("/login", data={"password": "test-password"})
 
     listing = client.get("/gmail")
     detail = client.get("/gmail/1")
+    dashboard = client.get("/")
 
     disclosure = "texto, o HTML guardado e anexos não compartilhados"
     assert disclosure in listing.text
     assert disclosure in detail.text
+    assert disclosure in dashboard.text
 
 
 def test_delete_route_reports_remaining_files_after_partial_delete(tmp_path: Path, monkeypatch):
