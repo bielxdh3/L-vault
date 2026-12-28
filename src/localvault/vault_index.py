@@ -178,12 +178,64 @@ def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     if not path_value.startswith(os.path.join(vault_root, "")):
         raise ValueError("Path is outside the Vault storage folder.")
     removed = 0
-    if os.path.exists(path_value) and os.path.isfile(path_value):
-        os.unlink(path_value)
-        removed += 1
     with db.connect(p.db) as conn:
+        related_paths = {
+            str(row["path"])
+            for row in conn.execute(
+                "SELECT path FROM gmail_attachments WHERE gmail_message_id IN "
+                "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+                (value,),
+            )
+            if row["path"]
+        }
+        related_paths.update(
+            str(row["body_html_path"])
+            for row in conn.execute(
+                "SELECT body_html_path FROM gmail_bodies WHERE gmail_message_id IN "
+                "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+                (value,),
+            )
+            if row["body_html_path"]
+        )
+        removed += conn.execute(
+            "DELETE FROM gmail_bodies WHERE gmail_message_id IN "
+            "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+            (value,),
+        ).rowcount
+        removed += conn.execute(
+            "DELETE FROM gmail_attachments WHERE gmail_message_id IN "
+            "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+            (value,),
+        ).rowcount
+        if os.path.exists(path_value) and os.path.isfile(path_value):
+            os.unlink(path_value)
+            removed += 1
         removed += _delete_index_for_path(conn, value)
+        for related in related_paths:
+            try:
+                related_path = safe_vault_path(p.root, related, require_vault=True)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                continue
+            related_value = os.path.abspath(os.path.realpath(os.fspath(related_path)))
+            if related_value == path_value or _path_is_referenced(conn, related):
+                continue
+            if os.path.exists(related_value) and os.path.isfile(related_value):
+                os.unlink(related_value)
+                removed += 1
+            removed += _delete_index_for_path(conn, related)
     return removed
+
+
+def _path_is_referenced(conn, path: str) -> bool:
+    return bool(
+        conn.execute("SELECT 1 FROM gmail_attachments WHERE path=? LIMIT 1", (path,)).fetchone()
+        or conn.execute("SELECT 1 FROM gmail_bodies WHERE body_html_path=? LIMIT 1", (path,)).fetchone()
+        or conn.execute("SELECT 1 FROM gmail_messages WHERE eml_path=? LIMIT 1", (path,)).fetchone()
+        or conn.execute(
+            "SELECT 1 FROM photo_items WHERE path=? OR sidecar_path=? OR original_path=? LIMIT 1",
+            (path, path, path),
+        ).fetchone()
+    )
 
 
 def _delete_index_for_path(conn, path: str, *, preserve_photo_item: bool = False) -> int:

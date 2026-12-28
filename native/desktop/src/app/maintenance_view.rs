@@ -166,11 +166,20 @@ impl Upkeep {
     // The question, progress or answer of the routine asked for.
     fn card(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<Reply> {
         let job = self.job.as_mut()?;
+        let subject = job.subject.as_deref();
         let mut reply = None;
         match &mut job.phase {
-            Phase::Searching => announced(ui, "Procurando a linha de comando…"),
-            Phase::Running => announced(ui, "Executando… Fechar a janela não interrompe."),
-            Phase::Done(answer) => render_outcome(ui, "Resultado", answer),
+            Phase::Searching => announced(
+                ui,
+                &subject_heading(subject, "Procurando a linha de comando…"),
+            ),
+            Phase::Running => announced(
+                ui,
+                &subject_heading(subject, "Executando… Fechar a janela não interrompe."),
+            ),
+            Phase::Done(answer) => {
+                render_outcome(ui, &subject_heading(subject, "Resultado"), answer)
+            }
             Phase::Asking { program, focus } => {
                 let question = format!("Executar: {}?", job.task.label);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -213,10 +222,19 @@ impl Upkeep {
         {
             match &job.phase {
                 Phase::Done(answer) => {
-                    let heading = format!("{} em {}", job.task.label, job.root.display());
+                    let heading = subject_heading(
+                        job.subject.as_deref(),
+                        &format!("{} em {}", job.task.label, job.root.display()),
+                    );
                     render_outcome(ui, &heading, answer);
                 }
-                _ => announced(ui, "Há uma tarefa em andamento em outro cofre."),
+                _ => announced(
+                    ui,
+                    &subject_heading(
+                        job.subject.as_deref(),
+                        "Há uma tarefa em andamento em outro cofre.",
+                    ),
+                ),
             }
             return;
         }
@@ -257,6 +275,13 @@ impl Upkeep {
     }
 }
 
+fn subject_heading(subject: Option<&str>, heading: &str) -> String {
+    subject.map_or_else(
+        || heading.to_owned(),
+        |subject| format!("{subject} — {heading}"),
+    )
+}
+
 impl DesktopApp {
     pub(super) fn maintenance_content(&mut self, ui: &mut egui::Ui) {
         self.header(
@@ -288,10 +313,19 @@ impl DesktopApp {
         {
             match &job.phase {
                 Phase::Done(answer) => {
-                    let heading = format!("{} em {}", job.task.label, job.root.display());
+                    let heading = subject_heading(
+                        job.subject.as_deref(),
+                        &format!("{} em {}", job.task.label, job.root.display()),
+                    );
                     render_outcome(ui, &heading, answer);
                 }
-                _ => announced(ui, "Há uma tarefa em andamento em outro cofre."),
+                _ => announced(
+                    ui,
+                    &subject_heading(
+                        job.subject.as_deref(),
+                        "Há uma tarefa em andamento em outro cofre.",
+                    ),
+                ),
             }
         }
         let mut group = "";

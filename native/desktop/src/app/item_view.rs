@@ -225,7 +225,8 @@ mod tests {
             *calls.lock().expect("calls"),
             [("delete-file", vec!["--".to_owned(), STORED.to_owned()])]
         );
-        harness.get_by_role_and_label(Role::Status, "Resultado: terminou com erro (código 1).");
+        let result = format!("Arquivo: {STORED} — Resultado: terminou com erro (código 1).");
+        harness.get_by_role_and_label(Role::Status, &result);
     }
 
     #[test]

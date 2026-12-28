@@ -81,8 +81,9 @@ def test_delete_gmail_message_removes_its_body_and_unshared_attachment_files(tmp
                 (f"hash-{index}", str(path), path.stat().st_size),
             )
 
-    delete_local_file_and_index(p, message)
+    removed = delete_local_file_and_index(p, message)
 
+    assert removed == 9
     assert not message.exists()
     assert not body_html.exists()
     assert not attachment.exists()
