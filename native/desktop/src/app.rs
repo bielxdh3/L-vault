@@ -215,9 +215,6 @@ pub struct DesktopApp {
     actions: ItemActions,
     // The row to focus when the list is shown again after a message.
     return_focus: Option<i64>,
-    // Shows an archived file in the file manager. The tests replace it.
-    reveal: fn(&Path) -> std::io::Result<()>,
-    reveal_failed: bool,
     launcher: Launcher,
     // Where the command line is. The tests replace it.
     program: fn() -> Option<PathBuf>,
@@ -244,6 +241,11 @@ enum DashboardState {
     Loading,
     Loaded(DashboardData),
     Unavailable,
+}
+
+enum DashboardAction {
+    OpenMedia(PathBuf),
+    SaveCopy(PathBuf),
 }
 
 impl Default for DesktopApp {
@@ -297,8 +299,6 @@ impl Default for DesktopApp {
             upkeep: Upkeep::default(),
             actions: ItemActions::default(),
             return_focus: None,
-            reveal: show_in_folder,
-            reveal_failed: false,
             launcher: Arc::new(launch),
             program: installed_program,
             request: None,
@@ -412,6 +412,7 @@ impl DesktopApp {
         if self.shows_an_old_read() {
             announced(ui, NOT_UPDATED);
         }
+        self.actions.show_save_status(ui);
         ui.add_space(28.0);
     }
 
@@ -672,23 +673,23 @@ impl DesktopApp {
             back.request_focus();
         }
         ui.add_space(8.0);
-        if self.reveal_failed {
-            announced(ui, "Não foi possível abrir a pasta do arquivo.");
-        }
         let stored = self
             .message
             .as_ref()
             .and_then(|message| message.path.clone());
         self.removal_card(ui, stored.as_deref());
-        let mut reveal = None;
+        let mut save = None;
         let mut remove = None;
         let removable = self.actions.removal.idle() && !self.busy;
+        let save_enabled = self.actions.save_copy_enabled() && !self.busy;
         match &self.message {
             // A fixed id: the failure message above must not rename the buttons below it.
             Some(message) => {
                 let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("gmail-message"));
-                (reveal, remove) = ui
-                    .scope_builder(fixed, |ui| render_message(ui, message, removable))
+                (save, remove) = ui
+                    .scope_builder(fixed, |ui| {
+                        render_message(ui, message, removable, save_enabled)
+                    })
                     .inner;
             }
             None if self.message_read.pending() => loading_card(ui),
@@ -698,8 +699,10 @@ impl DesktopApp {
                 "Não foi possível ler esta mensagem no índice local.",
             ),
         }
-        if let Some(path) = reveal {
-            self.reveal_failed = (self.reveal)(&path).is_err();
+        if let Some(source) = save
+            && let Some(root) = self.dashboard_root.clone()
+        {
+            self.actions.request_save_copy(root, source);
             ui.ctx().request_repaint();
         }
         if let Some(stored) = remove {
@@ -729,7 +732,6 @@ impl DesktopApp {
         self.opened = None;
         self.return_focus = None;
         self.message = None;
-        self.reveal_failed = false;
         // The read under way keeps its place, so the next one waits; its result is dropped.
         self.message_read.queued = None;
     }
@@ -777,21 +779,63 @@ impl DesktopApp {
             "Resumo local do cofre e das atividades recentes.",
         );
         self.backup_actions(ui, &BackupChoice::DASHBOARD);
-        match &self.dashboard {
+        let has_vault = self.dashboard_root.is_some();
+        let save_enabled = has_vault && self.actions.save_copy_enabled() && !self.busy;
+        let action = match &self.dashboard {
             DashboardState::NotLoaded => {
                 message_card(
                     ui,
                     "Nenhum cofre aberto",
                     "Nenhum dado de cofre está carregado.",
                 );
+                None
             }
-            DashboardState::Loading => loading_card(ui),
-            DashboardState::Unavailable => message_card(
-                ui,
-                "Dados do cofre indisponíveis",
-                "Não foi possível ler o índice local. Verifique se a pasta selecionada contém um cofre L-Vault acessível.",
-            ),
-            DashboardState::Loaded(data) => render_dashboard_data(ui, data),
+            DashboardState::Loading => {
+                loading_card(ui);
+                None
+            }
+            DashboardState::Unavailable => {
+                message_card(
+                    ui,
+                    "Dados do cofre indisponíveis",
+                    "Não foi possível ler o índice local. Verifique se a pasta selecionada contém um cofre L-Vault acessível.",
+                );
+                None
+            }
+            DashboardState::Loaded(data) => {
+                render_dashboard_data(ui, data, has_vault, save_enabled)
+            }
+        };
+        match action {
+            Some(DashboardAction::OpenMedia(source)) => self.open_dashboard_media(ui, source),
+            Some(DashboardAction::SaveCopy(source)) => {
+                if let Some(root) = self.dashboard_root.clone() {
+                    self.actions.request_save_copy(root, source);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn open_dashboard_media(&mut self, ui: &mut egui::Ui, source: PathBuf) {
+        let Some(root) = self.dashboard_root.clone() else {
+            return;
+        };
+        match item_view::file_in_vault(&root, &source) {
+            Ok(path) if crate::photos::is_media(&path) => {
+                if (self.photos.open)(&path).is_err() {
+                    self.actions.action_notice(
+                        "Não foi possível abrir o arquivo no aplicativo padrão.".to_owned(),
+                    );
+                    ui.ctx().request_repaint();
+                }
+            }
+            _ => {
+                self.actions.action_notice(
+                    "O arquivo não está mais disponível dentro do cofre.".to_owned(),
+                );
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -1046,6 +1090,21 @@ impl DesktopApp {
         {
             self.load_root(root);
         }
+    }
+
+    fn choose_save_copy(&mut self, parent: &eframe::Frame) -> bool {
+        let Some(request) = self.actions.take_save_request() else {
+            return false;
+        };
+        if let Some(destination) = rfd::FileDialog::new()
+            .set_parent(parent)
+            .set_title("Salvar cópia do arquivo")
+            .set_file_name(&request.file_name)
+            .save_file()
+        {
+            self.actions.start_save_copy(request, destination);
+        }
+        true
     }
 
     fn reload_dashboard(&mut self) {
@@ -1517,6 +1576,9 @@ impl eframe::App for DesktopApp {
             self.choose_root(frame);
             ui.ctx().request_repaint();
         }
+        if self.choose_save_copy(frame) {
+            ui.ctx().request_repaint();
+        }
         self.choose_destination(frame);
     }
 }
@@ -1558,7 +1620,12 @@ fn heading(ui: &mut egui::Ui, text: &'static str) {
     response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, text));
 }
 
-fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
+fn render_dashboard_data(
+    ui: &mut egui::Ui,
+    data: &DashboardData,
+    actions_visible: bool,
+    save_enabled: bool,
+) -> Option<DashboardAction> {
     heading(ui, "Indicadores do cofre");
     ui.add_space(12.0);
     let metrics = [
@@ -1589,9 +1656,10 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
     ui.add_space(8.0);
     if data.recent_files.is_empty() {
         ui.label("Nenhum arquivo indexado no cofre.");
-        return;
+        return None;
     }
 
+    let mut action = None;
     egui::ScrollArea::vertical()
         .max_height(ui.available_height())
         .show(ui, |ui| {
@@ -1600,9 +1668,23 @@ fn render_dashboard_data(ui: &mut egui::Ui, data: &DashboardData) {
                     ui.label(format!("{} · {}", file.source, file.media_type));
                     ui.label(format!("{:.2} MiB", file.size_bytes as f64 / 1_048_576.0));
                     ui.label(if file.exists { "No disco" } else { "Ausente" });
+                    if actions_visible && file.exists {
+                        let media = matches!(
+                            file.media_type.to_ascii_lowercase().as_str(),
+                            "photo" | "video"
+                        ) && crate::photos::is_media(&file.file);
+                        if media {
+                            if item_view::open_media_button(ui, &file.name, save_enabled) {
+                                action = Some(DashboardAction::OpenMedia(file.file.clone()));
+                            }
+                        } else if item_view::save_button(ui, &file.name, save_enabled) {
+                            action = Some(DashboardAction::SaveCopy(file.file.clone()));
+                        }
+                    }
                 });
             }
         });
+    action
 }
 
 // A list row whose title takes focus, so the keyboard can walk and scroll the list. `spoken` is
@@ -2543,13 +2625,14 @@ const CUT_NOTICE: &str = "O arquivo é grande demais e só o começo foi lido; o
                           incompleto ou faltar. Confira o original.";
 const UNREAD_NOTICE: &str = "Não foi possível ler o arquivo desta mensagem.";
 
-// Returns the file the user asked to see and the stored path of the one to delete.
+// Returns the file the user asked to save and the stored path of the one to delete.
 fn render_message(
     ui: &mut egui::Ui,
     message: &GmailMessage,
     removable: bool,
+    save_enabled: bool,
 ) -> (Option<PathBuf>, Option<String>) {
-    let (mut reveal, mut remove) = (None, None);
+    let (mut save, mut remove) = (None, None);
     egui::ScrollArea::vertical()
         .id_salt(("gmail-message", message.id))
         .auto_shrink([false, false])
@@ -2569,8 +2652,8 @@ fn render_message(
             }
             match &message.file {
                 Some(file) => {
-                    if reveal_button(ui, "arquivo do e-mail") {
-                        reveal = Some(file.clone());
+                    if item_view::save_button(ui, "arquivo do e-mail", save_enabled) {
+                        save = Some(file.clone());
                     }
                 }
                 None => {
@@ -2595,8 +2678,8 @@ fn render_message(
                         ));
                         match &attachment.file {
                             Some(file) => {
-                                if reveal_button(ui, &attachment.name) {
-                                    reveal = Some(file.clone());
+                                if item_view::save_button(ui, &attachment.name, save_enabled) {
+                                    save = Some(file.clone());
                                 }
                             }
                             None => {
@@ -2630,7 +2713,7 @@ fn render_message(
                 }
             }
         });
-    (reveal, remove)
+    (save, remove)
 }
 
 #[cfg(test)]
@@ -2660,6 +2743,7 @@ pub(super) mod tests {
             },
             recent_files: vec![crate::dashboard::DashboardFile {
                 name: "synthetic-report.txt".to_owned(),
+                file: PathBuf::from("C:/synthetic-vault/vault/manual/synthetic-report.txt"),
                 source: "Arquivo".to_owned(),
                 media_type: "file".to_owned(),
                 size_bytes: 1_572_864,
@@ -2858,6 +2942,9 @@ pub(super) mod tests {
             recent_files: (0..25)
                 .map(|index| crate::dashboard::DashboardFile {
                     name: format!("synthetic-{index:02}.jpg"),
+                    file: PathBuf::from(format!(
+                        "C:/synthetic-vault/vault/photos/synthetic-{index:02}.jpg"
+                    )),
                     source: "Fotos".to_owned(),
                     media_type: "photo".to_owned(),
                     size_bytes: 4096,
@@ -2913,6 +3000,9 @@ pub(super) mod tests {
             recent_files: (0..8)
                 .map(|index| crate::dashboard::DashboardFile {
                     name: format!("synthetic-photo-archive-item-{index:02}.jpg"),
+                    file: PathBuf::from(format!(
+                        "C:/synthetic-vault/vault/photos/synthetic-photo-archive-item-{index:02}.jpg"
+                    )),
                     source: "Fotos".to_owned(),
                     media_type: "photo".to_owned(),
                     size_bytes: 4096,
@@ -4111,39 +4201,30 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_open_message_shows_its_text_and_reveals_only_the_chosen_file() {
-        static SHOWN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-        let mut app = open_message_app();
-        app.reveal = |path| {
-            SHOWN.lock().expect("record").push(path.to_owned());
-            Ok(())
-        };
-        let mut harness = harness_for(app);
+    fn an_open_message_offers_save_copy_without_opening_email_files() {
+        let mut harness = harness_for(open_message_app());
         harness.step();
 
         harness.get_by_label("Olá, segue o orçamento.");
-        press(&mut harness, "Mostrar na pasta: orcamento.pdf");
+        harness.get_by_role_and_label(Role::Button, "Salvar cópia: arquivo do e-mail");
+        harness
+            .get_by_role_and_label(Role::Button, "Salvar cópia: orcamento.pdf")
+            .click();
+        harness.step();
+        assert!(
+            harness
+                .query_by_label("Abrir no aplicativo padrão: orcamento.pdf")
+                .is_none()
+        );
+        let request = harness.state_mut().actions.take_save_request();
         assert_eq!(
-            *SHOWN.lock().expect("record"),
-            [PathBuf::from("C:/synthetic/vault/orcamento.pdf")]
+            request.map(|request| request.source),
+            Some(PathBuf::from("C:/synthetic/vault/orcamento.pdf"))
         );
 
         press(&mut harness, "Voltar para a lista");
         assert!(harness.state().opened.is_none());
         assert!(harness.query_by_label("Olá, segue o orçamento.").is_none());
-    }
-
-    #[test]
-    fn a_folder_that_fails_to_open_keeps_the_button_focused() {
-        let mut app = open_message_app();
-        app.reveal = |_| Err(std::io::ErrorKind::NotFound.into());
-        let mut harness = harness_for(app);
-        harness.step();
-
-        enter_on(&mut harness, "Mostrar na pasta: orcamento.pdf");
-
-        assert!(harness.state().reveal_failed);
-        assert_focused(&harness, "Mostrar na pasta: orcamento.pdf");
     }
 
     #[test]
@@ -6349,6 +6430,9 @@ pub(super) mod tests {
                         recent_files: (0..8)
                             .map(|index| crate::dashboard::DashboardFile {
                                 name: format!("synthetic-photo-{index:02}.jpg"),
+                                file: root
+                                    .join("vault")
+                                    .join(format!("synthetic-photo-{index:02}.jpg")),
                                 source: "Fotos".to_owned(),
                                 media_type: "photo".to_owned(),
                                 size_bytes: 4096,
@@ -6517,6 +6601,9 @@ pub(super) mod tests {
                 recent_files: (0..8)
                     .map(|index| crate::dashboard::DashboardFile {
                         name: format!("synthetic-photo-archive-item-{index:02}.jpg"),
+                        file: PathBuf::from(format!(
+                            "C:/synthetic-vault/vault/photos/synthetic-photo-archive-item-{index:02}.jpg"
+                        )),
                         source: "Fotos".to_owned(),
                         media_type: "photo".to_owned(),
                         size_bytes: 4096,

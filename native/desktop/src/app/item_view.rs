@@ -1,22 +1,41 @@
 //! Actions on one thing chosen on another screen: deleting a stored file, and checking what one
 //! backup sealed. Both are confirmed and run like the maintenance routines.
 
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::maintenance_view::Upkeep;
 use super::{DesktopApp, announced, field};
+use crate::dashboard::ManagedRoots;
 use crate::maintenance::{DELETE, VERIFY, delete_arguments, verify_arguments};
 
 #[derive(Default)]
 pub(super) struct ItemActions {
     pub(super) removal: Upkeep,
     pub(super) verify: Upkeep,
+    save: SaveCopy,
     // The manifest check's form, and why it cannot be asked for yet.
     run: String,
     sha256: String,
     problem: Option<&'static str>,
+}
+
+pub(super) struct SaveRequest {
+    pub(super) root: PathBuf,
+    pub(super) source: PathBuf,
+    pub(super) file_name: String,
+}
+
+#[derive(Default)]
+struct SaveCopy {
+    request: Option<SaveRequest>,
+    receiver: Option<Receiver<Result<PathBuf, String>>>,
+    result: Option<String>,
 }
 
 impl ItemActions {
@@ -31,11 +50,176 @@ impl ItemActions {
     // Returns the file and vault whose successful deletion needs a refresh.
     pub(super) fn poll(&mut self, context: &egui::Context) -> Option<(PathBuf, String)> {
         self.verify.poll(context);
+        self.save.poll(context);
         if self.removal.poll(context) {
             self.removal.completed_target()
         } else {
             None
         }
+    }
+
+    pub(super) fn save_copy_enabled(&self) -> bool {
+        self.save.idle()
+    }
+
+    pub(super) fn request_save_copy(&mut self, root: PathBuf, source: PathBuf) {
+        self.save.request(root, source);
+    }
+
+    pub(super) fn take_save_request(&mut self) -> Option<SaveRequest> {
+        self.save.request.take()
+    }
+
+    pub(super) fn start_save_copy(&mut self, request: SaveRequest, destination: PathBuf) {
+        self.save.start(request, destination);
+    }
+
+    pub(super) fn show_save_status(&mut self, ui: &mut egui::Ui) {
+        self.save.show(ui);
+    }
+
+    pub(super) fn action_notice(&mut self, message: String) {
+        self.save.result = Some(message);
+    }
+}
+
+impl SaveCopy {
+    fn idle(&self) -> bool {
+        self.request.is_none() && self.receiver.is_none() && self.result.is_none()
+    }
+
+    fn request(&mut self, root: PathBuf, source: PathBuf) {
+        if !self.idle() {
+            return;
+        }
+        let file_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "arquivo".to_owned());
+        self.request = Some(SaveRequest {
+            root,
+            source,
+            file_name,
+        });
+    }
+
+    fn start(&mut self, request: SaveRequest, destination: PathBuf) {
+        if !self.idle() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("lvault-save-copy".to_owned())
+            .spawn(move || {
+                let result = copy_vault_file(&request.root, &request.source, &destination)
+                    .map(|()| destination.clone())
+                    .map_err(copy_error_message);
+                let _ = sender.send(result);
+            }) {
+            Ok(_) => self.receiver = Some(receiver),
+            Err(error) => {
+                self.result = Some(format!("Não foi possível iniciar a cópia: {error}."));
+            }
+        }
+    }
+
+    fn poll(&mut self, context: &egui::Context) {
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("A cópia terminou sem resposta.".to_owned()),
+            Err(TryRecvError::Empty) => {
+                context.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+        };
+        self.receiver = None;
+        self.result = Some(match result {
+            Ok(destination) => format!("Cópia salva em {}.", destination.display()),
+            Err(error) => error,
+        });
+        context.request_repaint();
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        if self.receiver.is_some() {
+            announced(ui, "Salvando cópia…");
+        } else if let Some(result) = self.result.take() {
+            announced(ui, &result);
+        }
+    }
+}
+
+fn copy_error_message(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::AlreadyExists => {
+            "Esse destino já existe. Escolha outro nome ou local.".to_owned()
+        }
+        io::ErrorKind::PermissionDenied => {
+            "Não foi possível acessar o arquivo ou destino. Verifique as permissões e tente outro local."
+                .to_owned()
+        }
+        io::ErrorKind::NotFound => {
+            "O arquivo não está mais disponível no cofre. Atualize a tela e tente novamente."
+                .to_owned()
+        }
+        _ => format!(
+            "Não foi possível salvar a cópia: {error}. Verifique o destino e tente novamente."
+        ),
+    }
+}
+
+fn copy_vault_file(root: &Path, source: &Path, destination: &Path) -> io::Result<()> {
+    let source = file_in_vault(root, source)?;
+    let mut input = fs::File::open(source)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    if let Err(error) = io::copy(&mut input, &mut output) {
+        drop(output);
+        return Err(remove_partial(destination, error));
+    }
+    if let Err(error) = output.sync_all() {
+        drop(output);
+        return Err(remove_partial(destination, error));
+    }
+    Ok(())
+}
+
+pub(super) fn file_in_vault(root: &Path, source: &Path) -> io::Result<PathBuf> {
+    let root = fs::canonicalize(root)?;
+    let source = source.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source path cannot be represented as text",
+        )
+    })?;
+    let managed = ManagedRoots::new(&root, &root, &["vault"]);
+    let Some(source) = managed.allowed_path(Some(source)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "source is not a regular file inside the vault",
+        ));
+    };
+    if !source.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "source is not a regular file inside the vault",
+        ));
+    }
+    Ok(source)
+}
+
+fn remove_partial(destination: &Path, error: io::Error) -> io::Error {
+    match fs::remove_file(destination) {
+        Ok(()) => error,
+        Err(cleanup) => io::Error::other(format!(
+            "{error}; incomplete destination could not be removed: {cleanup}"
+        )),
     }
 }
 
@@ -44,6 +228,26 @@ pub(super) fn delete_button(ui: &mut egui::Ui, name: &str, removable: bool) -> b
     let button = ui.add_enabled(removable, egui::Button::new("Excluir do cofre…"));
     let spoken = format!("Excluir do cofre: {name}");
     button.widget_info(|| WidgetInfo::labeled(Role::Button, removable, &spoken));
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    button.clicked()
+}
+
+pub(super) fn save_button(ui: &mut egui::Ui, name: &str, enabled: bool) -> bool {
+    let button = ui.add_enabled(enabled, egui::Button::new("Salvar cópia…"));
+    let spoken = format!("Salvar cópia: {name}");
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &spoken));
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    button.clicked()
+}
+
+pub(super) fn open_media_button(ui: &mut egui::Ui, name: &str, enabled: bool) -> bool {
+    let button = ui.add_enabled(enabled, egui::Button::new("Abrir no aplicativo padrão"));
+    let spoken = format!("Abrir no aplicativo padrão: {name}");
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &spoken));
     if button.gained_focus() {
         button.scroll_to_me(None);
     }
@@ -128,6 +332,7 @@ impl DesktopApp {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use egui_kittest::{Harness, kittest::Queryable as _};
@@ -140,6 +345,27 @@ mod tests {
     use crate::maintenance::Outcome;
 
     type Calls = Arc<Mutex<Vec<(&'static str, Vec<String>)>>>;
+
+    static NEXT_COPY_ROOT: AtomicU64 = AtomicU64::new(0);
+    static OPENED_MEDIA: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    struct CopyRoot(PathBuf);
+
+    impl CopyRoot {
+        fn new() -> Self {
+            let id = NEXT_COPY_ROOT.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("lvault-save-copy-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&root).expect("create disposable copy root");
+            Self(root)
+        }
+    }
+
+    impl Drop for CopyRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     // The stored spelling differs from the resolved file, which is what must not be sent.
     const STORED: &str = "C:/synthetic-vault/vault/./mensagem.eml";
@@ -210,12 +436,13 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_recent_files_offer_safe_open_save_and_delete_actions() {
+    fn dashboard_recent_files_offer_only_safe_open_and_save_actions() {
         let (mut app, _) = app(Screen::Dashboard);
         app.dashboard = DashboardState::Loaded(DashboardData {
             recent_files: vec![
                 crate::dashboard::DashboardFile {
                     name: "praia.jpg".to_owned(),
+                    file: PathBuf::from("C:/synthetic-vault/vault/fotos/praia.jpg"),
                     source: "Fotos".to_owned(),
                     media_type: "photo".to_owned(),
                     size_bytes: 10,
@@ -223,6 +450,7 @@ mod tests {
                 },
                 crate::dashboard::DashboardFile {
                     name: "notas.txt".to_owned(),
+                    file: PathBuf::from("C:/synthetic-vault/vault/manual/notas.txt"),
                     source: "Arquivo".to_owned(),
                     media_type: "file".to_owned(),
                     size_bytes: 12,
@@ -236,36 +464,173 @@ mod tests {
 
         harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: praia.jpg");
         harness.get_by_role_and_label(Role::Button, "Salvar cópia: notas.txt");
-        harness.get_by_role_and_label(Role::Button, "Excluir do cofre: notas.txt");
         assert!(
             harness
                 .query_by_label("Abrir no aplicativo padrão: notas.txt")
                 .is_none()
         );
+        harness
+            .get_by_role_and_label(Role::Button, "Salvar cópia: notas.txt")
+            .click();
+        harness.step();
+        let request = harness.state_mut().actions.take_save_request();
+        assert_eq!(
+            request.map(|request| request.source),
+            Some(PathBuf::from("C:/synthetic-vault/vault/manual/notas.txt"))
+        );
+    }
+
+    fn capture_media_open(path: &std::path::Path) -> std::io::Result<()> {
+        OPENED_MEDIA
+            .lock()
+            .expect("record media open")
+            .push(path.to_owned());
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_opens_a_contained_photo_through_the_existing_media_handler() {
+        let root = CopyRoot::new();
+        let source = root.0.join("vault/photos/praia.jpg");
+        std::fs::create_dir_all(source.parent().expect("photo parent"))
+            .expect("create synthetic photo folder");
+        std::fs::write(&source, b"foto sintetica").expect("write synthetic photo");
+        let expected = std::fs::canonicalize(&source).expect("resolve synthetic photo");
+        OPENED_MEDIA.lock().expect("clear media opens").clear();
+
+        let (mut app, _) = app(Screen::Dashboard);
+        app.dashboard_root = Some(root.0.clone());
+        app.photos.open = capture_media_open;
+        app.dashboard = DashboardState::Loaded(DashboardData {
+            recent_files: vec![crate::dashboard::DashboardFile {
+                name: "praia.jpg".to_owned(),
+                file: source,
+                source: "Fotos".to_owned(),
+                media_type: "photo".to_owned(),
+                size_bytes: 14,
+                exists: true,
+            }],
+            ..DashboardData::default()
+        });
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+
+        harness
+            .get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: praia.jpg")
+            .click();
+        harness.step();
+
+        assert_eq!(*OPENED_MEDIA.lock().expect("read media opens"), [expected]);
     }
 
     #[test]
     fn gmail_attachments_offer_save_copy_without_revealing_the_source() {
         let (mut app, _) = app(Screen::Gmail);
+        let source = PathBuf::from("C:/synthetic-vault/vault/gmail/attachments/relatorio.txt");
         app.message = Some(GmailMessage {
             attachments: vec![crate::gmail::GmailAttachment {
                 name: "relatorio.txt".to_owned(),
                 mime_type: "text/plain".to_owned(),
                 size_bytes: 12,
-                file: Some(PathBuf::from(
-                    "C:/synthetic-vault/vault/gmail/attachments/relatorio.txt",
-                )),
+                file: Some(source.clone()),
             }],
             ..GmailMessage::default()
         });
         let mut harness = harness(app, 1160.0, 760.0);
         harness.step();
 
-        harness.get_by_role_and_label(Role::Button, "Salvar cópia: relatorio.txt");
+        harness
+            .get_by_role_and_label(Role::Button, "Salvar cópia: relatorio.txt")
+            .click();
+        harness.step();
         assert!(
             harness
                 .query_by_label("Mostrar na pasta: relatorio.txt")
                 .is_none()
+        );
+        assert!(
+            harness
+                .query_by_label("Abrir no aplicativo padrão: relatorio.txt")
+                .is_none()
+        );
+        let request = harness.state_mut().actions.take_save_request();
+        assert_eq!(request.map(|request| request.source), Some(source));
+    }
+
+    #[test]
+    fn save_copy_stays_inside_the_vault_and_never_overwrites_a_destination() {
+        let root = CopyRoot::new();
+        let source = root.0.join("vault/gmail/attachments/relatorio.txt");
+        std::fs::create_dir_all(source.parent().expect("source parent"))
+            .expect("create synthetic source folder");
+        std::fs::write(&source, b"conteudo sintetico").expect("write synthetic source");
+        let exports = root.0.join("exports");
+        std::fs::create_dir_all(&exports).expect("create destination folder");
+        let destination = exports.join("relatorio.txt");
+
+        copy_vault_file(&root.0, &source, &destination).expect("save the selected copy");
+        assert_eq!(
+            std::fs::read(&destination).expect("read saved copy"),
+            b"conteudo sintetico"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("read original file"),
+            b"conteudo sintetico"
+        );
+
+        let existing = exports.join("existente.txt");
+        std::fs::write(&existing, b"preservar").expect("write existing destination");
+        assert!(copy_vault_file(&root.0, &source, &existing).is_err());
+        assert_eq!(
+            std::fs::read(&existing).expect("read unchanged destination"),
+            b"preservar"
+        );
+
+        let outside = root.0.join("outside/generic.txt");
+        std::fs::create_dir_all(outside.parent().expect("outside parent"))
+            .expect("create outside source folder");
+        std::fs::write(&outside, b"outside").expect("write outside source");
+        let rejected = exports.join("outside-copy.txt");
+        assert!(copy_vault_file(&root.0, &outside, &rejected).is_err());
+        assert!(!rejected.exists());
+    }
+
+    #[test]
+    fn save_copy_runs_in_the_background_and_announces_its_destination() {
+        let root = CopyRoot::new();
+        let source = root.0.join("vault/manual/notas.txt");
+        std::fs::create_dir_all(source.parent().expect("source parent"))
+            .expect("create synthetic source folder");
+        std::fs::write(&source, b"nota sintetica").expect("write synthetic source");
+        let exports = root.0.join("exports");
+        std::fs::create_dir_all(&exports).expect("create destination folder");
+        let destination = exports.join("notas.txt");
+
+        let (mut app, _) = app(Screen::Dashboard);
+        app.dashboard_root = Some(root.0.clone());
+        app.actions
+            .request_save_copy(root.0.clone(), source.clone());
+        let request = app.actions.take_save_request().expect("save request");
+        app.actions.start_save_copy(request, destination.clone());
+        let mut harness = harness(app, 1160.0, 760.0);
+        let status = format!("Cópia salva em {}.", destination.display());
+
+        for _ in 0..200 {
+            harness.step();
+            if harness.query_by_label(&status).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        harness.get_by_role_and_label(Role::Status, &status);
+        assert_eq!(
+            std::fs::read(&destination).expect("read saved copy"),
+            b"nota sintetica"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("read original file"),
+            b"nota sintetica"
         );
     }
 
