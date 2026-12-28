@@ -177,4 +177,4 @@ def test_delete_route_reports_remaining_files_after_partial_delete(tmp_path: Pat
     )
 
     assert response.status_code == 409
-    assert remaining in response.text
+    assert remaining in response.json()["detail"]
