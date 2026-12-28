@@ -153,6 +153,62 @@ def test_delete_gmail_message_keeps_body_and_attachment_files_used_by_another_me
         )
 
 
+def test_delete_refuses_resolved_path_with_different_index_spelling(
+    tmp_path: Path, monkeypatch
+):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    message = p.gmail_messages / "message.eml"
+    body_html = p.gmail_messages / "rendered" / "message.html"
+    attachment = p.gmail_attachments / "message" / "attachment.txt"
+    for path, content in [
+        (message, b"email"),
+        (body_html, b"<p>body</p>"),
+        (attachment, b"attachment"),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    with db.connect(p.db) as conn:
+        message_id = conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path,raw_sha256,source) VALUES (?,?,?,?,?)",
+            ("message-1", "Synthetic", str(message), "raw-1", "gmail_api"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO gmail_bodies (gmail_message_id,body_text,body_html_path) VALUES (?,?,?)",
+            (message_id, "body", str(body_html)),
+        )
+        conn.execute(
+            "INSERT INTO gmail_attachments (gmail_message_id,filename,path) VALUES (?,?,?)",
+            (message_id, "attachment.txt", str(attachment)),
+        )
+        for index, path in enumerate((message, body_html, attachment)):
+            db.upsert_file(
+                conn,
+                sha256=f"hash-{index}",
+                path=path,
+                media_type="email",
+                mime_type="application/octet-stream",
+                size=path.stat().st_size,
+                source="gmail_api",
+            )
+
+    monkeypatch.chdir(p.root)
+    alternate_spelling = Path("vault/gmail/messages/message.eml")
+
+    with pytest.raises(ValueError, match="exact path recorded in the index"):
+        delete_local_file_and_index(p, alternate_spelling)
+
+    assert message.exists()
+    assert body_html.exists()
+    assert attachment.exists()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gmail_messages").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM gmail_bodies").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM gmail_attachments").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 3
+
+
 def test_delete_gmail_message_keeps_primary_and_reports_related_file_when_second_unlink_fails(
     tmp_path: Path, monkeypatch
 ):
