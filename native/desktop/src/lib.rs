@@ -9,6 +9,7 @@ pub mod protection;
 pub mod runner;
 pub mod settings;
 pub mod timeline;
+pub mod transfer;
 mod watch;
 mod yaml;
 

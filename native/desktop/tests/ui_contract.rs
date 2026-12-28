@@ -33,6 +33,8 @@ fn dashboard_open_action_is_keyboard_reachable() {
         "Linha do tempo",
         "Fotos e vídeos",
         "Relatórios",
+        "Restaurar",
+        "Réplica",
         "Configuração",
         "Abrir cofre",
     ] {
