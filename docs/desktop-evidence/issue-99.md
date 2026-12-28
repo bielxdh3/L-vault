@@ -1,6 +1,6 @@
 # Issue #99 desktop evidence
 
-Each image renders the production `DesktopApp::ui` with a synthetic fixture through egui_kittest's headless WGPU renderer at 1280×800 pixels. It does not use a real vault or show a native operating-system window. The Windows desktop CI job renders them on every run and publishes them as the `desktop-screens-1280x800` artifact; the committed images are copies of that artifact.
+Each image renders the production `DesktopApp::ui` with a synthetic fixture through egui_kittest's headless WGPU renderer at 1280×800 pixels, or at 900×620 where noted. It does not use a real vault or show a native operating-system window. The Windows desktop CI job renders them on every run and publishes them as the `desktop-screens-1280x800` artifact; the committed images are copies of that artifact.
 
 ## Loaded dashboard at 1280×800, dark theme
 
@@ -30,6 +30,12 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - Saúde also totals the indexed files by their recorded origin.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 - Manutenção lists the command-line routines for integrity, source intake, Gmail upkeep, media indexing and scheduled tasks. Each one asks for confirmation (focus starts on Cancelar), then shows the exit status and the last lines of its log. Installing scheduled tasks needs the app to be run as administrator. The tests replace the command line; no real routine or task registration runs. Its renders are in the CI artifact and are not committed.
+
+## Dashboard file actions (CI artifact only)
+
+- `dashboard-delete-confirm-dark` renders the Dashboard with a loaded synthetic vault and recent file, after asking to delete it. Cancel is focused and the delete command has not run.
+- `dashboard-open-warning-dark` renders the Dashboard with a disposable fixture vault after requesting to open a generic file. Cancel is focused; no plaintext copy is created and the default-app handler is not called.
+- Both states are captured at 1280×800 and 900×620. Their screenshots are published in the CI artifact and are not committed.
 
 ## Validation limits
 

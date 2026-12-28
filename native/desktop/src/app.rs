@@ -4101,7 +4101,8 @@ pub(super) mod tests {
         // Navigation, header actions, filters and paging come first.
         for _ in 0..44 {
             harness.key_press(egui::Key::Tab);
-            harness.run();
+            // A focused timeline row requests scrolling; let egui apply that before the next Tab.
+            harness.run_steps(2);
             if harness
                 .get_by_role_and_label(Role::Label, last)
                 .is_focused()
