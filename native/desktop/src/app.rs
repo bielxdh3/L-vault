@@ -1314,6 +1314,13 @@ impl DesktopApp {
         }
     }
 
+    fn navigate_to(&mut self, screen: Screen) {
+        if self.screen != screen {
+            self.actions.removal.dismiss();
+        }
+        self.screen = screen;
+    }
+
     fn navigation(&mut self, ui: &mut egui::Ui, height: f32) {
         ui.set_min_size(egui::vec2(NAVIGATION_WIDTH, height));
         ui.add_space(18.0);
@@ -1330,7 +1337,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Dashboard;
+            self.navigate_to(Screen::Dashboard);
         }
 
         if ui
@@ -1340,7 +1347,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Health;
+            self.navigate_to(Screen::Health);
             // A backup, drill or task may have changed since it was read; it stays on screen.
             if let Some(root) = self.dashboard_root.clone() {
                 self.tasks = Arc::default();
@@ -1358,7 +1365,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Backups;
+            self.navigate_to(Screen::Backups);
         }
 
         if ui
@@ -1368,7 +1375,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Gmail;
+            self.navigate_to(Screen::Gmail);
             if self.gmail.is_none() && !self.gmail_read.pending() {
                 self.gmail_failed = false;
                 self.load_gmail();
@@ -1382,7 +1389,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Timeline;
+            self.navigate_to(Screen::Timeline);
             if self.timeline_invalidated
                 || (self.timeline.is_none() && !self.timeline_read.pending())
             {
@@ -1397,7 +1404,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Photos;
+            self.navigate_to(Screen::Photos);
             if self.photos.data.is_none() && !self.photos.read.pending() {
                 self.photos.failed = false;
                 self.load_photos();
@@ -1411,7 +1418,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Reports;
+            self.navigate_to(Screen::Reports);
         }
 
         for (screen, label) in [
@@ -1426,7 +1433,7 @@ impl DesktopApp {
                 )
                 .clicked()
             {
-                self.screen = screen;
+                self.navigate_to(screen);
             }
         }
 
@@ -1437,7 +1444,7 @@ impl DesktopApp {
             )
             .clicked()
         {
-            self.screen = Screen::Settings;
+            self.navigate_to(Screen::Settings);
             // Its files are not part of the vault's version, so opening the screen reads them.
             if let Some(root) = self.dashboard_root.clone() {
                 let read = self
