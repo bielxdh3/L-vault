@@ -83,8 +83,11 @@ impl DesktopApp {
         let ready = self.actions.verify.idle() && !self.busy;
         let actions = &mut self.actions;
         let mut asked = false;
-        ui.horizontal_wrapped(|ui| {
+        // One row for each field, so a narrow window never parts a label from its box.
+        ui.horizontal(|ui| {
             asked |= field(ui, "Número do backup", "", &mut actions.run);
+        });
+        ui.horizontal(|ui| {
             asked |= field(
                 ui,
                 "SHA-256 do manifesto (opcional)",
