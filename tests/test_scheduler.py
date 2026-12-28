@@ -113,3 +113,28 @@ def test_schedule_commands_forward_the_confirmation(tmp_path: Path, monkeypatch,
 
     assert result.exit_code == 0, result.output
     assert calls == [expected]
+
+
+def test_a_failed_removal_stops_the_script_before_it_reports_success(tmp_path: Path):
+    files = generate_schedule_files(ensure_directories(tmp_path))
+
+    for script in (files.remove, files.list_tasks):
+        text = script.read_text(encoding="utf-8")
+        stop = text.index('$ErrorActionPreference = "Stop"')
+        assert stop < text.index("Get-ScheduledTask")
+
+
+def test_schedule_list_fails_when_windows_refuses_the_query(tmp_path: Path, monkeypatch):
+    commands = []
+
+    def fake(args, **kwargs):
+        commands.append(args[-1])
+        return subprocess.CompletedProcess(args, 1, "", "synthetic refusal")
+
+    monkeypatch.setattr("localvault.scheduler.subprocess.run", fake)
+
+    result = CliRunner().invoke(app, ["schedule-list", "--root", str(tmp_path)])
+
+    assert result.exit_code == 1, result.output
+    assert "synthetic refusal" in result.output
+    assert commands[0].startswith("$ErrorActionPreference = 'Stop'; ")

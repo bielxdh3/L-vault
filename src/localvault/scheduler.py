@@ -53,7 +53,7 @@ def generate_schedule_files(p: VaultPaths) -> GeneratedScheduleFiles:
 
 
 def list_windows_tasks(prefix: str) -> subprocess.CompletedProcess[str]:
-    command = f"Get-ScheduledTask | Where-Object {{$_.TaskName -like '{prefix} *'}} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize"
+    command = f"$ErrorActionPreference = 'Stop'; Get-ScheduledTask | Where-Object {{$_.TaskName -like '{prefix} *'}} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize"
     return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], text=True, capture_output=True, check=False)
 
 
@@ -129,6 +129,7 @@ foreach ($Task in $Tasks) {{
 def _remove_script(automation: dict[str, Any]) -> str:
     prefix = automation.get("task_prefix", "LocalVault")
     return f"""param([switch]$Yes)
+$ErrorActionPreference = "Stop"
 $TaskPrefix = "{prefix}"
 $Tasks = Get-ScheduledTask | Where-Object {{ $_.TaskName -like "$TaskPrefix *" }}
 if (-not $Tasks) {{ Write-Host "No LocalVault scheduled tasks found."; exit 0 }}
@@ -143,7 +144,8 @@ $Tasks | ForEach-Object {{ Unregister-ScheduledTask -TaskName $_.TaskName -Confi
 
 def _list_script(automation: dict[str, Any]) -> str:
     prefix = automation.get("task_prefix", "LocalVault")
-    return f"""$TaskPrefix = "{prefix}"
+    return f"""$ErrorActionPreference = "Stop"
+$TaskPrefix = "{prefix}"
 Get-ScheduledTask | Where-Object {{ $_.TaskName -like "$TaskPrefix *" }} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize
 """
 

@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -145,8 +145,12 @@ PROTECTED_COMMANDS = {
     "api",
     "auto_takeout",
     "daily_backup",
+    "dedupe",
     "ingest_all",
     "photos_and_gmail",
+    "rename_files",
+    "scan_media",
+    "sync_sources",
     "takeout",
 }
 
@@ -198,6 +202,21 @@ def run_manual_report(root: Path, source: str, mode: str, dry_run: bool, protect
 
 def _backup_lock_path(p) -> Path:
     return p.logs / "localvault_backup.lock"
+
+
+@contextmanager
+def exclusive_vault(p):
+    """Hold the backup lock for a writing command that records no run."""
+    lock = BackupLock(_backup_lock_path(p))
+    try:
+        lock.acquire()
+    except RuntimeError as exc:
+        console.print(str(exc))
+        raise typer.Exit(1)
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def finish_cli_command(report: RunReport) -> None:
@@ -527,8 +546,9 @@ def semantic_index(root: Path = root_option()):
         transcription_executable=configured_path("transcription_executable"),
         transcription_model=configured_path("transcription_model"),
     )
-    catalog_report = rebuild_catalog_index(root, options=options)
-    media_report = rebuild_media_index(root, config=config)
+    with exclusive_vault(paths(root)):
+        catalog_report = rebuild_catalog_index(root, options=options)
+        media_report = rebuild_media_index(root, config=config)
     results = (*catalog_report.results, *media_report.results)
     for result in results:
         detail = f" ({result.reason})" if result.reason else ""
@@ -608,7 +628,8 @@ def verify(
 @app.command("repair-index")
 def repair_index(root: Path = root_option()):
     p = prepare(root)
-    removed = cleanup_missing_index_entries(p)
+    with exclusive_vault(p):
+        removed = cleanup_missing_index_entries(p)
     console.print(f"Removed missing index entries: {removed}")
 
 
@@ -1287,6 +1308,8 @@ def schedule_list(root: Path = root_option()):
     prefix = load_config(root).get("automation", {}).get("task_prefix", "LocalVault")
     result = list_windows_tasks(prefix)
     console.print(result.stdout or result.stderr)
+    if result.returncode:
+        raise typer.Exit(result.returncode)
 
 
 @app.command("report")
