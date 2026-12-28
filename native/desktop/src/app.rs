@@ -18,10 +18,12 @@ use crate::timeline::{
 use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
 
+mod item_view;
 mod maintenance_view;
 mod photos_view;
 mod transfer_view;
 
+use item_view::ItemActions;
 use maintenance_view::Upkeep;
 use photos_view::Photos;
 use transfer_view::Transfers;
@@ -210,6 +212,7 @@ pub struct DesktopApp {
     photos: Photos,
     transfers: Transfers,
     upkeep: Upkeep,
+    actions: ItemActions,
     // The row to focus when the list is shown again after a message.
     return_focus: Option<i64>,
     // Shows an archived file in the file manager. The tests replace it.
@@ -292,6 +295,7 @@ impl Default for DesktopApp {
             photos: Photos::default(),
             transfers: Transfers::default(),
             upkeep: Upkeep::default(),
+            actions: ItemActions::default(),
             return_focus: None,
             reveal: show_in_folder,
             reveal_failed: false,
@@ -459,6 +463,7 @@ impl DesktopApp {
             "Inicie rotinas locais e acompanhe as execuções.",
         );
         self.backup_actions(ui, &BackupChoice::ALL);
+        self.manifest_check(ui);
         if let Some(history) = self.history_or_card(ui) {
             render_backups(ui, history);
         }
@@ -590,8 +595,11 @@ impl DesktopApp {
         self.header(
             ui,
             "Gmail",
-            "E-mails guardados no cofre. Somente leitura; o conteúdo é exibido como texto.",
+            "E-mails guardados no cofre. O conteúdo é exibido como texto.",
         );
+        if self.opened.is_none() {
+            self.removal_card(ui, None);
+        }
         if self.opened.is_some() {
             self.message_content(ui);
             return;
@@ -667,13 +675,20 @@ impl DesktopApp {
         if self.reveal_failed {
             announced(ui, "Não foi possível abrir a pasta do arquivo.");
         }
+        let stored = self
+            .message
+            .as_ref()
+            .and_then(|message| message.path.clone());
+        self.removal_card(ui, stored.as_deref());
         let mut reveal = None;
+        let mut remove = None;
+        let removable = self.actions.removal.idle() && !self.busy;
         match &self.message {
             // A fixed id: the failure message above must not rename the buttons below it.
             Some(message) => {
                 let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("gmail-message"));
-                reveal = ui
-                    .scope_builder(fixed, |ui| render_message(ui, message))
+                (reveal, remove) = ui
+                    .scope_builder(fixed, |ui| render_message(ui, message, removable))
                     .inner;
             }
             None if self.message_read.pending() => loading_card(ui),
@@ -687,7 +702,11 @@ impl DesktopApp {
             self.reveal_failed = (self.reveal)(&path).is_err();
             ui.ctx().request_repaint();
         }
+        if let Some(stored) = remove {
+            self.ask_removal(ui.ctx(), stored);
+        }
         if back.clicked() {
+            self.actions.removal.dismiss();
             let from = self.opened;
             self.close_message();
             self.return_focus = from;
@@ -698,6 +717,7 @@ impl DesktopApp {
     fn open_message(&mut self, id: i64) {
         if let Some(root) = self.dashboard_root.clone() {
             self.close_message();
+            self.actions.removal.dismiss();
             self.opened = Some(id);
             self.focus_back = true;
             self.message_read
@@ -1093,6 +1113,7 @@ impl DesktopApp {
             self.gmail_query = GmailQuery::default();
             self.transfers.forget_forms();
             self.upkeep.forget_question();
+            self.actions.forget_questions();
             // A refresh of the same vault keeps the last reading until the new one arrives.
             self.settings = None;
             self.settings_old = false;
@@ -1159,6 +1180,10 @@ impl DesktopApp {
         self.follow_runs(context);
         self.transfers.poll(context);
         self.upkeep.poll(context);
+        // A deleted file must leave every list, also where no watcher sees the index change.
+        if self.actions.poll(context) {
+            self.reload_dashboard();
+        }
         if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard_failed = result.is_err();
             self.dashboard_stamp.finish(result.is_ok());
@@ -2457,9 +2482,13 @@ const CUT_NOTICE: &str = "O arquivo é grande demais e só o começo foi lido; o
                           incompleto ou faltar. Confira o original.";
 const UNREAD_NOTICE: &str = "Não foi possível ler o arquivo desta mensagem.";
 
-// Returns the file the user asked to see.
-fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> {
-    let mut reveal = None;
+// Returns the file the user asked to see and the stored path of the one to delete.
+fn render_message(
+    ui: &mut egui::Ui,
+    message: &GmailMessage,
+    removable: bool,
+) -> (Option<PathBuf>, Option<String>) {
+    let (mut reveal, mut remove) = (None, None);
     egui::ScrollArea::vertical()
         .id_salt(("gmail-message", message.id))
         .auto_shrink([false, false])
@@ -2486,6 +2515,11 @@ fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> 
                 None => {
                     ui.label("Arquivo .eml ausente no disco.");
                 }
+            }
+            if let Some(stored) = &message.path
+                && item_view::delete_button(ui, "arquivo do e-mail", removable)
+            {
+                remove = Some(stored.clone());
             }
             if !message.attachments.is_empty() {
                 ui.add_space(12.0);
@@ -2535,7 +2569,7 @@ fn render_message(ui: &mut egui::Ui, message: &GmailMessage) -> Option<PathBuf> 
                 }
             }
         });
-    reveal
+    (reveal, remove)
 }
 
 #[cfg(test)]

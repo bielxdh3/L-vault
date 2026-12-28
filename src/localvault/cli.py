@@ -92,7 +92,7 @@ from .source_sync import sync_sources as run_source_sync
 from .utils import atomic_write_text, cleanup_stale_temp_files, free_space_bytes, utc_now
 from .verify import verify_vault
 from .viewer import TLSConfigurationError, create_app, validate_tls_files
-from .vault_index import cleanup_missing_index_entries
+from .vault_index import cleanup_missing_index_entries, delete_local_file_and_index
 
 app = typer.Typer(help="LocalVault Backup Manager", invoke_without_command=True)
 console = Console()
@@ -422,6 +422,25 @@ def verify_backup_manifest(
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
     if result["status"] != "ok":
         raise typer.Exit(1)
+
+
+@app.command("delete-file")
+def delete_file(
+    path: str = typer.Argument(..., help="Path of the stored file, as the index records it."),
+    root: Path = root_option(),
+    yes: bool = typer.Option(False, "--yes", help="Do not ask for confirmation."),
+):
+    """Delete one file of the vault folder from disk and from the index."""
+    if not yes:
+        typer.confirm(f"Delete {path} from disk and from the index?", abort=True)
+    p = paths(root)
+    with exclusive_vault(p):
+        try:
+            removed = delete_local_file_and_index(p, path)
+        except (ValueError, OSError) as exc:
+            console.print(str(exc), markup=False)
+            raise typer.Exit(1)
+    console.print(f"Removed {removed} item(s).")
 
 
 @app.command("rename-gmail-files")

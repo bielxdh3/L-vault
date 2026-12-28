@@ -6,11 +6,12 @@ use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::runner;
+use crate::{runner, yaml};
 
 // What is shown of the output; the whole of it stays in the log.
 const TAIL_BYTES: u64 = 64 * 1024;
 const TAIL_LINES: usize = 40;
+const MISMATCHES_SHOWN: usize = 20;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Task {
@@ -161,6 +162,89 @@ pub const TASKS: [Task; 17] = [
     },
 ];
 
+// Not in `TASKS`: each needs something chosen on its own screen.
+
+/// Deletes one stored file; `delete_arguments` names it.
+pub const DELETE: Task = Task {
+    flags: &["--yes"],
+    ..task(
+        MEDIA,
+        "Excluir arquivo do cofre",
+        "delete-file",
+        "Apaga o arquivo do disco e o retira do índice. Não há como desfazer.",
+    )
+};
+
+/// Checks what one daily backup sealed; `verify_arguments` names the run.
+pub const VERIFY: Task = task(
+    INTEGRITY,
+    "Verificar manifesto do backup",
+    "verify-backup-manifest",
+    "Confere os arquivos registrados naquele backup. Não altera nada.",
+);
+
+// A manifest with thousands of mismatches answers in one long line.
+const ANSWER_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// The path goes exactly as the index records it, after `--` so it is never read as an option.
+pub fn delete_arguments(stored: &str) -> Vec<OsString> {
+    vec!["--".into(), stored.into()]
+}
+
+/// The run number and the optional digest, as typed.
+pub fn verify_arguments(run: &str, sha256: &str) -> Result<Vec<OsString>, &'static str> {
+    let run = run.trim();
+    if !run.parse::<i64>().is_ok_and(|number| number > 0) {
+        return Err("O número do backup é um inteiro positivo.");
+    }
+    let sha256 = sha256.trim();
+    let mut arguments = Vec::new();
+    if !sha256.is_empty() {
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("O SHA-256 tem 64 caracteres, de 0 a 9 e de A a F.");
+        }
+        arguments.extend(["--sha256".into(), sha256.into()]);
+    }
+    arguments.push(run.into());
+    Ok(arguments)
+}
+
+/// The command line's JSON answer to a manifest check, in words.
+pub fn verify_summary(output: &str) -> Option<String> {
+    let answer = output.lines().rev().find_map(|line| {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            return None;
+        }
+        yaml::load_json(line).filter(|answer| answer["status"].as_str().is_some())
+    })?;
+    if let Some(error) = answer["error"].as_str() {
+        return Some(match error {
+            "manifest_not_found" => "Este backup não tem manifesto registrado.".to_owned(),
+            "manifest_digest_mismatch" => "O manifesto não confere com o SHA-256.".to_owned(),
+            "catalog_unavailable" => "Não foi possível ler o índice do cofre.".to_owned(),
+            other => format!("Não foi possível verificar ({other})."),
+        });
+    }
+    let objects = answer["objects"].as_i64()?;
+    let mismatches = answer["mismatches"].as_vec()?;
+    let digest = answer["sha256"].as_str().unwrap_or("não informado");
+    let mut summary = if mismatches.is_empty() && answer["status"].as_str() == Some("ok") {
+        format!("Manifesto conferido: {objects} arquivo(s), todos iguais.")
+    } else {
+        format!("{} de {objects} arquivo(s) não conferem.", mismatches.len())
+    };
+    for item in mismatches.iter().take(MISMATCHES_SHOWN) {
+        summary.push_str(&format!(
+            "\nItem {}: {}",
+            item["id"].as_i64().unwrap_or(0),
+            item["reason"].as_str().unwrap_or("motivo desconhecido")
+        ));
+    }
+    summary.push_str(&format!("\nSHA-256 do manifesto: {digest}"));
+    Some(summary)
+}
+
 /// How a routine ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Outcome {
@@ -172,18 +256,36 @@ pub struct Outcome {
 
 /// Runs one routine and waits for it. The output goes to a file in the vault's logs, so closing
 /// the window does not interrupt it.
-pub fn run(program: &Path, root: &Path, task: &Task) -> Result<Outcome, String> {
+pub fn run(
+    program: &Path,
+    root: &Path,
+    task: &Task,
+    arguments: &[OsString],
+) -> Result<Outcome, String> {
     let started = if task.rootless {
         runner::launch_rootless(program, root, task.command)
     } else {
-        let flags: Vec<OsString> = task.flags.iter().map(OsString::from).collect();
-        runner::launch_command(program, root, task.command, &flags)
+        let mut options: Vec<OsString> = task.flags.iter().map(OsString::from).collect();
+        options.extend_from_slice(arguments);
+        runner::launch_command(program, root, task.command, &options)
     };
     let (done, log) = started
         .map_err(|error| format!("Não foi possível iniciar a linha de comando: {error}."))?;
     let code = done.recv().ok().flatten();
-    let output =
-        tail(&log).map_err(|error| format!("Não foi possível ler {}: {error}.", log.display()))?;
+    let unreadable = |error: io::Error| format!("Não foi possível ler {}: {error}.", log.display());
+    let summary = if task.command == VERIFY.command {
+        let mut answer = Vec::new();
+        File::open(&log)
+            .and_then(|file| file.take(ANSWER_LIMIT).read_to_end(&mut answer))
+            .map_err(unreadable)?;
+        verify_summary(&String::from_utf8_lossy(&answer))
+    } else {
+        None
+    };
+    let output = match summary {
+        Some(summary) => summary,
+        None => tail(&log).map_err(unreadable)?,
+    };
     Ok(Outcome { code, output, log })
 }
 

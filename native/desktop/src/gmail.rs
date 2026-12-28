@@ -79,6 +79,8 @@ pub struct GmailMessage {
     /// The body may be partial or missing for a reason other than the message having none.
     pub gap: Option<BodyGap>,
     /// The archived `.eml`, when it is on disk inside the vault.
+    /// The `.eml` path as the index records it.
+    pub path: Option<String>,
     pub file: Option<PathBuf>,
     pub attachments: Vec<GmailAttachment>,
 }
@@ -199,6 +201,7 @@ pub fn read_gmail_message(root: &Path, id: i64) -> Result<GmailMessage, Dashboar
         )
         .map_err(unreadable)?;
     message.file = archived(&managed, path.as_deref());
+    message.path = path.filter(|path| !path.is_empty());
 
     let mut statement = connection
         .prepare(

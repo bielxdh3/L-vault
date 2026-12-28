@@ -8,8 +8,8 @@ use std::time::Duration;
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::{
-    DesktopApp, Reader, announced, choice, field, heading, loading_card, message_card, or_else,
-    page_bar, reveal_button,
+    DesktopApp, Reader, announced, choice, field, heading, item_view, loading_card, message_card,
+    or_else, page_bar, reveal_button,
 };
 use crate::photos::{
     PAGE_SIZE, PhotoData, PhotoItem, PhotoQuery, Preview, SORTS, is_media, read_photos,
@@ -237,15 +237,12 @@ impl DesktopApp {
     }
 
     pub(super) fn photos_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Fotos e vídeos",
-            "Mídias guardadas no cofre. Somente leitura.",
-        );
+        self.header(ui, "Fotos e vídeos", "Mídias guardadas no cofre.");
         if self.photos.opened.is_some() {
             self.photo_content(ui);
             return;
         }
+        self.removal_card(ui, None);
         let loading = self.photos_loading();
         if self.photos.data.is_none() && self.dashboard_root.is_none() {
             message_card(
@@ -323,6 +320,7 @@ impl DesktopApp {
 
     pub(super) fn open_photo(&mut self, id: i64) {
         self.photos.close();
+        self.actions.removal.dismiss();
         self.photos.opened = Some(id);
         let file = self
             .photos
@@ -341,6 +339,13 @@ impl DesktopApp {
         let mut go = None;
         let mut reveal = None;
         let mut open = None;
+        let mut remove = None;
+        let stored = self.photos.opened.and_then(|id| {
+            let data = self.photos.data.as_ref()?;
+            let item = data.items.iter().find(|item| item.id == id)?;
+            Some(item.path.clone())
+        });
+        let removable = self.actions.removal.idle() && !self.busy;
         let photos = &mut self.photos;
         let items = photos.data.as_ref().map_or(&[][..], |data| &data.items);
         let position = items.iter().position(|item| Some(item.id) == photos.opened);
@@ -371,13 +376,19 @@ impl DesktopApp {
         if photos.open_failed {
             announced(ui, "Não foi possível abrir o arquivo ou a pasta.");
         }
+        // Drawn through `self` below, so the borrow of the gallery is taken again afterwards.
+        self.removal_card(ui, stored.as_deref());
+        let photos = &mut self.photos;
+        let items = photos.data.as_ref().map_or(&[][..], |data| &data.items);
         if let Some(item) = position.and_then(|position| items.get(position)) {
             // The read under way may still be another item's.
             let reading = item.file.is_some() && photos.large_read.pending();
             // A fixed id: the failure message above must not rename the buttons below it.
             let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("photo-detail"));
-            (open, reveal) = ui
-                .scope_builder(fixed, |ui| item_detail(ui, item, &photos.large, reading))
+            (open, reveal, remove) = ui
+                .scope_builder(fixed, |ui| {
+                    item_detail(ui, item, &photos.large, reading, removable)
+                })
                 .inner;
         }
 
@@ -389,7 +400,11 @@ impl DesktopApp {
             self.photos.open_failed = (self.reveal)(&path).is_err();
             ui.ctx().request_repaint();
         }
+        if let Some(stored) = remove {
+            self.ask_removal(ui.ctx(), stored);
+        }
         if back {
+            self.actions.removal.dismiss();
             self.photos.return_to = self.photos.opened;
             self.photos.close();
             ui.ctx().request_repaint();
@@ -628,14 +643,15 @@ fn card(
     .inner
 }
 
-// Returns the file to open and the file to show in its folder.
+// Returns the file to open, the file to show in its folder and the stored path to delete.
 fn item_detail(
     ui: &mut egui::Ui,
     item: &PhotoItem,
     large: &Texture,
     reading: bool,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    let (mut open, mut reveal) = (None, None);
+    removable: bool,
+) -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
+    let (mut open, mut reveal, mut remove) = (None, None, None);
     egui::ScrollArea::vertical()
         .id_salt(("photo", item.id))
         .auto_shrink([false, false])
@@ -658,9 +674,14 @@ fn item_detail(
                     ui.label("Arquivo ausente no disco.");
                 }
             }
-            if ui.button("Copiar caminho").clicked() {
-                ui.ctx().copy_text(item.path.clone());
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copiar caminho").clicked() {
+                    ui.ctx().copy_text(item.path.clone());
+                }
+                if !item.path.is_empty() && item_view::delete_button(ui, name, removable) {
+                    remove = Some(item.path.clone());
+                }
+            });
             ui.add_space(8.0);
             match large {
                 Some(texture) => {
@@ -697,5 +718,5 @@ fn item_detail(
                 ui.label(format!("{label}: {value}"));
             }
         });
-    (open, reveal)
+    (open, reveal, remove)
 }

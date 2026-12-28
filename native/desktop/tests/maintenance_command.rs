@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use lvault_desktop::maintenance::TASKS;
+use lvault_desktop::maintenance::{TASKS, delete_arguments, verify_arguments, verify_summary};
 
 #[test]
 fn only_the_scheduled_task_changes_skip_the_script_prompt() {
@@ -33,4 +33,45 @@ fn only_the_synthetic_drill_is_started_without_a_vault_argument() {
         .collect();
 
     assert_eq!(rootless, ["recovery-test"]);
+}
+
+#[test]
+fn a_stored_path_is_never_read_as_an_option() {
+    assert_eq!(delete_arguments("-x.eml"), ["--", "-x.eml"]);
+}
+
+#[test]
+fn a_manifest_check_takes_a_run_number_and_an_optional_digest() {
+    let digest = "a".repeat(64);
+    assert_eq!(verify_arguments(" 7 ", "").expect("run"), ["7"]);
+    assert_eq!(
+        verify_arguments("7", &digest).expect("pinned run"),
+        ["--sha256", digest.as_str(), "7"]
+    );
+    for (run, sha256) in [("", ""), ("0", ""), ("-1", ""), ("7", "abc")] {
+        assert!(verify_arguments(run, sha256).is_err(), "{run} {sha256}");
+    }
+}
+
+#[test]
+fn a_manifest_answer_is_told_in_words() {
+    let ok = r#"{"mismatches":[],"objects":3,"run_id":7,"sha256":"ab","status":"ok"}"#;
+    assert_eq!(
+        verify_summary(ok).expect("sealed run"),
+        "Manifesto conferido: 3 arquivo(s), todos iguais.\nSHA-256 do manifesto: ab"
+    );
+
+    let failed = r#"{"mismatches":[{"id":5,"reason":"missing"}],"objects":3,"sha256":"ab","status":"failed"}"#;
+    assert!(
+        verify_summary(failed)
+            .expect("mismatch")
+            .starts_with("1 de 3 arquivo(s) não conferem.\nItem 5: missing")
+    );
+
+    let unsealed = r#"{"error":"manifest_not_found","run_id":7,"status":"failed"}"#;
+    assert_eq!(
+        verify_summary(unsealed).expect("unsealed run"),
+        "Este backup não tem manifesto registrado."
+    );
+    assert_eq!(verify_summary("Traceback"), None);
 }
