@@ -2012,10 +2012,7 @@ mod tests {
             let mut harness = harness(app, width as f32, height as f32);
             harness.step();
 
-            harness
-                .get_by_role_and_label(Role::Button, "Excluir do cofre: relatorio.txt")
-                .click();
-            harness.run_steps(3);
+            press(&mut harness, "Excluir do cofre: relatorio.txt");
 
             assert!(harness.state().dashboard_root.is_some());
             assert!(
