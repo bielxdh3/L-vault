@@ -4284,7 +4284,7 @@ pub(super) mod tests {
 
             harness.get_by_label(notice);
             assert!(harness.query_by_label(no_text).is_none());
-            harness.get_by_label("Mostrar na pasta: arquivo do e-mail");
+            harness.get_by_role_and_label(Role::Button, "Salvar c\u{00f3}pia: arquivo do e-mail");
         }
     }
 

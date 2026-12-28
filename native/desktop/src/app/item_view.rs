@@ -495,7 +495,8 @@ mod tests {
         std::fs::create_dir_all(source.parent().expect("photo parent"))
             .expect("create synthetic photo folder");
         std::fs::write(&source, b"foto sintetica").expect("write synthetic photo");
-        let expected = std::fs::canonicalize(&source).expect("resolve synthetic photo");
+        let source = std::fs::canonicalize(source).expect("resolve synthetic photo");
+        let expected = source.clone();
         OPENED_MEDIA.lock().expect("clear media opens").clear();
 
         let (mut app, _) = app(Screen::Dashboard);
@@ -564,6 +565,7 @@ mod tests {
         std::fs::create_dir_all(source.parent().expect("source parent"))
             .expect("create synthetic source folder");
         std::fs::write(&source, b"conteudo sintetico").expect("write synthetic source");
+        let source = std::fs::canonicalize(source).expect("resolve synthetic source");
         let exports = root.0.join("exports");
         std::fs::create_dir_all(&exports).expect("create destination folder");
         let destination = exports.join("relatorio.txt");
@@ -602,6 +604,7 @@ mod tests {
         std::fs::create_dir_all(source.parent().expect("source parent"))
             .expect("create synthetic source folder");
         std::fs::write(&source, b"nota sintetica").expect("write synthetic source");
+        let source = std::fs::canonicalize(source).expect("resolve synthetic source");
         let exports = root.0.join("exports");
         std::fs::create_dir_all(&exports).expect("create destination folder");
         let destination = exports.join("notas.txt");
