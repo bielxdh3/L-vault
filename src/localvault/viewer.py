@@ -612,6 +612,8 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
             raise HTTPException(403)
         except RuntimeError as exc:
             raise HTTPException(409, str(exc))
+        except OSError as exc:
+            raise HTTPException(409, str(exc))
         return RedirectResponse("/", status_code=303)
 
     @app.get("/gmail", response_class=HTMLResponse)

@@ -171,7 +171,7 @@ pub const DELETE: Task = Task {
         MEDIA,
         "Excluir arquivo do cofre",
         "delete-file",
-        "Apaga o arquivo do disco e o retira do índice. Não há como desfazer.",
+        "Apaga o arquivo selecionado e o retira do índice. Para um e-mail, também apaga o texto, o HTML e os anexos não compartilhados. Arquivos compartilhados permanecem. Não há como desfazer.",
     )
 };
 

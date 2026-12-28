@@ -206,7 +206,7 @@ def test_delete_gmail_message_keeps_primary_and_reports_related_file_when_second
     assert succeeded in {body_html, attachment}
     assert failed in {body_html, attachment}
     assert succeeded != failed
-    assert getattr(caught.value, "remaining_paths", None) == (str(failed),)
+    assert caught.value.remaining_paths == (str(failed),)
     assert str(failed) in str(caught.value)
     assert message.exists()
     assert not succeeded.exists()

@@ -432,7 +432,13 @@ def delete_file(
 ):
     """Delete one file of the vault folder from disk and from the index."""
     if not yes:
-        typer.confirm(f"Delete {path} from disk and from the index?", abort=True)
+        confirmation = f"Delete {path} from disk and from the index?"
+        if Path(path).suffix.casefold() == ".eml":
+            confirmation += (
+                " The stored text, rendered HTML, and unshared attachments will also be deleted; "
+                "shared files remain."
+            )
+        typer.confirm(confirmation, abort=True)
     p = paths(root)
     with exclusive_vault(p):
         try:
