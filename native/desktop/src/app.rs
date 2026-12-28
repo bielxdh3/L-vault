@@ -23,7 +23,7 @@ mod maintenance_view;
 mod photos_view;
 mod transfer_view;
 
-use item_view::ItemActions;
+use item_view::{ItemActions, TemporaryCopies};
 use maintenance_view::Upkeep;
 use photos_view::Photos;
 use transfer_view::Transfers;
@@ -213,6 +213,7 @@ pub struct DesktopApp {
     transfers: Transfers,
     upkeep: Upkeep,
     actions: ItemActions,
+    temporary_copies: TemporaryCopies,
     // The row to focus when the list is shown again after a message.
     return_focus: Option<i64>,
     // Shows a photo or video in the file manager.
@@ -247,6 +248,7 @@ enum DashboardState {
 
 enum DashboardAction {
     OpenMedia(PathBuf),
+    OpenGeneric(PathBuf),
     SaveCopy(PathBuf),
 }
 
@@ -300,6 +302,7 @@ impl Default for DesktopApp {
             transfers: Transfers::default(),
             upkeep: Upkeep::default(),
             actions: ItemActions::default(),
+            temporary_copies: TemporaryCopies::default(),
             return_focus: None,
             reveal: show_in_folder,
             launcher: Arc::new(launch),
@@ -322,6 +325,7 @@ impl Default for DesktopApp {
 impl DesktopApp {
     pub fn from_environment() -> Self {
         let mut app = Self::default();
+        app.temporary_copies.initialize_default();
         if let Some(root) = std::env::var_os("LOCALVAULT_ROOT").filter(|root| !root.is_empty()) {
             app.load_root(PathBuf::from(root));
         }
@@ -416,6 +420,11 @@ impl DesktopApp {
             announced(ui, NOT_UPDATED);
         }
         self.actions.show_save_status(ui);
+        if let Some(request) = self.actions.show_open_copy_warning(ui) {
+            self.actions
+                .start_open_copy(request, &mut self.temporary_copies);
+            ui.ctx().request_repaint();
+        }
         ui.add_space(28.0);
     }
 
@@ -681,6 +690,7 @@ impl DesktopApp {
             .as_ref()
             .and_then(|message| message.path.clone());
         self.removal_card(ui, stored.as_deref());
+        let mut open = None;
         let mut save = None;
         let mut remove = None;
         let removable = self.actions.removal.idle() && !self.busy;
@@ -689,7 +699,7 @@ impl DesktopApp {
             // A fixed id: the failure message above must not rename the buttons below it.
             Some(message) => {
                 let fixed = egui::UiBuilder::new().scope_id(egui::Id::unique("gmail-message"));
-                (save, remove) = ui
+                (open, save, remove) = ui
                     .scope_builder(fixed, |ui| {
                         render_message(ui, message, removable, save_enabled)
                     })
@@ -701,6 +711,12 @@ impl DesktopApp {
                 "Mensagem indisponível",
                 "Não foi possível ler esta mensagem no índice local.",
             ),
+        }
+        if let Some(source) = open
+            && let Some(root) = self.dashboard_root.clone()
+        {
+            self.actions.request_open_copy(root, source);
+            ui.ctx().request_repaint();
         }
         if let Some(source) = save
             && let Some(root) = self.dashboard_root.clone()
@@ -811,9 +827,16 @@ impl DesktopApp {
         };
         match action {
             Some(DashboardAction::OpenMedia(source)) => self.open_dashboard_media(ui, source),
+            Some(DashboardAction::OpenGeneric(source)) => {
+                if let Some(root) = self.dashboard_root.clone() {
+                    self.actions.request_open_copy(root, source);
+                    ui.ctx().request_repaint();
+                }
+            }
             Some(DashboardAction::SaveCopy(source)) => {
                 if let Some(root) = self.dashboard_root.clone() {
                     self.actions.request_save_copy(root, source);
+                    ui.ctx().request_repaint();
                 }
             }
             None => {}
@@ -1168,6 +1191,12 @@ impl DesktopApp {
     // result of the old one can be applied to the new one. A routine already being started or run
     // is the exception: it happens anyway, so it is kept under the vault it belongs to.
     fn leave_vault(&mut self) {
+        self.actions.cancel_open_copy();
+        if let Err(error) = self.temporary_copies.clear_on_lock() {
+            self.actions.action_notice(format!(
+                "Não foi possível remover todas as cópias temporárias ao trocar de cofre: {error}. A limpeza será tentada na próxima abertura."
+            ));
+        }
         self.dashboard_read = Reader::new(self.dashboard_read.name);
         self.health_read = Reader::new(self.health_read.name);
         self.settings_read = Reader::new(self.settings_read.name);
@@ -1299,6 +1328,20 @@ impl DesktopApp {
         // A deleted file must leave every list, also where no watcher sees the index change.
         if let Some((vault, deleted_path)) = self.actions.poll(context) {
             self.reload_after_delete(&vault, &deleted_path);
+        }
+        if let Some(result) = self.actions.take_open_copy_result() {
+            match result {
+                Ok(path) => {
+                    let message = if (self.photos.open)(&path).is_ok() {
+                        "O arquivo foi aberto a partir de uma cópia temporária sem criptografia."
+                    } else {
+                        "Não foi possível abrir a cópia temporária no aplicativo padrão."
+                    };
+                    self.actions.action_notice(message.to_owned());
+                }
+                Err(message) => self.actions.action_notice(message),
+            }
+            context.request_repaint();
         }
         if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard_failed = result.is_err();
@@ -1677,11 +1720,18 @@ fn render_dashboard_data(
                             "photo" | "video"
                         ) && crate::photos::is_media(&file.file);
                         if media {
-                            if item_view::open_media_button(ui, &file.name, save_enabled) {
+                            if item_view::open_default_button(ui, &file.name, save_enabled) {
                                 action = Some(DashboardAction::OpenMedia(file.file.clone()));
                             }
-                        } else if item_view::save_button(ui, &file.name, save_enabled) {
-                            action = Some(DashboardAction::SaveCopy(file.file.clone()));
+                        } else {
+                            if item_view::can_open_generic_file(&file.file)
+                                && item_view::open_default_button(ui, &file.name, save_enabled)
+                            {
+                                action = Some(DashboardAction::OpenGeneric(file.file.clone()));
+                            }
+                            if item_view::save_button(ui, &file.name, save_enabled) {
+                                action = Some(DashboardAction::SaveCopy(file.file.clone()));
+                            }
                         }
                     }
                 });
@@ -2499,7 +2549,7 @@ fn metric(ui: &mut egui::Ui, label: &'static str, value: String) {
     });
 }
 
-// The path is one argument of the system's file manager. Attachments are never opened or run here.
+// The path is one argument of the system's file manager.
 #[cfg(windows)]
 fn show_in_folder(path: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;
@@ -2628,14 +2678,14 @@ const CUT_NOTICE: &str = "O arquivo é grande demais e só o começo foi lido; o
                           incompleto ou faltar. Confira o original.";
 const UNREAD_NOTICE: &str = "Não foi possível ler o arquivo desta mensagem.";
 
-// Returns the file the user asked to save and the stored path of the one to delete.
+// Returns the file the user asked to open or save and the stored path of the one to delete.
 fn render_message(
     ui: &mut egui::Ui,
     message: &GmailMessage,
     removable: bool,
     save_enabled: bool,
-) -> (Option<PathBuf>, Option<String>) {
-    let (mut save, mut remove) = (None, None);
+) -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
+    let (mut open, mut save, mut remove) = (None, None, None);
     egui::ScrollArea::vertical()
         .id_salt(("gmail-message", message.id))
         .auto_shrink([false, false])
@@ -2655,6 +2705,11 @@ fn render_message(
             }
             match &message.file {
                 Some(file) => {
+                    if item_view::can_open_generic_file(file)
+                        && item_view::open_default_button(ui, "arquivo do e-mail", save_enabled)
+                    {
+                        open = Some(file.clone());
+                    }
                     if item_view::save_button(ui, "arquivo do e-mail", save_enabled) {
                         save = Some(file.clone());
                     }
@@ -2681,6 +2736,15 @@ fn render_message(
                         ));
                         match &attachment.file {
                             Some(file) => {
+                                if item_view::can_open_generic_file(file)
+                                    && item_view::open_default_button(
+                                        ui,
+                                        &attachment.name,
+                                        save_enabled,
+                                    )
+                                {
+                                    open = Some(file.clone());
+                                }
                                 if item_view::save_button(ui, &attachment.name, save_enabled) {
                                     save = Some(file.clone());
                                 }
@@ -2716,7 +2780,7 @@ fn render_message(
                 }
             }
         });
-    (save, remove)
+    (open, save, remove)
 }
 
 #[cfg(test)]
@@ -4204,21 +4268,17 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_open_message_offers_save_copy_without_opening_email_files() {
+    fn an_open_message_offers_save_and_default_open_for_email_files() {
         let mut harness = harness_for(open_message_app());
         harness.step();
 
         harness.get_by_label("Olá, segue o orçamento.");
         harness.get_by_role_and_label(Role::Button, "Salvar cópia: arquivo do e-mail");
+        harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: orcamento.pdf");
         harness
             .get_by_role_and_label(Role::Button, "Salvar cópia: orcamento.pdf")
             .click();
         harness.step();
-        assert!(
-            harness
-                .query_by_label("Abrir no aplicativo padrão: orcamento.pdf")
-                .is_none()
-        );
         let request = harness.state_mut().actions.take_save_request();
         assert_eq!(
             request.map(|request| request.source),
@@ -4695,7 +4755,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_file_that_is_not_a_photo_or_video_is_never_offered_for_opening() {
+    fn an_executable_in_the_photo_catalog_is_never_offered_for_external_opening() {
         let mut app = photos_app();
         app.open_photo(3);
         let mut harness = harness_for(app);

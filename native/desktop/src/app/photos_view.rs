@@ -46,7 +46,7 @@ pub(super) struct Photos {
     pub(super) thumbnails: HashMap<i64, Texture>,
     // Previews of the page shown, one at a time; dropping it stops the thread behind it.
     pub(super) incoming: Option<Receiver<(i64, Option<Preview>)>>,
-    // Hands a photo or video to the application Windows opens it with. The tests replace it.
+    // Hands an allowed media file or temporary generic copy to its default app. Tests replace it.
     pub(super) open: fn(&Path) -> std::io::Result<()>,
     pub(super) open_failed: bool,
     focus_back: bool,
@@ -210,7 +210,7 @@ fn previews_of(items: &[PhotoItem]) -> Option<Receiver<(i64, Option<Preview>)>> 
         .map(|_| receiver)
 }
 
-// Only photo and video names reach this; the path is one argument of the system's file manager.
+// The path is one argument of the system's file manager; no shell command receives the contents.
 #[cfg(windows)]
 fn open_with_default(path: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;

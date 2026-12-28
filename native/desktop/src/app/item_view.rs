@@ -1,5 +1,5 @@
-//! Actions on one thing chosen on another screen: deleting a stored file, and checking what one
-//! backup sealed. Both are confirmed and run like the maintenance routines.
+//! Actions on one thing chosen on another screen: saving or opening a temporary copy, deleting a
+//! stored file, and checking what one backup sealed.
 
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -19,6 +19,7 @@ pub(super) struct ItemActions {
     pub(super) removal: Upkeep,
     pub(super) verify: Upkeep,
     save: SaveCopy,
+    open: OpenCopy,
     // The manifest check's form, and why it cannot be asked for yet.
     run: String,
     sha256: String,
@@ -31,6 +32,12 @@ pub(super) struct SaveRequest {
     pub(super) file_name: String,
 }
 
+pub(super) struct OpenRequest {
+    pub(super) root: PathBuf,
+    pub(super) source: PathBuf,
+    file_name: String,
+}
+
 #[derive(Default)]
 struct SaveCopy {
     request: Option<SaveRequest>,
@@ -38,10 +45,30 @@ struct SaveCopy {
     result: Option<String>,
 }
 
+#[derive(Default)]
+struct OpenCopy {
+    confirmation: Option<OpenRequest>,
+    confirmation_focus: bool,
+    receiver: Option<Receiver<Result<PathBuf, String>>>,
+    ready: Option<Result<PathBuf, String>>,
+    notice: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct TemporaryCopies {
+    root: Option<PathBuf>,
+    session: Option<PathBuf>,
+    _lock: Option<fs::File>,
+    next_session: u64,
+    next_copy: u64,
+    failure: Option<String>,
+}
+
 impl ItemActions {
     pub(super) fn forget_questions(&mut self) {
         self.removal.forget_question();
         self.verify.forget_question();
+        self.open.cancel();
         self.run.clear();
         self.sha256.clear();
         self.problem = None;
@@ -51,6 +78,7 @@ impl ItemActions {
     pub(super) fn poll(&mut self, context: &egui::Context) -> Option<(PathBuf, String)> {
         self.verify.poll(context);
         self.save.poll(context);
+        self.open.poll(context);
         if self.removal.poll(context) {
             self.removal.completed_target()
         } else {
@@ -59,7 +87,7 @@ impl ItemActions {
     }
 
     pub(super) fn save_copy_enabled(&self) -> bool {
-        self.save.idle()
+        self.save.idle() && self.open.idle() && self.removal.idle()
     }
 
     pub(super) fn request_save_copy(&mut self, root: PathBuf, source: PathBuf) {
@@ -74,6 +102,28 @@ impl ItemActions {
         self.save.start(request, destination);
     }
 
+    pub(super) fn request_open_copy(&mut self, root: PathBuf, source: PathBuf) {
+        if self.save.idle() {
+            self.open.request(root, source);
+        }
+    }
+
+    pub(super) fn show_open_copy_warning(&mut self, ui: &mut egui::Ui) -> Option<OpenRequest> {
+        self.open.show(ui)
+    }
+
+    pub(super) fn start_open_copy(&mut self, request: OpenRequest, copies: &mut TemporaryCopies) {
+        self.open.start(request, copies);
+    }
+
+    pub(super) fn take_open_copy_result(&mut self) -> Option<Result<PathBuf, String>> {
+        self.open.ready.take()
+    }
+
+    pub(super) fn cancel_open_copy(&mut self) {
+        self.open.cancel();
+    }
+
     pub(super) fn show_save_status(&mut self, ui: &mut egui::Ui) {
         self.save.show(ui);
     }
@@ -81,6 +131,382 @@ impl ItemActions {
     pub(super) fn action_notice(&mut self, message: String) {
         self.save.result = Some(message);
     }
+}
+
+impl OpenCopy {
+    fn idle(&self) -> bool {
+        self.confirmation.is_none()
+            && self.receiver.is_none()
+            && self.ready.is_none()
+            && self.notice.is_none()
+    }
+
+    fn request(&mut self, root: PathBuf, source: PathBuf) {
+        if !self.idle() || !can_open_generic_file(&source) {
+            return;
+        }
+        let file_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "arquivo".to_owned());
+        self.confirmation = Some(OpenRequest {
+            root,
+            source,
+            file_name,
+        });
+        self.confirmation_focus = true;
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) -> Option<OpenRequest> {
+        let mut confirm = false;
+        let mut cancel = false;
+        if let Some(request) = &self.confirmation {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let title = "Abrir uma cópia sem criptografia?";
+                let heading = ui.heading(title);
+                heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, title));
+                ui.label(format!(
+                    "Para abrir {}, o L-Vault vai criar uma cópia sem criptografia em uma pasta privada do app. A cópia será removida ao trocar de cofre ou fechar o app; se o app encerrar inesperadamente, será removida na próxima abertura.",
+                    request.file_name
+                ));
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancelar abertura").clicked();
+                    let button = ui.button("Continuar e abrir");
+                    if self.confirmation_focus {
+                        button.request_focus();
+                    }
+                    confirm = button.clicked();
+                });
+            });
+            self.confirmation_focus = false;
+        } else if self.receiver.is_some() {
+            announced(ui, "Preparando cópia temporária sem criptografia…");
+        } else if let Some(notice) = self.notice.take() {
+            announced(ui, &notice);
+        }
+
+        if confirm {
+            return self.confirmation.take();
+        }
+        if cancel {
+            self.confirmation = None;
+            self.notice = Some("Abertura cancelada.".to_owned());
+        }
+        None
+    }
+
+    fn start(&mut self, request: OpenRequest, copies: &mut TemporaryCopies) {
+        if !self.idle() {
+            return;
+        }
+        if !can_open_generic_file(&request.source) {
+            self.notice = Some("Esse tipo de arquivo só pode ser salvo como cópia.".to_owned());
+            return;
+        }
+        let destination = match copies.next_destination(&request.file_name) {
+            Ok(path) => path,
+            Err(error) => {
+                self.notice = Some(format!(
+                    "Não foi possível preparar a pasta privada temporária: {error}. Use Salvar cópia."
+                ));
+                return;
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("lvault-open-copy".to_owned())
+            .spawn(move || {
+                let result = copy_vault_file(&request.root, &request.source, &destination)
+                    .map(|()| destination.clone())
+                    .map_err(copy_error_message);
+                let _ = sender.send(result);
+            }) {
+            Ok(_) => self.receiver = Some(receiver),
+            Err(error) => {
+                self.notice = Some(format!(
+                    "Não foi possível iniciar a cópia temporária: {error}."
+                ));
+            }
+        }
+    }
+
+    fn poll(&mut self, context: &egui::Context) {
+        let Some(receiver) = &self.receiver else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("A cópia temporária terminou sem resposta.".to_owned()))
+            }
+            Err(TryRecvError::Empty) => None,
+        };
+        if let Some(result) = result {
+            self.receiver = None;
+            self.ready = Some(result);
+            context.request_repaint();
+        } else {
+            context.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.confirmation = None;
+        self.confirmation_focus = false;
+        self.receiver = None;
+        self.ready = None;
+        self.notice = None;
+    }
+}
+
+impl TemporaryCopies {
+    pub(super) fn initialize_default(&mut self) {
+        let Some(app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+            self.failure = Some("LOCALAPPDATA não está definido".to_owned());
+            return;
+        };
+        match Self::initialize_at(&app_data) {
+            Ok(copies) => *self = copies,
+            Err(error) => self.failure = Some(error.to_string()),
+        }
+    }
+
+    fn initialize_at(app_data: &Path) -> io::Result<Self> {
+        if !app_data.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a pasta de dados do usuário não é absoluta",
+            ));
+        }
+        let app_data = fs::canonicalize(app_data)?;
+        if !app_data.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "a pasta de dados do usuário não é uma pasta",
+            ));
+        }
+        let app_folder = app_data.join("L-Vault");
+        ensure_real_directory(&app_folder)?;
+        let root = app_folder.join("open-copies");
+        ensure_real_directory(&root)?;
+        let root = fs::canonicalize(root)?;
+        if !root.starts_with(&app_data) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a pasta temporária escapou da pasta privada do aplicativo",
+            ));
+        }
+        let lock = acquire_app_lock(&root)?;
+        remove_stale_sessions(&root)?;
+        let mut copies = Self {
+            root: Some(root),
+            _lock: Some(lock),
+            ..Self::default()
+        };
+        copies.create_session()?;
+        Ok(copies)
+    }
+
+    fn next_destination(&mut self, file_name: &str) -> io::Result<PathBuf> {
+        if self.root.is_none() {
+            let app_data = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA não está definido")
+                })?;
+            *self = Self::initialize_at(&app_data)?;
+        }
+        if let Some(failure) = self.failure.clone() {
+            let Some(root) = &self.root else {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, failure));
+            };
+            remove_stale_sessions(root)?;
+            self.session = None;
+            self.failure = None;
+        }
+        if self.session.is_none() {
+            self.create_session()?;
+        }
+        let session = self.session.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "a sessão temporária privada não está disponível",
+            )
+        })?;
+        let index = self.next_copy;
+        self.next_copy = self.next_copy.saturating_add(1);
+        Ok(session.join(format!("open-{index}-{}", safe_copy_name(file_name))))
+    }
+
+    fn create_session(&mut self) -> io::Result<()> {
+        let root = self.root.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "a pasta privada temporária do app não foi inicializada",
+            )
+        })?;
+        for _ in 0..100 {
+            let index = self.next_session;
+            self.next_session = self.next_session.saturating_add(1);
+            let session = root.join(format!("open-session-{}-{index}", std::process::id()));
+            match fs::create_dir(&session) {
+                Ok(()) => {
+                    self.session = Some(session);
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "não foi possível criar uma sessão temporária privada exclusiva",
+        ))
+    }
+
+    pub(super) fn clear_on_lock(&mut self) -> io::Result<()> {
+        let Some(session) = self.session.take() else {
+            return Ok(());
+        };
+        match remove_owned_entry(&session) {
+            Ok(()) => {
+                self.failure = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.failure = Some(error.to_string());
+                self.session = Some(session);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for TemporaryCopies {
+    fn drop(&mut self) {
+        let _ = self.clear_on_lock();
+    }
+}
+
+fn ensure_real_directory(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
+            Ok(())
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a pasta privada já existe, mas não é uma pasta real",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_stale_sessions(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("open-session-")
+        {
+            remove_owned_entry(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn acquire_app_lock(root: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let path = root.join("open-copies.lock");
+    for _ in 0..2 {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata)
+                if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+            {
+                return OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(path);
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "o arquivo de exclusão da pasta temporária não é um arquivo real",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(0)
+                    .open(&path)
+                {
+                    Ok(file) => return Ok(file),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "outra instância do L-Vault está usando as cópias temporárias",
+    ))
+}
+
+#[cfg(not(windows))]
+fn acquire_app_lock(_: &Path) -> io::Result<fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "cópias temporárias do aplicativo estão disponíveis apenas no Windows",
+    ))
+}
+
+fn remove_owned_entry(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn safe_copy_name(name: &str) -> String {
+    let mut safe: String = name
+        .chars()
+        .map(|character| {
+            if character.is_control() || "<>:\"/\\|?*".contains(character) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    safe = safe.trim_end_matches([' ', '.']).to_owned();
+    if safe.is_empty() {
+        safe.push_str("arquivo");
+    }
+    let stem = safe
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+    {
+        safe.insert(0, '_');
+    }
+    safe
 }
 
 impl SaveCopy {
@@ -244,7 +670,7 @@ pub(super) fn save_button(ui: &mut egui::Ui, name: &str, enabled: bool) -> bool 
     button.clicked()
 }
 
-pub(super) fn open_media_button(ui: &mut egui::Ui, name: &str, enabled: bool) -> bool {
+pub(super) fn open_default_button(ui: &mut egui::Ui, name: &str, enabled: bool) -> bool {
     let button = ui.add_enabled(enabled, egui::Button::new("Abrir no aplicativo padrão"));
     let spoken = format!("Abrir no aplicativo padrão: {name}");
     button.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &spoken));
@@ -252,6 +678,116 @@ pub(super) fn open_media_button(ui: &mut egui::Ui, name: &str, enabled: bool) ->
         button.scroll_to_me(None);
     }
     button.clicked()
+}
+
+// Types that can run code, install software, activate a shortcut, or load document macros.
+const NEVER_OPEN_EXTENSIONS: &[&str] = &[
+    "exe",
+    "com",
+    "scr",
+    "pif",
+    "cpl",
+    "dll",
+    "sys",
+    "drv",
+    "ocx",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "csh",
+    "ksh",
+    "command",
+    "py",
+    "pyw",
+    "rb",
+    "pl",
+    "php",
+    "lua",
+    "r",
+    "m",
+    "groovy",
+    "scala",
+    "tcl",
+    "jar",
+    "lnk",
+    "url",
+    "website",
+    "scf",
+    "appref-ms",
+    "desktop",
+    "msi",
+    "msp",
+    "mst",
+    "msix",
+    "appx",
+    "appxbundle",
+    "msixbundle",
+    "apk",
+    "dmg",
+    "pkg",
+    "deb",
+    "rpm",
+    "reg",
+    "doc",
+    "dot",
+    "docm",
+    "dotm",
+    "xls",
+    "xlt",
+    "xlsm",
+    "xltm",
+    "pptm",
+    "xlsb",
+    "xll",
+    "xlam",
+    "xla",
+    "ppt",
+    "pot",
+    "pps",
+    "potm",
+    "ppsm",
+    "sldm",
+    "mdb",
+    "accdb",
+    "ade",
+    "adp",
+    "mde",
+    "mda",
+    "accde",
+    "accdr",
+    "accda",
+    "html",
+    "htm",
+    "xhtml",
+    "svg",
+];
+
+pub(super) fn can_open_generic_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name.contains(':') {
+        return false;
+    }
+    let name = name.trim_end_matches([' ', '.']);
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return true;
+    };
+    let extension = extension.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    !NEVER_OPEN_EXTENSIONS.contains(&extension.as_str())
 }
 
 fn subject(stored: &str) -> String {
@@ -347,7 +883,11 @@ mod tests {
     type Calls = Arc<Mutex<Vec<(&'static str, Vec<String>)>>>;
 
     static NEXT_COPY_ROOT: AtomicU64 = AtomicU64::new(0);
-    static OPENED_MEDIA: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    thread_local! {
+        static OPENED_MEDIA: std::cell::RefCell<Vec<PathBuf>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
 
     struct CopyRoot(PathBuf);
 
@@ -436,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_recent_files_offer_only_safe_open_and_save_actions() {
+    fn dashboard_recent_files_offer_default_open_and_save_for_generic_files() {
         let (mut app, _) = app(Screen::Dashboard);
         app.dashboard = DashboardState::Loaded(DashboardData {
             recent_files: vec![
@@ -463,12 +1003,8 @@ mod tests {
         harness.step();
 
         harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: praia.jpg");
+        harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: notas.txt");
         harness.get_by_role_and_label(Role::Button, "Salvar cópia: notas.txt");
-        assert!(
-            harness
-                .query_by_label("Abrir no aplicativo padrão: notas.txt")
-                .is_none()
-        );
         harness
             .get_by_role_and_label(Role::Button, "Salvar cópia: notas.txt")
             .click();
@@ -480,11 +1016,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn executables_scripts_shortcuts_and_active_documents_are_save_only() {
+        let (mut app, _) = app(Screen::Dashboard);
+        let names = [
+            "report.pdf",
+            "program.exe",
+            "batch.cmd",
+            "script.ps1",
+            "shortcut.lnk",
+            "internet.url",
+            "macro.docm",
+            "macro.xls",
+            "addin.xll",
+            "page.html",
+        ];
+        app.dashboard = DashboardState::Loaded(DashboardData {
+            recent_files: names
+                .iter()
+                .map(|name| crate::dashboard::DashboardFile {
+                    name: (*name).to_owned(),
+                    file: PathBuf::from(format!("C:/synthetic-vault/vault/manual/{name}")),
+                    source: "Arquivo".to_owned(),
+                    media_type: "file".to_owned(),
+                    size_bytes: 12,
+                    exists: true,
+                })
+                .collect(),
+            ..DashboardData::default()
+        });
+        let mut harness = harness(app, 1260.0, 1000.0);
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: report.pdf");
+        for name in &names[1..] {
+            assert!(
+                harness
+                    .query_by_label(&format!("Abrir no aplicativo padrão: {name}"))
+                    .is_none(),
+                "{name} must not be offered to an external program"
+            );
+        }
+        for name in names {
+            harness.get_by_role_and_label(Role::Button, &format!("Salvar cópia: {name}"));
+        }
+    }
+
+    #[test]
+    fn never_open_classification_ignores_case_and_windows_trailing_dots_or_spaces() {
+        for name in [
+            "program.EXE",
+            "program.com",
+            "program.scr",
+            "program.exe.",
+            "program.exe ",
+            "script.Ps1",
+            "script.vbs",
+            "shortcut.LNK",
+            "shortcut.URL",
+            "active.html",
+            "macro.doc",
+            "macro.XLSM",
+        ] {
+            assert!(
+                !can_open_generic_file(PathBuf::from(format!("C:/vault/{name}")).as_path()),
+                "{name} must not open externally"
+            );
+        }
+        for name in ["notes.txt", "report.pdf", "message.eml"] {
+            assert!(
+                can_open_generic_file(PathBuf::from(format!("C:/vault/{name}")).as_path()),
+                "{name} is an ordinary generic file"
+            );
+        }
+    }
+
     fn capture_media_open(path: &std::path::Path) -> std::io::Result<()> {
-        OPENED_MEDIA
-            .lock()
-            .expect("record media open")
-            .push(path.to_owned());
+        OPENED_MEDIA.with(|opened| opened.borrow_mut().push(path.to_owned()));
         Ok(())
     }
 
@@ -497,7 +1105,7 @@ mod tests {
         std::fs::write(&source, b"foto sintetica").expect("write synthetic photo");
         let source = std::fs::canonicalize(source).expect("resolve synthetic photo");
         let expected = source.clone();
-        OPENED_MEDIA.lock().expect("clear media opens").clear();
+        OPENED_MEDIA.with(|opened| opened.borrow_mut().clear());
 
         let (mut app, _) = app(Screen::Dashboard);
         app.dashboard_root = Some(root.0.clone());
@@ -521,25 +1129,42 @@ mod tests {
             .click();
         harness.step();
 
-        assert_eq!(*OPENED_MEDIA.lock().expect("read media opens"), [expected]);
+        OPENED_MEDIA.with(|opened| assert_eq!(*opened.borrow(), [expected]));
     }
 
     #[test]
-    fn gmail_attachments_offer_save_copy_without_revealing_the_source() {
+    fn gmail_attachments_offer_default_open_and_save_without_revealing_the_source() {
         let (mut app, _) = app(Screen::Gmail);
         let source = PathBuf::from("C:/synthetic-vault/vault/gmail/attachments/relatorio.txt");
         app.message = Some(GmailMessage {
-            attachments: vec![crate::gmail::GmailAttachment {
-                name: "relatorio.txt".to_owned(),
-                mime_type: "text/plain".to_owned(),
-                size_bytes: 12,
-                file: Some(source.clone()),
-            }],
+            attachments: vec![
+                crate::gmail::GmailAttachment {
+                    name: "relatorio.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    size_bytes: 12,
+                    file: Some(source.clone()),
+                },
+                crate::gmail::GmailAttachment {
+                    name: "programa.exe".to_owned(),
+                    mime_type: "application/octet-stream".to_owned(),
+                    size_bytes: 12,
+                    file: Some(PathBuf::from(
+                        "C:/synthetic-vault/vault/gmail/attachments/programa.exe",
+                    )),
+                },
+            ],
             ..GmailMessage::default()
         });
         let mut harness = harness(app, 1160.0, 760.0);
         harness.step();
 
+        harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: relatorio.txt");
+        harness.get_by_role_and_label(Role::Button, "Salvar cópia: programa.exe");
+        assert!(
+            harness
+                .query_by_label("Abrir no aplicativo padrão: programa.exe")
+                .is_none()
+        );
         harness
             .get_by_role_and_label(Role::Button, "Salvar cópia: relatorio.txt")
             .click();
@@ -549,13 +1174,75 @@ mod tests {
                 .query_by_label("Mostrar na pasta: relatorio.txt")
                 .is_none()
         );
-        assert!(
-            harness
-                .query_by_label("Abrir no aplicativo padrão: relatorio.txt")
-                .is_none()
-        );
         let request = harness.state_mut().actions.take_save_request();
         assert_eq!(request.map(|request| request.source), Some(source));
+    }
+
+    #[test]
+    fn gmail_attachment_open_warns_before_opening_a_private_plaintext_copy() {
+        let root = CopyRoot::new();
+        let source = root.0.join("vault/gmail/attachments/relatorio.txt");
+        std::fs::create_dir_all(source.parent().expect("source parent"))
+            .expect("create synthetic attachment folder");
+        std::fs::write(&source, b"conteudo de anexo").expect("write synthetic attachment");
+        let source = std::fs::canonicalize(source).expect("resolve synthetic attachment");
+        let mut copies = TemporaryCopies::initialize_at(&root.0)
+            .expect("initialize the private app-data folder");
+        let session = copies.session.clone().expect("temporary session");
+        let (mut app, _) = app(Screen::Gmail);
+        app.dashboard_root = Some(root.0.clone());
+        app.temporary_copies = copies;
+        app.photos.open = capture_media_open;
+        app.message = Some(GmailMessage {
+            attachments: vec![crate::gmail::GmailAttachment {
+                name: "relatorio.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                size_bytes: 16,
+                file: Some(source.clone()),
+            }],
+            ..GmailMessage::default()
+        });
+        OPENED_MEDIA.with(|opened| opened.borrow_mut().clear());
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+
+        harness
+            .get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: relatorio.txt")
+            .click();
+        harness.step();
+        harness.get_by_role_and_label(Role::Heading, "Abrir uma cópia sem criptografia?");
+        harness.get_by_role_and_label(Role::Button, "Continuar e abrir");
+        assert!(OPENED_MEDIA.with(|opened| opened.borrow().is_empty()));
+        assert!(
+            std::fs::read_dir(&session)
+                .expect("read empty temporary session")
+                .next()
+                .is_none()
+        );
+
+        harness
+            .get_by_role_and_label(Role::Button, "Continuar e abrir")
+            .click();
+        for _ in 0..200 {
+            harness.step();
+            if !OPENED_MEDIA.with(|opened| opened.borrow().is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let opened = OPENED_MEDIA.with(|opened| opened.borrow().clone());
+        assert_eq!(opened.len(), 1);
+        assert_ne!(opened[0], source);
+        assert!(opened[0].starts_with(&session));
+        assert_eq!(
+            std::fs::read(&opened[0]).expect("read temporary open copy"),
+            b"conteudo de anexo"
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("read unchanged source attachment"),
+            b"conteudo de anexo"
+        );
     }
 
     #[test]
@@ -610,22 +1297,27 @@ mod tests {
         let destination = exports.join("notas.txt");
 
         let (mut app, _) = app(Screen::Dashboard);
+        app.photos.open = capture_media_open;
+        OPENED_MEDIA.with(|opened| opened.borrow_mut().clear());
         app.dashboard_root = Some(root.0.clone());
         app.actions
             .request_save_copy(root.0.clone(), source.clone());
         let request = app.actions.take_save_request().expect("save request");
         app.actions.start_save_copy(request, destination.clone());
-        let mut harness = harness(app, 1160.0, 760.0);
+        let context = egui::Context::default();
         let status = format!("Cópia salva em {}.", destination.display());
 
         for _ in 0..200 {
-            harness.step();
-            if harness.query_by_label(&status).is_some() {
+            app.actions.poll(&context);
+            if app.actions.save.result.as_deref() == Some(status.as_str()) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        assert_eq!(app.actions.save.result.as_deref(), Some(status.as_str()));
 
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
         harness.get_by_role_and_label(Role::Status, &status);
         assert_eq!(
             std::fs::read(&destination).expect("read saved copy"),
@@ -635,6 +1327,54 @@ mod tests {
             std::fs::read(&source).expect("read original file"),
             b"nota sintetica"
         );
+        assert!(OPENED_MEDIA.with(|opened| opened.borrow().is_empty()));
+    }
+
+    #[test]
+    fn temporary_open_copies_are_removed_on_lock_close_and_next_start() {
+        let root = CopyRoot::new();
+        let mut copies = TemporaryCopies::initialize_at(&root.0)
+            .expect("initialize the private app-data folder");
+        let private_root = root.0.join("L-Vault/open-copies");
+        assert!(
+            copies
+                .root
+                .as_deref()
+                .expect("private root")
+                .starts_with(&root.0)
+        );
+        let active_session = copies.session.clone().expect("active session");
+        assert!(TemporaryCopies::initialize_at(&root.0).is_err());
+        assert!(
+            active_session.exists(),
+            "a second app cannot clear live copies"
+        );
+
+        let first_session = copies.session.clone().expect("first session");
+        let first_file = first_session.join("open-0-notas.txt");
+        std::fs::write(&first_file, b"plaintext copy").expect("create temporary copy");
+        copies.clear_on_lock().expect("clear files on lock");
+        assert!(!first_session.exists());
+
+        let destination = copies
+            .next_destination("notas.txt")
+            .expect("start a new temporary session");
+        std::fs::write(&destination, b"plaintext copy").expect("create another temporary copy");
+        let closed_session = copies.session.clone().expect("second session");
+        drop(copies);
+        assert!(!closed_session.exists(), "close removes this app session");
+
+        std::fs::create_dir_all(&private_root).expect("recreate private root");
+        let stale_session = private_root.join("open-session-999-0");
+        std::fs::create_dir(&stale_session).expect("simulate a crashed app session");
+        let stale_file = stale_session.join("open-0-notas.txt");
+        std::fs::write(&stale_file, b"leftover plaintext").expect("write leftover copy");
+
+        let reopened = TemporaryCopies::initialize_at(&root.0)
+            .expect("next app opening removes stale sessions");
+        assert!(!stale_session.exists());
+        assert!(!stale_file.exists());
+        drop(reopened);
     }
 
     #[test]
