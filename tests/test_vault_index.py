@@ -418,6 +418,11 @@ def test_delete_uses_abspath_value_checked_at_filesystem_boundary(monkeypatch, t
     nested = target.parent / "nested"
     nested.mkdir()
     noncanonical = nested / ".." / target.name
+    with db.connect(p.db) as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,size) VALUES (?,?,?)",
+            ("synthetic", os.fspath(noncanonical), target.stat().st_size),
+        )
     monkeypatch.setattr("localvault.vault_index.safe_vault_path", lambda *_args, **_kwargs: noncanonical)
     monkeypatch.setattr("localvault.vault_index.os.path.realpath", lambda value: os.fspath(value))
     original_unlink = os.unlink
