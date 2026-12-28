@@ -11,7 +11,7 @@ use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::maintenance_view::Upkeep;
 use super::{DesktopApp, announced, field};
-use crate::dashboard::ManagedRoots;
+use crate::dashboard::{ManagedRoots, lexical_path};
 use crate::maintenance::{DELETE, VERIFY, delete_arguments, verify_arguments};
 
 #[derive(Default)]
@@ -91,6 +91,7 @@ impl ItemActions {
     }
 
     pub(super) fn request_save_copy(&mut self, root: PathBuf, source: PathBuf) {
+        self.dismiss_notices();
         self.save.request(root, source);
     }
 
@@ -99,10 +100,12 @@ impl ItemActions {
     }
 
     pub(super) fn start_save_copy(&mut self, request: SaveRequest, destination: PathBuf) {
+        self.dismiss_notices();
         self.save.start(request, destination);
     }
 
     pub(super) fn request_open_copy(&mut self, root: PathBuf, source: PathBuf) {
+        self.dismiss_notices();
         if self.save.idle() {
             self.open.request(root, source);
         }
@@ -113,6 +116,7 @@ impl ItemActions {
     }
 
     pub(super) fn start_open_copy(&mut self, request: OpenRequest, copies: &mut TemporaryCopies) {
+        self.dismiss_notices();
         self.open.start(request, copies);
     }
 
@@ -129,7 +133,13 @@ impl ItemActions {
     }
 
     pub(super) fn action_notice(&mut self, message: String) {
+        self.dismiss_notices();
         self.save.result = Some(message);
+    }
+
+    pub(super) fn dismiss_notices(&mut self) {
+        self.save.result = None;
+        self.open.notice = None;
     }
 }
 
@@ -138,7 +148,6 @@ impl OpenCopy {
         self.confirmation.is_none()
             && self.receiver.is_none()
             && self.ready.is_none()
-            && self.notice.is_none()
     }
 
     fn request(&mut self, root: PathBuf, source: PathBuf) {
@@ -183,8 +192,8 @@ impl OpenCopy {
             self.confirmation_focus = false;
         } else if self.receiver.is_some() {
             announced(ui, "Preparando cópia temporária sem criptografia…");
-        } else if let Some(notice) = self.notice.take() {
-            announced(ui, &notice);
+        } else if let Some(notice) = self.notice.as_deref() {
+            announced(ui, notice);
         }
 
         if confirm {
@@ -201,6 +210,7 @@ impl OpenCopy {
         if !self.idle() {
             return;
         }
+        self.notice = None;
         if !can_open_generic_file(&request.source) {
             self.notice = Some("Esse tipo de arquivo só pode ser salvo como cópia.".to_owned());
             return;
@@ -218,7 +228,7 @@ impl OpenCopy {
         match std::thread::Builder::new()
             .name("lvault-open-copy".to_owned())
             .spawn(move || {
-                let result = copy_vault_file(&request.root, &request.source, &destination)
+                let result = copy_open_vault_file(&request.root, &request.source, &destination)
                     .map(|()| destination.clone())
                     .map_err(copy_error_message);
                 let _ = sender.send(result);
@@ -340,7 +350,13 @@ impl TemporaryCopies {
         })?;
         let index = self.next_copy;
         self.next_copy = self.next_copy.saturating_add(1);
-        Ok(session.join(format!("open-{index}-{}", safe_copy_name(file_name))))
+        lexical_path(&session.join(format!("open-{index}-{}", safe_copy_name(file_name))))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "temporary copy path cannot be represented for the file manager",
+                )
+            })
     }
 
     fn create_session(&mut self) -> io::Result<()> {
@@ -415,7 +431,8 @@ fn remove_stale_sessions(root: &Path) -> io::Result<()> {
             .to_string_lossy()
             .starts_with("open-session-")
         {
-            remove_owned_entry(&entry.path())?;
+            // A default app may still hold a copy open; retry it on the next start.
+            let _ = remove_owned_entry(&entry.path());
         }
     }
     Ok(())
@@ -514,13 +531,14 @@ fn safe_copy_name(name: &str) -> String {
 
 impl SaveCopy {
     fn idle(&self) -> bool {
-        self.request.is_none() && self.receiver.is_none() && self.result.is_none()
+        self.request.is_none() && self.receiver.is_none()
     }
 
     fn request(&mut self, root: PathBuf, source: PathBuf) {
         if !self.idle() {
             return;
         }
+        self.result = None;
         let file_name = source
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -537,6 +555,7 @@ impl SaveCopy {
         if !self.idle() {
             return;
         }
+        self.result = None;
         let (sender, receiver) = mpsc::channel();
         match std::thread::Builder::new()
             .name("lvault-save-copy".to_owned())
@@ -576,8 +595,8 @@ impl SaveCopy {
     fn show(&mut self, ui: &mut egui::Ui) {
         if self.receiver.is_some() {
             announced(ui, "Salvando cópia…");
-        } else if let Some(result) = self.result.take() {
-            announced(ui, &result);
+        } else if let Some(result) = self.result.as_deref() {
+            announced(ui, result);
         }
     }
 }
@@ -619,6 +638,14 @@ fn copy_vault_file(root: &Path, source: &Path, destination: &Path) -> io::Result
     Ok(())
 }
 
+fn copy_open_vault_file(root: &Path, source: &Path, destination: &Path) -> io::Result<()> {
+    copy_vault_file(root, source, destination)?;
+    if let Err(error) = mark_as_internet_download(destination) {
+        return Err(remove_partial(destination, error));
+    }
+    Ok(())
+}
+
 pub(super) fn file_in_vault(root: &Path, source: &Path) -> io::Result<PathBuf> {
     let root = fs::canonicalize(root)?;
     let source = source.to_str().ok_or_else(|| {
@@ -640,7 +667,32 @@ pub(super) fn file_in_vault(root: &Path, source: &Path) -> io::Result<PathBuf> {
             "source is not a regular file inside the vault",
         ));
     }
-    Ok(source)
+    lexical_path(&source).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source path cannot be represented for the file manager",
+        )
+    })
+}
+
+#[cfg(windows)]
+fn zone_identifier_path(path: &Path) -> PathBuf {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    PathBuf::from(stream)
+}
+
+#[cfg(windows)]
+fn mark_as_internet_download(path: &Path) -> io::Result<()> {
+    fs::write(
+        zone_identifier_path(path),
+        b"[ZoneTransfer]\r\nZoneId=3\r\n",
+    )
+}
+
+#[cfg(not(windows))]
+fn mark_as_internet_download(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn remove_partial(destination: &Path, error: io::Error) -> io::Error {
@@ -683,99 +735,11 @@ pub(super) fn open_default_button(ui: &mut egui::Ui, name: &str, enabled: bool) 
     button.clicked()
 }
 
-// Types that can run code, install software, activate a shortcut, or load document macros.
-const NEVER_OPEN_EXTENSIONS: &[&str] = &[
-    "exe",
-    "com",
-    "scr",
-    "pif",
-    "cpl",
-    "dll",
-    "sys",
-    "drv",
-    "ocx",
-    "bat",
-    "cmd",
-    "ps1",
-    "psm1",
-    "psd1",
-    "vbs",
-    "vbe",
-    "js",
-    "jse",
-    "wsf",
-    "wsh",
-    "hta",
-    "sh",
-    "bash",
-    "zsh",
-    "fish",
-    "csh",
-    "ksh",
-    "command",
-    "py",
-    "pyw",
-    "rb",
-    "pl",
-    "php",
-    "lua",
-    "r",
-    "m",
-    "groovy",
-    "scala",
-    "tcl",
-    "jar",
-    "lnk",
-    "url",
-    "website",
-    "scf",
-    "appref-ms",
-    "desktop",
-    "msi",
-    "msp",
-    "mst",
-    "msix",
-    "appx",
-    "appxbundle",
-    "msixbundle",
-    "apk",
-    "dmg",
-    "pkg",
-    "deb",
-    "rpm",
-    "reg",
-    "doc",
-    "dot",
-    "docm",
-    "dotm",
-    "xls",
-    "xlt",
-    "xlsm",
-    "xltm",
-    "pptm",
-    "xlsb",
-    "xll",
-    "xlam",
-    "xla",
-    "ppt",
-    "pot",
-    "pps",
-    "potm",
-    "ppsm",
-    "sldm",
-    "mdb",
-    "accdb",
-    "ade",
-    "adp",
-    "mde",
-    "mda",
-    "accde",
-    "accdr",
-    "accda",
-    "html",
-    "htm",
-    "xhtml",
-    "svg",
+// Only passive formats with a known default-open behavior are offered to external apps.
+const OPENABLE_EXTENSIONS: &[&str] = &[
+    "pdf", "txt", "eml", "docx", "xlsx", "pptx", "jpg", "jpeg", "png", "gif", "webp",
+    "heic", "tif", "tiff", "bmp", "avif", "ico", "mp3", "m4a", "wav", "flac", "aac", "ogg",
+    "opus", "wma", "mp4", "mov", "avi", "mkv", "webm", "3gp", "m4v",
 ];
 
 pub(super) fn can_open_generic_file(path: &Path) -> bool {
@@ -787,10 +751,10 @@ pub(super) fn can_open_generic_file(path: &Path) -> bool {
     }
     let name = name.trim_end_matches([' ', '.']);
     let Some((_, extension)) = name.rsplit_once('.') else {
-        return true;
+        return false;
     };
     let extension = extension.trim_end_matches([' ', '.']).to_ascii_lowercase();
-    !NEVER_OPEN_EXTENSIONS.contains(&extension.as_str())
+    OPENABLE_EXTENSIONS.contains(&extension.as_str())
 }
 
 fn subject(stored: &str) -> String {
@@ -1033,6 +997,22 @@ mod tests {
             "macro.xls",
             "addin.xll",
             "page.html",
+            "console.msc",
+            "help.chm",
+            "installer.appinstaller",
+            "settings.settingcontent-ms",
+            "support.diagcab",
+            "remote.jnlp",
+            "policy.wsc",
+            "script.sct",
+            "script.pyz",
+            "bytecode.pyc",
+            "disk.iso",
+            "disk.img",
+            "addin.ppam",
+            "addin.ppa",
+            "macro.xlm",
+            "macro.xlw",
         ];
         app.dashboard = DashboardState::Loaded(DashboardData {
             recent_files: names
@@ -1066,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn never_open_classification_ignores_case_and_windows_trailing_dots_or_spaces() {
+    fn only_known_passive_file_types_can_open() {
         for name in [
             "program.EXE",
             "program.com",
@@ -1080,23 +1060,62 @@ mod tests {
             "active.html",
             "macro.doc",
             "macro.XLSM",
+            "console.msc",
+            "help.chm",
+            "installer.appinstaller",
+            "settings.settingcontent-ms",
+            "support.diagcab",
+            "remote.jnlp",
+            "policy.wsc",
+            "script.sct",
+            "script.pyz",
+            "bytecode.pyc",
+            "disk.iso",
+            "disk.img",
+            "addin.ppam",
+            "addin.ppa",
+            "macro.xlm",
+            "macro.xlw",
+            "unknown.bin",
+            "sem-extensao",
         ] {
             assert!(
                 !can_open_generic_file(PathBuf::from(format!("C:/vault/{name}")).as_path()),
                 "{name} must not open externally"
             );
         }
-        for name in ["notes.txt", "report.pdf", "message.eml"] {
+        for name in [
+            "notes.txt",
+            "report.pdf",
+            "message.eml",
+            "scan.jpg",
+            "clip.mp4",
+            "audio.mp3",
+            "plan.docx",
+            "sheet.xlsx",
+            "slides.pptx",
+        ] {
             assert!(
                 can_open_generic_file(PathBuf::from(format!("C:/vault/{name}")).as_path()),
-                "{name} is an ordinary generic file"
+                "{name} is on the passive-file allowlist"
             );
         }
     }
 
     fn capture_media_open(path: &std::path::Path) -> std::io::Result<()> {
+        assert!(
+            !path.to_string_lossy().starts_with(r"\\?\"),
+            "the default app must receive a path without the Windows verbatim prefix"
+        );
         OPENED_MEDIA.with(|opened| opened.borrow_mut().push(path.to_owned()));
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn capture_marked_media_open(path: &std::path::Path) -> std::io::Result<()> {
+        let marker = std::fs::read(zone_identifier_path(path))?;
+        assert_eq!(marker.as_slice(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        capture_media_open(path)
     }
 
     #[test]
@@ -1107,7 +1126,7 @@ mod tests {
             .expect("create synthetic photo folder");
         std::fs::write(&source, b"foto sintetica").expect("write synthetic photo");
         let source = std::fs::canonicalize(source).expect("resolve synthetic photo");
-        let expected = source.clone();
+        let expected = crate::dashboard::lexical_path(&source).expect("Explorer-compatible path");
         OPENED_MEDIA.with(|opened| opened.borrow_mut().clear());
 
         let (mut app, _) = app(Screen::Dashboard);
@@ -1192,10 +1211,19 @@ mod tests {
         let mut copies = TemporaryCopies::initialize_at(&root.0)
             .expect("initialize the private app-data folder");
         let session = copies.session.clone().expect("temporary session");
+        let expected_session =
+            crate::dashboard::lexical_path(&session).expect("Explorer-compatible session path");
         let (mut app, _) = app(Screen::Gmail);
         app.dashboard_root = Some(root.0.clone());
         app.temporary_copies = copies;
-        app.photos.open = capture_media_open;
+        #[cfg(windows)]
+        {
+            app.photos.open = capture_marked_media_open;
+        }
+        #[cfg(not(windows))]
+        {
+            app.photos.open = capture_media_open;
+        }
         app.message = Some(GmailMessage {
             attachments: vec![crate::gmail::GmailAttachment {
                 name: "relatorio.txt".to_owned(),
@@ -1238,7 +1266,7 @@ mod tests {
         let opened = OPENED_MEDIA.with(|opened| opened.borrow().clone());
         assert_eq!(opened.len(), 1);
         assert_ne!(opened[0], source);
-        assert!(opened[0].starts_with(&session));
+        assert!(opened[0].starts_with(&expected_session));
         assert_eq!(
             std::fs::read(&opened[0]).expect("read temporary open copy"),
             b"conteudo de anexo"
@@ -1342,6 +1370,43 @@ mod tests {
     }
 
     #[test]
+    fn file_action_notice_persists_until_another_file_action() {
+        let (mut app, _) = app(Screen::Dashboard);
+        let notice = "A cópia foi salva.".to_owned();
+        app.actions.action_notice(notice.clone());
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, &notice);
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, &notice);
+        assert!(harness.state().actions.save_copy_enabled());
+
+        harness.state_mut().actions.request_open_copy(
+            PathBuf::from("C:/vault"),
+            PathBuf::from("C:/vault/notes.txt"),
+        );
+        harness.step();
+        assert!(harness.query_by_label(&notice).is_none());
+    }
+
+    #[test]
+    fn open_copy_notice_persists_without_disabling_actions_and_clears_on_navigation() {
+        let (mut app, _) = app(Screen::Dashboard);
+        let notice = "Abertura cancelada.".to_owned();
+        app.actions.open.notice = Some(notice.clone());
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, &notice);
+        harness.step();
+        harness.get_by_role_and_label(Role::Status, &notice);
+        assert!(harness.state().actions.save_copy_enabled());
+
+        harness.state_mut().navigate_to(Screen::Gmail);
+        harness.step();
+        assert!(harness.query_by_label(&notice).is_none());
+    }
+
+    #[test]
     fn temporary_open_copies_are_removed_on_clear_close_and_next_start() {
         let root = CopyRoot::new();
         let canonical_root = std::fs::canonicalize(&root.0).expect("resolve test root");
@@ -1387,6 +1452,47 @@ mod tests {
         assert!(!stale_session.exists());
         assert!(!stale_file.exists());
         drop(reopened);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_locked_by_an_external_app_does_not_block_a_new_open_session() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = CopyRoot::new();
+        let mut copies = TemporaryCopies::initialize_at(&root.0)
+            .expect("initialize the private app-data folder");
+        let stale_session = copies.session.clone().expect("active session");
+        let stale_file = stale_session.join("open-0-relatorio.txt");
+        std::fs::write(&stale_file, b"plaintext copy").expect("write temporary copy");
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0001)
+            .open(&stale_file)
+            .expect("keep the external app's file open without delete sharing");
+
+        assert!(copies.clear_session().is_err());
+        drop(copies);
+
+        let mut reopened = TemporaryCopies::initialize_at(&root.0)
+            .expect("a locked stale copy must not block app startup");
+        let next = reopened
+            .next_destination("next.txt")
+            .expect("the app can create a new copy session");
+        let next_session = reopened.session.as_ref().expect("new session");
+        assert!(
+            next.starts_with(
+                &crate::dashboard::lexical_path(next_session).expect("Explorer-compatible path")
+            )
+        );
+        assert!(stale_session.exists(), "a locked copy is left for a later cleanup");
+
+        drop(locked);
+        drop(reopened);
+        let cleaned = TemporaryCopies::initialize_at(&root.0)
+            .expect("a later start can remove the now-unlocked session");
+        assert!(!stale_session.exists());
+        drop(cleaned);
     }
 
     #[test]

@@ -215,6 +215,7 @@ fn previews_of(items: &[PhotoItem]) -> Option<Receiver<(i64, Option<Preview>)>> 
 fn open_with_default(path: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;
 
+    let path = file_manager_path(path)?;
     let windows = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
@@ -226,9 +227,33 @@ fn open_with_default(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
+#[cfg(windows)]
+fn file_manager_path(path: &Path) -> std::io::Result<PathBuf> {
+    crate::dashboard::lexical_path(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the file manager path must be absolute",
+        )
+    })
+}
+
 #[cfg(not(windows))]
 fn open_with_default(_: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_manager_path_removes_the_windows_verbatim_prefix() {
+        let path = file_manager_path(Path::new(r"\\?\C:\vault\notes.txt"))
+            .expect("normalize a canonical Windows path for Explorer");
+
+        assert_eq!(path, PathBuf::from(r"C:\vault\notes.txt"));
+        assert!(!path.to_string_lossy().starts_with(r"\\?\"));
+    }
 }
 
 impl DesktopApp {
