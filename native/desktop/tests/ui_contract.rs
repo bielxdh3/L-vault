@@ -35,6 +35,7 @@ fn dashboard_open_action_is_keyboard_reachable() {
         "Relatórios",
         "Restaurar",
         "Réplica",
+        "Manutenção",
         "Configuração",
         "Abrir cofre",
     ] {

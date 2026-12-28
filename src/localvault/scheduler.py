@@ -53,12 +53,12 @@ def generate_schedule_files(p: VaultPaths) -> GeneratedScheduleFiles:
 
 
 def list_windows_tasks(prefix: str) -> subprocess.CompletedProcess[str]:
-    command = f"Get-ScheduledTask | Where-Object {{$_.TaskName -like '{prefix} *'}} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize"
+    command = f"$ErrorActionPreference = 'Stop'; Get-ScheduledTask | Where-Object {{$_.TaskName -like '{prefix} *'}} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize"
     return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], text=True, capture_output=True, check=False)
 
 
-def run_powershell_script(path: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)], text=True, check=False)
+def run_powershell_script(path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path), *args], text=True, check=False)
 
 
 def _runner_script(p: VaultPaths) -> str:
@@ -90,7 +90,8 @@ try {{
 def _install_script(p: VaultPaths, automation: dict[str, Any]) -> str:
     clone_task = DEFAULT_CONFIG["automation"]["tasks"].get("disk_clone", {})
     clone_truth = f"# {clone_task.get('name', 'Bootable Disk Clone')}: {clone_task.get('time', '03:00')}; registered only when disk_clone.enabled=true"
-    return f"""$ErrorActionPreference = "Stop"
+    return f"""param([switch]$Yes)
+$ErrorActionPreference = "Stop"
 $VaultRoot = "{p.root}"
 $Runner = Join-Path $VaultRoot "run_scheduled_task.ps1"
 $ExecutionTimeLimit = New-TimeSpan -Hours {int(automation.get("execution_time_limit_hours", 8))}
@@ -105,8 +106,10 @@ function New-LocalVaultTrigger($Task) {{
   throw "Unsupported frequency: $($Task.Frequency)"
 }}
 Write-Host "This will register LocalVault scheduled tasks for $VaultRoot"
-$confirm = Read-Host "Type YES to continue"
-if ($confirm -ne "YES") {{ Write-Host "Cancelled."; exit 0 }}
+if (-not $Yes) {{
+  $confirm = Read-Host "Type YES to continue"
+  if ($confirm -ne "YES") {{ Write-Host "Cancelled."; exit 0 }}
+}}
 foreach ($Task in $Tasks) {{
   if (-not $Task.Enabled) {{ Write-Host "Skipping disabled task: $($Task.Name)"; continue }}
   $ActionArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$Runner`" -TaskName `"$($Task.FullName)`" -CommandArgs `"$($Task.Command)`""
@@ -125,19 +128,24 @@ foreach ($Task in $Tasks) {{
 
 def _remove_script(automation: dict[str, Any]) -> str:
     prefix = automation.get("task_prefix", "LocalVault")
-    return f"""$TaskPrefix = "{prefix}"
+    return f"""param([switch]$Yes)
+$ErrorActionPreference = "Stop"
+$TaskPrefix = "{prefix}"
 $Tasks = Get-ScheduledTask | Where-Object {{ $_.TaskName -like "$TaskPrefix *" }}
 if (-not $Tasks) {{ Write-Host "No LocalVault scheduled tasks found."; exit 0 }}
 $Tasks | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize
-$confirm = Read-Host "Type REMOVE to unregister these tasks"
-if ($confirm -ne "REMOVE") {{ Write-Host "Cancelled."; exit 0 }}
+if (-not $Yes) {{
+  $confirm = Read-Host "Type REMOVE to unregister these tasks"
+  if ($confirm -ne "REMOVE") {{ Write-Host "Cancelled."; exit 0 }}
+}}
 $Tasks | ForEach-Object {{ Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false; Write-Host "Removed: $($_.TaskName)" }}
 """
 
 
 def _list_script(automation: dict[str, Any]) -> str:
     prefix = automation.get("task_prefix", "LocalVault")
-    return f"""$TaskPrefix = "{prefix}"
+    return f"""$ErrorActionPreference = "Stop"
+$TaskPrefix = "{prefix}"
 Get-ScheduledTask | Where-Object {{ $_.TaskName -like "$TaskPrefix *" }} | Select-Object TaskName,State,TaskPath | Format-Table -AutoSize
 """
 

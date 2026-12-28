@@ -212,6 +212,11 @@ jobs:
               test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
             done
           done
+          for size in 1280x800 900x620; do
+            for render in maintenance-dark maintenance-confirm-light; do
+              test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
+            done
+          done
           for render in settings-dark-900x620 settings-light-1280x800 settings-light-900x620 health-sources-dark-1280x800 health-sources-dark-900x620; do
             test -f "$RUNNER_TEMP/screens/$render.png" || { echo "Missing render: $render" >&2; exit 1; }
           done

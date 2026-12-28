@@ -34,6 +34,7 @@ from .first_party_data_clone import DataCloneError, FirstPartyDataCloneProvider,
 from .health import health_snapshot
 from .photo_metadata import photo_filter_clauses, photo_filter_options
 from .previews import generate_preview
+from .locks import BackupLock
 from .recovery import latest_restore_drill
 from .replica import replica_status
 from .scheduler import merge_automation_config
@@ -586,7 +587,11 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
 
     @app.post("/maintenance/cleanup-missing")
     def cleanup_missing():
-        cleanup_missing_index_entries(p)
+        try:
+            with BackupLock(p.logs / "localvault_backup.lock"):
+                cleanup_missing_index_entries(p)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc))
         return RedirectResponse("/control", status_code=303)
 
     @app.post("/actions/open-folder")
@@ -601,9 +606,12 @@ def create_app(root: Path | None = None, https_enabled: bool | None = None, data
     @app.post("/actions/delete-file")
     def delete_file(path: str = Query(...)):
         try:
-            delete_local_file_and_index(p, Path(path))
+            with BackupLock(p.logs / "localvault_backup.lock"):
+                delete_local_file_and_index(p, Path(path))
         except ValueError:
             raise HTTPException(403)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc))
         return RedirectResponse("/", status_code=303)
 
     @app.get("/gmail", response_class=HTMLResponse)
