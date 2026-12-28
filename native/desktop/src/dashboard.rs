@@ -25,6 +25,8 @@ pub struct DashboardStats {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DashboardFile {
     pub name: String,
+    /// Link-resolved path within the selected vault.
+    pub file: PathBuf,
     pub source: String,
     pub media_type: String,
     pub size_bytes: i64,
@@ -296,13 +298,15 @@ fn read_recent_files(
         let Some(name) = path.file_name() else {
             continue;
         };
+        let exists = path.exists();
 
         recent.push(DashboardFile {
             name: name.to_string_lossy().into_owned(),
+            file: path,
             source: source_label(source.as_deref(), media_type.as_deref(), path_value),
             media_type: media_type.unwrap_or_else(|| "file".to_owned()),
             size_bytes: size.unwrap_or(0),
-            exists: path.exists(),
+            exists,
         });
     }
     Ok(recent)

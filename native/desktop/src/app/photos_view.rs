@@ -46,7 +46,7 @@ pub(super) struct Photos {
     pub(super) thumbnails: HashMap<i64, Texture>,
     // Previews of the page shown, one at a time; dropping it stops the thread behind it.
     pub(super) incoming: Option<Receiver<(i64, Option<Preview>)>>,
-    // Hands a photo or video to the application Windows opens it with. The tests replace it.
+    // Hands an allowed media file or temporary generic copy to its default app. Tests replace it.
     pub(super) open: fn(&Path) -> std::io::Result<()>,
     pub(super) open_failed: bool,
     focus_back: bool,
@@ -210,11 +210,12 @@ fn previews_of(items: &[PhotoItem]) -> Option<Receiver<(i64, Option<Preview>)>> 
         .map(|_| receiver)
 }
 
-// Only photo and video names reach this; the path is one argument of the system's file manager.
+// The path is one argument of the system's file manager; no shell command receives the contents.
 #[cfg(windows)]
 fn open_with_default(path: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;
 
+    let path = file_manager_path(path)?;
     let windows = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .filter(|folder| folder.is_absolute())
@@ -226,9 +227,33 @@ fn open_with_default(path: &Path) -> std::io::Result<()> {
         .map(drop)
 }
 
+#[cfg(windows)]
+fn file_manager_path(path: &Path) -> std::io::Result<PathBuf> {
+    crate::dashboard::lexical_path(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the file manager path must be absolute",
+        )
+    })
+}
+
 #[cfg(not(windows))]
 fn open_with_default(_: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_manager_path_removes_the_windows_verbatim_prefix() {
+        let path = file_manager_path(Path::new(r"\\?\C:\vault\notes.txt"))
+            .expect("normalize a canonical Windows path for Explorer");
+
+        assert_eq!(path, PathBuf::from(r"C:\vault\notes.txt"));
+        assert!(!path.to_string_lossy().starts_with(r"\\?\"));
+    }
 }
 
 impl DesktopApp {
