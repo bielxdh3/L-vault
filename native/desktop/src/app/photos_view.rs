@@ -100,6 +100,18 @@ impl Photos {
         self.return_to = None;
     }
 
+    // Drops the list read while keeping a different item open across a vault refresh.
+    pub(super) fn refresh(&mut self) {
+        self.read = Reader::new(self.read.name);
+        self.data = None;
+        self.failed = false;
+        self.requested = false;
+        self.refocus = false;
+        self.stamp = Stamp::default();
+        self.thumbnails.clear();
+        self.incoming = None;
+    }
+
     // Stops waiting for reads of a vault being left.
     pub(super) fn leave(&mut self) {
         self.read = Reader::new(self.read.name);

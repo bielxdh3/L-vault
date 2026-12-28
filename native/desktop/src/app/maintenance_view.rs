@@ -140,6 +140,12 @@ impl Upkeep {
         succeeded
     }
 
+    pub(super) fn completed_target(&self) -> Option<(PathBuf, String)> {
+        let job = self.job.as_ref()?;
+        let path = job.arguments.last()?.to_string_lossy().into_owned();
+        Some((job.root.clone(), path))
+    }
+
     pub(super) fn ask(
         &mut self,
         task: &'static Task,

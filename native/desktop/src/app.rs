@@ -1054,6 +1054,33 @@ impl DesktopApp {
         }
     }
 
+    fn reload_after_delete(&mut self, vault: &Path, deleted_path: &str) {
+        if self.dashboard_root.as_deref() != Some(vault) {
+            return;
+        }
+        if self
+            .message
+            .as_ref()
+            .and_then(|message| message.path.as_deref())
+            == Some(deleted_path)
+        {
+            self.close_message();
+        }
+        let deleted_photo_is_open = self.photos.opened.is_some_and(|id| {
+            self.photos.data.as_ref().is_some_and(|data| {
+                data.items
+                    .iter()
+                    .any(|item| item.id == id && item.path == deleted_path)
+            })
+        });
+        if deleted_photo_is_open {
+            self.photos.close();
+        }
+        self.tasks = Arc::default();
+        let health = self.health_reader();
+        self.load_root_with_preserved_items(vault.to_path_buf(), read_dashboard, health);
+    }
+
     fn load_root(&mut self, root: PathBuf) {
         self.tasks = Arc::default();
         let health = self.health_reader();
@@ -1102,6 +1129,27 @@ impl DesktopApp {
         read_dashboard: impl FnOnce(&Path) -> Result<DashboardData, DashboardError> + Send + 'static,
         read_health: impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static,
     ) {
+        self.load_root_with_item_policy(root, read_dashboard, read_health, false);
+    }
+
+    fn load_root_with_preserved_items(
+        &mut self,
+        root: PathBuf,
+        read_dashboard: impl FnOnce(&Path) -> Result<DashboardData, DashboardError> + Send + 'static,
+        read_health: impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static,
+    ) {
+        self.load_root_with_item_policy(root, read_dashboard, read_health, true);
+    }
+
+    fn load_root_with_item_policy(
+        &mut self,
+        root: PathBuf,
+        read_dashboard: impl FnOnce(&Path) -> Result<DashboardData, DashboardError> + Send + 'static,
+        read_health: impl FnOnce(&Path) -> Result<HealthData, DashboardError> + Send + 'static,
+        preserve_open_items: bool,
+    ) {
+        let preserve_open_items =
+            preserve_open_items && self.dashboard_root.as_ref() == Some(&root);
         if self.dashboard_root.as_ref().is_some_and(|old| *old != root) {
             self.leave_vault();
         }
@@ -1138,7 +1186,9 @@ impl DesktopApp {
         } else {
             self.timeline_read.queued = None;
         }
-        self.close_message();
+        if !preserve_open_items {
+            self.close_message();
+        }
         self.gmail = None;
         self.gmail_failed = false;
         self.gmail_requested = false;
@@ -1148,7 +1198,11 @@ impl DesktopApp {
         } else {
             self.gmail_read.queued = None;
         }
-        self.photos.forget();
+        if preserve_open_items {
+            self.photos.refresh();
+        } else {
+            self.photos.forget();
+        }
         if self.screen == Screen::Photos {
             self.load_photos();
         } else {
@@ -1181,8 +1235,8 @@ impl DesktopApp {
         self.transfers.poll(context);
         self.upkeep.poll(context);
         // A deleted file must leave every list, also where no watcher sees the index change.
-        if self.actions.poll(context) {
-            self.reload_dashboard();
+        if let Some((vault, deleted_path)) = self.actions.poll(context) {
+            self.reload_after_delete(&vault, &deleted_path);
         }
         if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard_failed = result.is_err();

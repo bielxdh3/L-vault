@@ -1,6 +1,8 @@
 //! Actions on one thing chosen on another screen: deleting a stored file, and checking what one
 //! backup sealed. Both are confirmed and run like the maintenance routines.
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::maintenance_view::Upkeep;
@@ -26,10 +28,14 @@ impl ItemActions {
         self.problem = None;
     }
 
-    // True when a file was just deleted.
-    pub(super) fn poll(&mut self, context: &egui::Context) -> bool {
+    // Returns the file and vault whose successful deletion needs a refresh.
+    pub(super) fn poll(&mut self, context: &egui::Context) -> Option<(PathBuf, String)> {
         self.verify.poll(context);
-        self.removal.poll(context)
+        if self.removal.poll(context) {
+            self.removal.completed_target()
+        } else {
+            None
+        }
     }
 }
 
