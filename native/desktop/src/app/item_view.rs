@@ -1481,7 +1481,10 @@ mod tests {
         assert!(next.starts_with(
             &crate::dashboard::lexical_path(next_session).expect("Explorer-compatible path")
         ));
-        assert!(stale_session.exists(), "a locked copy is left for a later cleanup");
+        assert!(
+            stale_session.exists(),
+            "a locked copy is left for a later cleanup"
+        );
 
         drop(locked);
         drop(reopened);
