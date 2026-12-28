@@ -25,6 +25,8 @@ pub struct DashboardStats {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DashboardFile {
     pub name: String,
+    /// Exact spelling recorded in the index, used by actions that require that identity.
+    pub stored_path: String,
     /// Link-resolved path within the selected vault.
     pub file: PathBuf,
     pub source: String,
@@ -302,6 +304,7 @@ fn read_recent_files(
 
         recent.push(DashboardFile {
             name: name.to_string_lossy().into_owned(),
+            stored_path: path_value.to_owned(),
             file: path,
             source: source_label(source.as_deref(), media_type.as_deref(), path_value),
             media_type: media_type.unwrap_or_else(|| "file".to_owned()),
@@ -480,6 +483,38 @@ mod tests {
             .map(|index| format!("{index}.jpg"))
             .collect();
         assert_eq!(names, newest_vault);
+    }
+
+    #[test]
+    fn recent_files_keep_the_exact_index_path_for_deletion() {
+        let (root, writer) = fixture("stored-path");
+        let file = root.join("vault/manual/notas.txt");
+        fs::create_dir_all(file.parent().expect("file parent")).expect("create file directory");
+        fs::write(&file, b"synthetic").expect("write synthetic file");
+        let stored_path = root
+            .join("vault")
+            .join("manual")
+            .join("..")
+            .join("manual")
+            .join("notas.txt")
+            .to_string_lossy()
+            .into_owned();
+        writer
+            .execute(
+                "INSERT INTO files (path, first_seen_at) VALUES (?1, '2026-12-28')",
+                [&stored_path],
+            )
+            .expect("index file");
+
+        let dashboard = read_dashboard(&root);
+        let resolved = fs::canonicalize(&file).expect("canonical file");
+        drop(writer);
+        let _ = fs::remove_dir_all(&root);
+
+        let recent = dashboard.expect("read dashboard").recent_files;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].stored_path, stored_path);
+        assert_eq!(recent[0].file, resolved);
     }
 
     #[test]

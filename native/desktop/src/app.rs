@@ -250,6 +250,7 @@ enum DashboardAction {
     OpenMedia(PathBuf),
     OpenGeneric(PathBuf),
     SaveCopy(PathBuf),
+    Delete(String),
 }
 
 impl Default for DesktopApp {
@@ -798,8 +799,9 @@ impl DesktopApp {
             "Resumo local do cofre e das atividades recentes.",
         );
         self.backup_actions(ui, &BackupChoice::DASHBOARD);
+        self.dashboard_removal_card(ui);
         let has_vault = self.dashboard_root.is_some();
-        let save_enabled = has_vault && self.actions.save_copy_enabled() && !self.busy;
+        let item_actions_enabled = has_vault && self.actions.save_copy_enabled() && !self.busy;
         let action = match &self.dashboard {
             DashboardState::NotLoaded => {
                 message_card(
@@ -822,7 +824,7 @@ impl DesktopApp {
                 None
             }
             DashboardState::Loaded(data) => {
-                render_dashboard_data(ui, data, has_vault, save_enabled)
+                render_dashboard_data(ui, data, has_vault, item_actions_enabled)
             }
         };
         match action {
@@ -839,6 +841,7 @@ impl DesktopApp {
                     ui.ctx().request_repaint();
                 }
             }
+            Some(DashboardAction::Delete(stored)) => self.ask_removal(ui.ctx(), stored),
             None => {}
         }
     }
@@ -1672,7 +1675,7 @@ fn render_dashboard_data(
     ui: &mut egui::Ui,
     data: &DashboardData,
     actions_visible: bool,
-    save_enabled: bool,
+    item_actions_enabled: bool,
 ) -> Option<DashboardAction> {
     heading(ui, "Indicadores do cofre");
     ui.add_space(12.0);
@@ -1722,18 +1725,26 @@ fn render_dashboard_data(
                             "photo" | "video"
                         ) && crate::photos::is_media(&file.file);
                         if media {
-                            if item_view::open_default_button(ui, &file.name, save_enabled) {
+                            if item_view::open_default_button(ui, &file.name, item_actions_enabled)
+                            {
                                 action = Some(DashboardAction::OpenMedia(file.file.clone()));
                             }
                         } else {
                             if item_view::can_open_generic_file(&file.file)
-                                && item_view::open_default_button(ui, &file.name, save_enabled)
+                                && item_view::open_default_button(
+                                    ui,
+                                    &file.name,
+                                    item_actions_enabled,
+                                )
                             {
                                 action = Some(DashboardAction::OpenGeneric(file.file.clone()));
                             }
-                            if item_view::save_button(ui, &file.name, save_enabled) {
+                            if item_view::save_button(ui, &file.name, item_actions_enabled) {
                                 action = Some(DashboardAction::SaveCopy(file.file.clone()));
                             }
+                        }
+                        if item_view::delete_button(ui, &file.name, item_actions_enabled) {
+                            action = Some(DashboardAction::Delete(file.stored_path.clone()));
                         }
                     }
                 });
@@ -2812,6 +2823,7 @@ pub(super) mod tests {
             },
             recent_files: vec![crate::dashboard::DashboardFile {
                 name: "synthetic-report.txt".to_owned(),
+                stored_path: "C:/synthetic-vault/vault/manual/synthetic-report.txt".to_owned(),
                 file: PathBuf::from("C:/synthetic-vault/vault/manual/synthetic-report.txt"),
                 source: "Arquivo".to_owned(),
                 media_type: "file".to_owned(),
@@ -3011,6 +3023,9 @@ pub(super) mod tests {
             recent_files: (0..25)
                 .map(|index| crate::dashboard::DashboardFile {
                     name: format!("synthetic-{index:02}.jpg"),
+                    stored_path: format!(
+                        "C:/synthetic-vault/vault/photos/synthetic-{index:02}.jpg"
+                    ),
                     file: PathBuf::from(format!(
                         "C:/synthetic-vault/vault/photos/synthetic-{index:02}.jpg"
                     )),
@@ -3069,6 +3084,9 @@ pub(super) mod tests {
             recent_files: (0..8)
                 .map(|index| crate::dashboard::DashboardFile {
                     name: format!("synthetic-photo-archive-item-{index:02}.jpg"),
+                    stored_path: format!(
+                        "C:/synthetic-vault/vault/photos/synthetic-photo-archive-item-{index:02}.jpg"
+                    ),
                     file: PathBuf::from(format!(
                         "C:/synthetic-vault/vault/photos/synthetic-photo-archive-item-{index:02}.jpg"
                     )),
@@ -6495,6 +6513,11 @@ pub(super) mod tests {
                         recent_files: (0..8)
                             .map(|index| crate::dashboard::DashboardFile {
                                 name: format!("synthetic-photo-{index:02}.jpg"),
+                                stored_path: root
+                                    .join("vault")
+                                    .join(format!("synthetic-photo-{index:02}.jpg"))
+                                    .to_string_lossy()
+                                    .into_owned(),
                                 file: root
                                     .join("vault")
                                     .join(format!("synthetic-photo-{index:02}.jpg")),
@@ -6666,6 +6689,9 @@ pub(super) mod tests {
                 recent_files: (0..8)
                     .map(|index| crate::dashboard::DashboardFile {
                         name: format!("synthetic-photo-archive-item-{index:02}.jpg"),
+                        stored_path: format!(
+                            "C:/synthetic-vault/vault/photos/synthetic-photo-archive-item-{index:02}.jpg"
+                        ),
                         file: PathBuf::from(format!(
                             "C:/synthetic-vault/vault/photos/synthetic-photo-archive-item-{index:02}.jpg"
                         )),
