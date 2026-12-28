@@ -233,6 +233,25 @@ mod tests {
     }
 
     #[test]
+    fn navigating_away_dismisses_a_pending_delete_confirmation() {
+        let (app, calls) = app(Screen::Gmail);
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+
+        press(&mut harness, "Excluir do cofre: arquivo do e-mail");
+        assert!(!harness.state().actions.removal.idle());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Dashboard")
+            .click();
+        harness.step();
+
+        assert_eq!(harness.state().screen, Screen::Dashboard);
+        assert!(harness.state().actions.removal.idle());
+        assert!(calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
     fn removal_progress_and_result_name_the_file_after_another_message_is_opened() {
         let (mut app, _) = app(Screen::Gmail);
         let (started, wait_for_start) = std::sync::mpsc::channel();
