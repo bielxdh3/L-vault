@@ -118,6 +118,11 @@ pub struct Report {
 impl Report {
     pub fn status_text(&self) -> &'static str {
         match self.status.as_str() {
+            // A replica plan is also incomplete, with no error, over what a failed copy left.
+            "incomplete" if self.errors.is_empty() => {
+                "Uma cópia anterior que falhou deixou uma pasta temporária \
+                 (.localvault_replica_staging_…) ao lado do destino."
+            }
             "planned" => "Plano pronto. Nada foi copiado.",
             "stale" => "Há itens que sumiram da origem; as cópias no destino são preservadas.",
             "completed" => "Concluído e verificado.",
@@ -184,10 +189,20 @@ pub fn parse(kind: Kind, execute: bool, output: &str) -> Option<Report> {
         ],
     };
     let listed = answer["errors"].as_vec().map_or(&[][..], Vec::as_slice);
+    // A result repeats its items' errors in the list, where a replica does not shorten them.
+    let unlisted = items
+        .iter()
+        .filter_map(|item| item["error"].as_str())
+        .filter(|error| {
+            !listed
+                .iter()
+                .filter_map(Yaml::as_str)
+                .any(|line| line.starts_with(error))
+        });
     let errors: Vec<String> = listed
         .iter()
-        .chain(items.iter().map(|item| &item["error"]))
         .filter_map(Yaml::as_str)
+        .chain(unlisted)
         .take(ERRORS_SHOWN)
         .map(str::to_owned)
         .collect();

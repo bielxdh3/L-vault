@@ -93,8 +93,15 @@ impl Transfers {
 
     // The form names folders and backups of one vault. A step under way is kept: it happens anyway.
     pub(super) fn forget_forms(&mut self) {
-        self.restore.draft = Order::new(Kind::Restore);
-        self.replica.draft = Order::new(Kind::Replica);
+        for (side, kind) in [
+            (&mut self.restore, Kind::Restore),
+            (&mut self.replica, Kind::Replica),
+        ] {
+            side.draft = Order::new(kind);
+            // Its dialog is drawn only over the vault it was asked about, and it locks the form.
+            side.confirm = false;
+            side.focus = false;
+        }
     }
 
     // A step keeps going whichever screen or vault is shown.
@@ -140,8 +147,14 @@ impl Transfers {
             };
             Ok(Finished { program, answer })
         });
-        if !side.read.pending() {
-            side.step = None;
+        // A copy that could not start is reported, not forgotten.
+        if !side.read.pending()
+            && let Some(step) = &mut side.step
+        {
+            step.finished = Some(Finished {
+                program: None,
+                answer: Err("Não foi possível iniciar a tarefa.".to_owned()),
+            });
         }
     }
 }
@@ -215,8 +228,14 @@ impl DesktopApp {
         let mut execute = None;
         if let Some(step) = &side.step {
             if step.root != root {
-                if step.finished.is_none() {
-                    announced(ui, "Há uma cópia ou simulação em andamento em outro cofre.");
+                match &step.finished {
+                    None => announced(ui, "Há uma cópia ou simulação em andamento em outro cofre."),
+                    // Shown here too: the next simulation replaces it.
+                    Some(finished) if step.execute => {
+                        let heading = format!("Última cópia em {}", step.root.display());
+                        render_copy(ui, &heading, &finished.answer);
+                    }
+                    Some(_) => {}
                 }
             } else {
                 match &step.finished {
@@ -226,10 +245,10 @@ impl DesktopApp {
                     ),
                     None => announced(ui, "Simulando…"),
                     Some(finished) if step.order != side.draft => {
-                        if !step.execute {
+                        if step.execute {
+                            render_copy(ui, "Última cópia", &finished.answer);
+                        } else {
                             announced(ui, "Os campos mudaram. Simule novamente.");
-                        } else if let Ok(report) = &finished.answer {
-                            render_report(ui, "Última cópia", report);
                         }
                     }
                     Some(finished) => match &finished.answer {
@@ -352,6 +371,14 @@ fn options(ui: &mut egui::Ui, label: &str, value: &mut String, choices: &[(&str,
         })
         .response
         .labelled_by(label.id);
+}
+
+// The end of a real copy whose form is no longer on screen. A failure is said as much as a success.
+fn render_copy(ui: &mut egui::Ui, heading: &str, answer: &Result<Report, String>) {
+    match answer {
+        Ok(report) => render_report(ui, heading, report),
+        Err(error) => announced(ui, &format!("{heading}: {error}")),
+    }
 }
 
 fn render_report(ui: &mut egui::Ui, heading: &str, report: &Report) {
@@ -536,6 +563,62 @@ mod tests {
 
         assert_eq!(app.transfers.restore.draft, Order::new(Kind::Restore));
         assert_eq!(app.transfers.replica.draft, Order::new(Kind::Replica));
+    }
+
+    #[test]
+    fn another_vault_closes_an_open_confirmation() {
+        let (mut app, _) = app(Screen::Restore);
+        app.transfers.restore.draft.destination = destination();
+        let mut harness = harness(app, 1160.0, 760.0, egui::Theme::Dark);
+        harness.step();
+        press(&mut harness, "Simular restauração");
+        press(&mut harness, "Restaurar…");
+        harness.state_mut().transfers.replica.confirm = true;
+
+        harness
+            .state_mut()
+            .load_root(std::env::temp_dir().join("lvault-another-vault"));
+        harness.step();
+        harness.step();
+
+        assert!(!harness.state().transfers.restore.confirm);
+        assert!(!harness.state().transfers.replica.confirm);
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Escolher pasta…")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn a_failed_copy_is_reported_after_the_form_or_the_vault_changed() {
+        for (vault, shown) in [
+            ("C:/synthetic-vault", "Última cópia: falha sintética"),
+            (
+                "C:/other-vault",
+                "Última cópia em C:/other-vault: falha sintética",
+            ),
+        ] {
+            let (mut app, _) = app(Screen::Restore);
+            // The form on screen is empty, so it is not the one that was copied.
+            app.transfers.restore.step = Some(Step {
+                order: Order {
+                    destination: destination(),
+                    ..Order::new(Kind::Restore)
+                },
+                root: PathBuf::from(vault),
+                execute: true,
+                finished: Some(Finished {
+                    program: None,
+                    answer: Err("falha sintética".to_owned()),
+                }),
+            });
+            let mut harness = harness(app, 1160.0, 760.0, egui::Theme::Dark);
+            harness.step();
+
+            harness.get_by_role_and_label(Role::Status, shown);
+        }
     }
 
     #[test]
