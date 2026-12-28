@@ -1192,7 +1192,7 @@ impl DesktopApp {
     // is the exception: it happens anyway, so it is kept under the vault it belongs to.
     fn leave_vault(&mut self) {
         self.actions.cancel_open_copy();
-        if let Err(error) = self.temporary_copies.clear_on_lock() {
+        if let Err(error) = self.temporary_copies.clear_session() {
             self.actions.action_notice(format!(
                 "Não foi possível remover todas as cópias temporárias ao trocar de cofre: {error}. A limpeza será tentada na próxima abertura."
             ));

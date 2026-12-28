@@ -369,7 +369,7 @@ impl TemporaryCopies {
         ))
     }
 
-    pub(super) fn clear_on_lock(&mut self) -> io::Result<()> {
+    pub(super) fn clear_session(&mut self) -> io::Result<()> {
         let Some(session) = self.session.take() else {
             return Ok(());
         };
@@ -389,7 +389,7 @@ impl TemporaryCopies {
 
 impl Drop for TemporaryCopies {
     fn drop(&mut self) {
-        let _ = self.clear_on_lock();
+        let _ = self.clear_session();
     }
 }
 
@@ -1213,6 +1213,7 @@ mod tests {
             .get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: relatorio.txt")
             .click();
         harness.step();
+        harness.step();
         harness.get_by_role_and_label(Role::Heading, "Abrir uma cópia sem criptografia?");
         harness.get_by_role_and_label(Role::Button, "Continuar e abrir");
         assert!(OPENED_MEDIA.with(|opened| opened.borrow().is_empty()));
@@ -1320,7 +1321,6 @@ mod tests {
         assert_eq!(app.actions.save.result.as_deref(), Some(status.as_str()));
 
         let mut harness = harness(app, 1160.0, 760.0);
-        harness.step();
         harness.get_by_role_and_label(Role::Status, &status);
         assert_eq!(
             std::fs::read(&destination).expect("read saved copy"),
@@ -1334,8 +1334,9 @@ mod tests {
     }
 
     #[test]
-    fn temporary_open_copies_are_removed_on_lock_close_and_next_start() {
+    fn temporary_open_copies_are_removed_on_clear_close_and_next_start() {
         let root = CopyRoot::new();
+        let canonical_root = std::fs::canonicalize(&root.0).expect("resolve test root");
         let mut copies = TemporaryCopies::initialize_at(&root.0)
             .expect("initialize the private app-data folder");
         let private_root = root.0.join("L-Vault/open-copies");
@@ -1344,7 +1345,7 @@ mod tests {
                 .root
                 .as_deref()
                 .expect("private root")
-                .starts_with(&root.0)
+                .starts_with(&canonical_root)
         );
         let active_session = copies.session.clone().expect("active session");
         assert!(TemporaryCopies::initialize_at(&root.0).is_err());
@@ -1356,7 +1357,7 @@ mod tests {
         let first_session = copies.session.clone().expect("first session");
         let first_file = first_session.join("open-0-notas.txt");
         std::fs::write(&first_file, b"plaintext copy").expect("create temporary copy");
-        copies.clear_on_lock().expect("clear files on lock");
+        copies.clear_session().expect("clear the active session");
         assert!(!first_session.exists());
 
         let destination = copies
@@ -1378,6 +1379,34 @@ mod tests {
         assert!(!stale_session.exists());
         assert!(!stale_file.exists());
         drop(reopened);
+    }
+
+    #[test]
+    fn switching_vault_clears_the_active_temporary_open_session() {
+        let root = CopyRoot::new();
+        let first_vault = root.0.join("first-vault");
+        let next_vault = root.0.join("next-vault");
+        std::fs::create_dir_all(&first_vault).expect("create first vault folder");
+        std::fs::create_dir_all(&next_vault).expect("create next vault folder");
+
+        let mut copies = TemporaryCopies::initialize_at(&root.0)
+            .expect("initialize the private app-data folder");
+        let destination = copies
+            .next_destination("notas.txt")
+            .expect("create an active temporary session");
+        std::fs::write(&destination, b"plaintext copy").expect("create temporary copy");
+        let session = copies.session.clone().expect("active session");
+
+        let (mut app, _) = app(Screen::Dashboard);
+        app.dashboard_root = Some(first_vault);
+        app.temporary_copies = copies;
+        app.load_root_with(
+            next_vault,
+            |_| Ok(DashboardData::default()),
+            |_| Ok(crate::health::HealthData::default()),
+        );
+
+        assert!(!session.exists(), "vault switch removes plaintext copies");
     }
 
     #[test]
