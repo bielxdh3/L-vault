@@ -307,6 +307,67 @@ mod tests {
     }
 
     #[test]
+    fn successful_deletion_preserves_another_message_opened_while_it_runs() {
+        let (mut app, _) = app(Screen::Gmail);
+        let (started, wait_for_start) = std::sync::mpsc::channel();
+        let (finish, wait_to_finish) = std::sync::mpsc::channel();
+        let wait_to_finish = std::sync::Mutex::new(wait_to_finish);
+        app.actions.removal.runner = Arc::new(move |_, _, _, _| {
+            started
+                .send(())
+                .expect("test is waiting for delete to start");
+            wait_to_finish
+                .lock()
+                .expect("test wait lock")
+                .recv()
+                .expect("test finishes the synthetic delete");
+            Ok(Outcome {
+                code: Some(0),
+                output: "synthetic answer".to_owned(),
+                log: PathBuf::from("synthetic.log"),
+            })
+        });
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+
+        press(&mut harness, "Excluir do cofre: arquivo do e-mail");
+        harness
+            .get_by_role_and_label(Role::Button, "Excluir definitivamente")
+            .click();
+        harness.step();
+        wait_for_start
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("delete starts");
+
+        harness.state_mut().opened = Some(8);
+        harness.state_mut().message = Some(GmailMessage {
+            id: 8,
+            subject: "Outro e-mail".to_owned(),
+            path: Some("C:/synthetic-vault/vault/outro.eml".to_owned()),
+            ..GmailMessage::default()
+        });
+
+        finish.send(()).expect("synthetic delete is running");
+        for _ in 0..100 {
+            harness.step();
+            if harness.state().actions.removal.idle() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(harness.state().opened, Some(8));
+        assert_eq!(
+            harness
+                .state()
+                .message
+                .as_ref()
+                .map(|message| message.subject.as_str()),
+            Some("Outro e-mail")
+        );
+    }
+
+    #[test]
     fn a_manifest_check_refuses_a_bad_number_and_sends_a_good_one() {
         let (app, calls) = app(Screen::Backups);
         let mut harness = harness(app, 1160.0, 760.0);
