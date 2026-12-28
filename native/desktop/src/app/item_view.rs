@@ -302,8 +302,11 @@ impl TemporaryCopies {
         remove_stale_sessions(&root)?;
         let mut copies = Self {
             root: Some(root),
+            session: None,
             _lock: Some(lock),
-            ..Self::default()
+            next_session: 0,
+            next_copy: 0,
+            failure: None,
         };
         copies.create_session()?;
         Ok(copies)
