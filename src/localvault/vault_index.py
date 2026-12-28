@@ -170,6 +170,15 @@ def cleanup_missing_index_entries(p: VaultPaths, *, preserve_photo_items: bool =
     return removed
 
 
+class PartialDeleteError(OSError):
+    def __init__(self, remaining_paths: set[str]):
+        self.remaining_paths = tuple(sorted(remaining_paths))
+        super().__init__(
+            "Deletion did not finish; these paths remain or could not be removed: "
+            + ", ".join(self.remaining_paths)
+        )
+
+
 def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     value = str(path)
     path = safe_vault_path(p.root, value, require_vault=True)
@@ -178,12 +187,113 @@ def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     if not path_value.startswith(os.path.join(vault_root, "")):
         raise ValueError("Path is outside the Vault storage folder.")
     removed = 0
-    if os.path.exists(path_value) and os.path.isfile(path_value):
-        os.unlink(path_value)
-        removed += 1
+    remaining: set[str] = set()
     with db.connect(p.db) as conn:
-        removed += _delete_index_for_path(conn, value)
+        if not _path_is_indexed(conn, value):
+            raise ValueError("Path does not match an exact path recorded in the index.")
+        related_paths = {
+            str(row["path"])
+            for row in conn.execute(
+                "SELECT path FROM gmail_attachments WHERE gmail_message_id IN "
+                "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+                (value,),
+            )
+            if row["path"]
+        }
+        related_paths.update(
+            str(row["body_html_path"])
+            for row in conn.execute(
+                "SELECT body_html_path FROM gmail_bodies WHERE gmail_message_id IN "
+                "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+                (value,),
+            )
+            if row["body_html_path"]
+        )
+        for related in sorted(related_paths):
+            try:
+                related_path = safe_vault_path(p.root, related, require_vault=True)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                remaining.add(related)
+                continue
+            related_value = os.path.abspath(os.path.realpath(os.fspath(related_path)))
+            if related_value == path_value or _path_is_referenced_elsewhere(conn, related, value):
+                continue
+            if os.path.exists(related_value):
+                if not os.path.isfile(related_value):
+                    remaining.add(related)
+                    continue
+                try:
+                    os.unlink(related_value)
+                except OSError:
+                    remaining.add(related)
+                    continue
+                removed += 1
+            conn.execute(
+                "UPDATE gmail_bodies SET body_html_path=NULL WHERE body_html_path=? "
+                "AND gmail_message_id IN (SELECT id FROM gmail_messages WHERE eml_path=?)",
+                (related, value),
+            )
+            removed += _delete_index_for_path(conn, related)
+        if not remaining:
+            if os.path.exists(path_value):
+                if not os.path.isfile(path_value):
+                    remaining.add(value)
+                else:
+                    try:
+                        os.unlink(path_value)
+                    except OSError:
+                        remaining.add(value)
+                    else:
+                        removed += 1
+        if not remaining:
+            removed += conn.execute(
+                "DELETE FROM gmail_bodies WHERE gmail_message_id IN "
+                "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+                (value,),
+            ).rowcount
+            removed += conn.execute(
+                "DELETE FROM gmail_attachments WHERE gmail_message_id IN "
+                "(SELECT id FROM gmail_messages WHERE eml_path=?)",
+                (value,),
+            ).rowcount
+            removed += _delete_index_for_path(conn, value)
+    if remaining:
+        raise PartialDeleteError(remaining)
     return removed
+
+
+def _path_is_indexed(conn, path: str) -> bool:
+    queries = (
+        "SELECT 1 FROM files WHERE path=? LIMIT 1",
+        "SELECT 1 FROM gmail_messages WHERE eml_path=? LIMIT 1",
+        "SELECT 1 FROM gmail_attachments WHERE path=? LIMIT 1",
+        "SELECT 1 FROM gmail_bodies WHERE body_html_path=? LIMIT 1",
+        "SELECT 1 FROM photo_items WHERE path=? LIMIT 1",
+    )
+    return any(conn.execute(query, (path,)).fetchone() for query in queries)
+
+
+def _path_is_referenced_elsewhere(conn, path: str, deleting_message_path: str) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM gmail_attachments a WHERE a.path=? AND NOT EXISTS "
+            "(SELECT 1 FROM gmail_messages m WHERE m.id=a.gmail_message_id AND m.eml_path=?) LIMIT 1",
+            (path, deleting_message_path),
+        ).fetchone()
+        or conn.execute(
+            "SELECT 1 FROM gmail_bodies b WHERE b.body_html_path=? AND NOT EXISTS "
+            "(SELECT 1 FROM gmail_messages m WHERE m.id=b.gmail_message_id AND m.eml_path=?) LIMIT 1",
+            (path, deleting_message_path),
+        ).fetchone()
+        or conn.execute(
+            "SELECT 1 FROM gmail_messages WHERE eml_path=? AND eml_path<>? LIMIT 1",
+            (path, deleting_message_path),
+        ).fetchone()
+        or conn.execute(
+            "SELECT 1 FROM photo_items WHERE path=? OR sidecar_path=? OR original_path=? LIMIT 1",
+            (path, path, path),
+        ).fetchone()
+    )
 
 
 def _delete_index_for_path(conn, path: str, *, preserve_photo_item: bool = False) -> int:

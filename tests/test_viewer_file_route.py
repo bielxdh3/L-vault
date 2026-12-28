@@ -125,3 +125,56 @@ def test_dashboard_links_round_trip_through_configured_root_alias(tmp_path: Path
     assert not photo.exists()
     with db.connect(p.db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM files WHERE path=?", (original_catalog_path,)).fetchone()[0] == 0
+
+
+def test_gmail_delete_confirmation_explains_related_email_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    message_file = p.gmail_messages / "message.eml"
+    message_file.write_bytes(b"From: sender@example.test\n\nbody")
+    with db.connect(p.db) as conn:
+        conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path) VALUES (?,?,?)",
+            ("synthetic-message", "Synthetic", str(message_file)),
+        )
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,size,source) VALUES (?,?,?,?,?)",
+            ("synthetic-message", str(message_file), "email", message_file.stat().st_size, "gmail_api"),
+        )
+    set_password(p.root, "test-password")
+    client = TestClient(create_app(p.root))
+    client.post("/login", data={"password": "test-password"})
+
+    listing = client.get("/gmail")
+    detail = client.get("/gmail/1")
+    dashboard = client.get("/")
+
+    disclosure = "texto, o HTML guardado e anexos não compartilhados"
+    assert disclosure in listing.text
+    assert disclosure in detail.text
+    assert disclosure in dashboard.text
+
+
+def test_delete_route_reports_remaining_files_after_partial_delete(tmp_path: Path, monkeypatch):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    set_password(p.root, "test-password")
+    client = TestClient(create_app(p.root))
+    client.post("/login", data={"password": "test-password"})
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/").text).group(1)
+    remaining = str(p.gmail_attachments / "locked.txt")
+
+    def fail_delete(_paths, _path):
+        raise OSError(f"Remaining files: {remaining}")
+
+    monkeypatch.setattr("localvault.viewer.delete_local_file_and_index", fail_delete)
+
+    response = client.post(
+        "/actions/delete-file",
+        params={"path": str(p.gmail_messages / "message.eml")},
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 409
+    assert remaining in response.json()["detail"]

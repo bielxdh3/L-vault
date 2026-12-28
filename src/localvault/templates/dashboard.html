@@ -189,7 +189,7 @@
     <td>{% if item.exists %}<span class="ok">No disco</span>{% else %}<span class="missing">Ausente</span>{% endif %}</td>
     <td class="actions">
       <form method="post" action="/actions/open-folder?path={{ item.path|urlencode }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit">Vault</button></form>
-      <form method="post" action="/actions/delete-file?path={{ item.path|urlencode }}" onsubmit="return confirm('Excluir este arquivo local e remover do indice?')"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="danger" type="submit">Excluir</button></form>
+      <form method="post" action="/actions/delete-file?path={{ item.path|urlencode }}" onsubmit="{% if item.media_type == 'email' %}return confirm('Excluir este e-mail, o texto, o HTML guardado e anexos não compartilhados? Arquivos compartilhados permanecem.'){% else %}return confirm('Excluir este arquivo local e remover do índice?'){% endif %}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="danger" type="submit">Excluir</button></form>
     </td>
   </tr>
   {% endfor %}

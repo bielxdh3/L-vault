@@ -1,5 +1,6 @@
 //! The Manutenção screen: pick a routine, confirm it and read what it answered.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,7 +10,8 @@ use super::{BUSY, DesktopApp, NO_PROGRAM, Reader, announced, message_card};
 use crate::maintenance::{self, Outcome, TASKS, Task};
 use crate::runner::backup_running;
 
-type Runner = Arc<dyn Fn(&Path, &Path, &Task) -> Result<Outcome, String> + Send + Sync>;
+type Runner =
+    Arc<dyn Fn(&Path, &Path, &Task, &[OsString]) -> Result<Outcome, String> + Send + Sync>;
 
 enum Phase {
     // Looking for the command line.
@@ -23,7 +25,15 @@ enum Phase {
 struct Job {
     task: &'static Task,
     root: PathBuf,
+    // What was chosen on the screen, and how the question names it.
+    arguments: Vec<OsString>,
+    subject: Option<String>,
     phase: Phase,
+}
+
+enum Reply {
+    Confirm(PathBuf),
+    Cancel,
 }
 
 pub(super) struct Upkeep {
@@ -31,7 +41,7 @@ pub(super) struct Upkeep {
     search: Reader<Option<PathBuf>>,
     run: Reader<Result<Outcome, String>>,
     // The tests replace the command line.
-    runner: Runner,
+    pub(super) runner: Runner,
 }
 
 impl Default for Upkeep {
@@ -58,12 +68,57 @@ impl Upkeep {
         }
     }
 
-    // A routine keeps going whichever screen or vault is shown.
-    pub(super) fn poll(&mut self, context: &egui::Context) {
+    /// Drops a question or an answer no longer on screen; a routine under way is kept.
+    pub(super) fn dismiss(&mut self) {
+        if !matches!(
+            self.job,
+            Some(Job {
+                phase: Phase::Running,
+                ..
+            })
+        ) {
+            self.job = None;
+            self.search = Reader::new(self.search.name);
+        }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        !matches!(
+            self.job,
+            Some(Job {
+                phase: Phase::Searching | Phase::Asking { .. } | Phase::Running,
+                ..
+            })
+        )
+    }
+
+    // Whether a question is open about something other than what is named.
+    pub(super) fn asks_about_other_than(&self, subject: Option<&str>) -> bool {
+        matches!(
+            &self.job,
+            Some(job) if matches!(job.phase, Phase::Searching | Phase::Asking { .. })
+                && job.subject.as_deref() != subject
+        )
+    }
+
+    // Nothing is being looked for or run.
+    #[cfg(test)]
+    pub(super) fn settled(&self) -> bool {
+        !matches!(
+            self.job,
+            Some(Job {
+                phase: Phase::Searching | Phase::Running,
+                ..
+            })
+        )
+    }
+
+    // A routine keeps going whichever screen or vault is shown. True when one just succeeded.
+    pub(super) fn poll(&mut self, context: &egui::Context) -> bool {
         let found = self.search.poll(context);
         let ended = self.run.poll(context);
         let Some(job) = &mut self.job else {
-            return;
+            return false;
         };
         if let Some(found) = found {
             job.phase = match found.ok().flatten() {
@@ -75,18 +130,28 @@ impl Upkeep {
             };
             context.request_repaint();
         }
+        let succeeded = matches!(&ended, Some(Ok(Ok(outcome))) if outcome.code == Some(0));
         if let Some(ended) = ended {
             job.phase = Phase::Done(
                 ended.unwrap_or_else(|_| Err("A tarefa terminou sem resposta.".to_owned())),
             );
             context.request_repaint();
         }
+        succeeded
     }
 
-    fn ask(
+    pub(super) fn completed_target(&self) -> Option<(PathBuf, String)> {
+        let job = self.job.as_ref()?;
+        let path = job.arguments.last()?.to_string_lossy().into_owned();
+        Some((job.root.clone(), path))
+    }
+
+    pub(super) fn ask(
         &mut self,
         task: &'static Task,
         root: PathBuf,
+        arguments: Vec<OsString>,
+        subject: Option<String>,
         program: impl FnOnce() -> Option<PathBuf> + Send + 'static,
     ) {
         self.search.start(move || Ok(program()));
@@ -95,7 +160,101 @@ impl Upkeep {
         } else {
             Phase::Done(Err("Não foi possível iniciar a tarefa.".to_owned()))
         };
-        self.job = Some(Job { task, root, phase });
+        self.job = Some(Job {
+            task,
+            root,
+            arguments,
+            subject,
+            phase,
+        });
+    }
+
+    // The question, progress or answer of the routine asked for.
+    fn card(&mut self, ui: &mut egui::Ui, busy: bool) -> Option<Reply> {
+        let job = self.job.as_mut()?;
+        let subject = job.subject.as_deref();
+        let mut reply = None;
+        match &mut job.phase {
+            Phase::Searching => announced(
+                ui,
+                &subject_heading(subject, "Procurando a linha de comando…"),
+            ),
+            Phase::Running => announced(
+                ui,
+                &subject_heading(subject, "Executando… Fechar a janela não interrompe."),
+            ),
+            Phase::Done(answer) => {
+                render_outcome(ui, &subject_heading(subject, "Resultado"), answer)
+            }
+            Phase::Asking { program, focus } => {
+                let question = format!("Executar: {}?", job.task.label);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let response = ui.heading(&question);
+                    response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &question));
+                    if let Some(subject) = &job.subject {
+                        ui.label(subject);
+                        ui.label(job.task.detail);
+                    }
+                    ui.label(format!("Cofre: {}", job.root.display()));
+                    ui.label(format!("Programa: {}", program.display()));
+                    ui.horizontal(|ui| {
+                        let cancel = ui.button("Cancelar");
+                        if std::mem::take(focus) {
+                            cancel.request_focus();
+                            cancel.scroll_to_me(None);
+                        }
+                        if cancel.clicked()
+                            || ui.input(|input| input.key_pressed(egui::Key::Escape))
+                        {
+                            reply = Some(Reply::Cancel);
+                        } else if ui
+                            .add_enabled(!busy, egui::Button::new(confirm_label(job.task)))
+                            .clicked()
+                        {
+                            reply = Some(Reply::Confirm(program.clone()));
+                        }
+                    });
+                });
+            }
+        }
+        reply
+    }
+
+    // `card`, acted upon.
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, root: &Path, busy: bool) {
+        if let Some(job) = &self.job
+            && job.root != root
+        {
+            match &job.phase {
+                Phase::Done(answer) => {
+                    let heading = subject_heading(
+                        job.subject.as_deref(),
+                        &format!("{} em {}", job.task.label, job.root.display()),
+                    );
+                    render_outcome(ui, &heading, answer);
+                }
+                _ => announced(
+                    ui,
+                    &subject_heading(
+                        job.subject.as_deref(),
+                        "Há uma tarefa em andamento em outro cofre.",
+                    ),
+                ),
+            }
+            return;
+        }
+        let reply = self.card(ui, busy);
+        self.answer(ui.ctx(), reply);
+    }
+
+    fn answer(&mut self, context: &egui::Context, reply: Option<Reply>) {
+        match reply {
+            Some(Reply::Confirm(program)) => self.start(program),
+            Some(Reply::Cancel) => self.job = None,
+            None => return,
+        }
+        context.request_repaint();
     }
 
     fn start(&mut self, program: PathBuf) {
@@ -104,13 +263,14 @@ impl Upkeep {
         };
         let runner = self.runner.clone();
         let (task, vault) = (job.task, job.root.clone());
+        let arguments = job.arguments.clone();
         self.run.start(move || {
             let root = std::path::absolute(&vault).unwrap_or_else(|_| vault.clone());
             // Checked here: a backup may have started while the question was open.
             Ok(if backup_running(&root) {
                 Err(BUSY.to_owned())
             } else {
-                runner(&program, &root, task)
+                runner(&program, &root, task, &arguments)
             })
         });
         job.phase = if self.run.pending() {
@@ -119,6 +279,13 @@ impl Upkeep {
             Phase::Done(Err("Não foi possível iniciar a tarefa.".to_owned()))
         };
     }
+}
+
+fn subject_heading(subject: Option<&str>, heading: &str) -> String {
+    subject.map_or_else(
+        || heading.to_owned(),
+        |subject| format!("{subject} — {heading}"),
+    )
 }
 
 impl DesktopApp {
@@ -141,28 +308,30 @@ impl DesktopApp {
         let program = self.program;
         let busy = self.busy;
         let mut asked = None;
-        let mut confirmed = None;
-        let mut cancelled = false;
+        let mut reply = None;
         if busy {
             announced(ui, BUSY);
         }
-        let idle = !matches!(
-            self.upkeep.job,
-            Some(Job {
-                phase: Phase::Searching | Phase::Asking { .. } | Phase::Running,
-                ..
-            })
-        );
+        let idle = self.upkeep.idle();
         // Another vault's routine is named first, whichever row it came from.
         if let Some(job) = &self.upkeep.job
             && job.root != root
         {
             match &job.phase {
                 Phase::Done(answer) => {
-                    let heading = format!("{} em {}", job.task.label, job.root.display());
+                    let heading = subject_heading(
+                        job.subject.as_deref(),
+                        &format!("{} em {}", job.task.label, job.root.display()),
+                    );
                     render_outcome(ui, &heading, answer);
                 }
-                _ => announced(ui, "Há uma tarefa em andamento em outro cofre."),
+                _ => announced(
+                    ui,
+                    &subject_heading(
+                        job.subject.as_deref(),
+                        "Há uma tarefa em andamento em outro cofre.",
+                    ),
+                ),
             }
         }
         let mut group = "";
@@ -181,57 +350,26 @@ impl DesktopApp {
                 asked = Some(task);
             }
             ui.label(task.detail);
-            let Some(job) = &mut self.upkeep.job else {
-                continue;
-            };
-            if job.task != task || job.root != root {
-                continue;
-            }
-            match &mut job.phase {
-                Phase::Searching => announced(ui, "Procurando a linha de comando…"),
-                Phase::Running => announced(ui, "Executando… Fechar a janela não interrompe."),
-                Phase::Done(answer) => render_outcome(ui, "Resultado", answer),
-                Phase::Asking { program, focus } => {
-                    let question = format!("Executar: {}?", task.label);
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let response = ui.heading(&question);
-                        response
-                            .widget_info(|| WidgetInfo::labeled(Role::Heading, true, &question));
-                        ui.label(format!("Cofre: {}", root.display()));
-                        ui.label(format!("Programa: {}", program.display()));
-                        ui.horizontal(|ui| {
-                            let cancel = ui.button("Cancelar");
-                            if std::mem::take(focus) {
-                                cancel.request_focus();
-                                cancel.scroll_to_me(None);
-                            }
-                            if cancel.clicked()
-                                || ui.input(|input| input.key_pressed(egui::Key::Escape))
-                            {
-                                cancelled = true;
-                            } else if ui
-                                .add_enabled(!busy, egui::Button::new("Executar"))
-                                .clicked()
-                            {
-                                confirmed = Some(program.clone());
-                            }
-                        });
-                    });
-                }
+            let here = |job: &Job| job.task == task && job.root == root;
+            if self.upkeep.job.as_ref().is_some_and(here) {
+                reply = self.upkeep.card(ui, busy);
             }
         }
 
         if let Some(task) = asked {
-            self.upkeep.ask(task, root, program);
+            self.upkeep.ask(task, root, Vec::new(), None, program);
             ui.ctx().request_repaint();
-        } else if let Some(found) = confirmed {
-            self.upkeep.start(found);
-            ui.ctx().request_repaint();
-        } else if cancelled {
-            self.upkeep.job = None;
-            ui.ctx().request_repaint();
+        } else {
+            self.upkeep.answer(ui.ctx(), reply);
         }
+    }
+}
+
+fn confirm_label(task: &Task) -> &'static str {
+    if task.command == maintenance::DELETE.command {
+        "Excluir definitivamente"
+    } else {
+        "Executar"
     }
 }
 
@@ -278,7 +416,7 @@ mod tests {
             program: || Some(PathBuf::from("synthetic-localvault")),
             ..DesktopApp::default()
         };
-        app.upkeep.runner = Arc::new(move |_, _, task| {
+        app.upkeep.runner = Arc::new(move |_, _, task, _| {
             seen.lock().expect("calls").push(task.command);
             Ok(Outcome {
                 code: Some(1),
@@ -390,7 +528,7 @@ mod tests {
                 let (finish, wait) = std::sync::mpsc::channel::<()>();
                 let wait = Mutex::new(wait);
                 let running = name.contains("running");
-                app.upkeep.runner = Arc::new(move |_, _, _| {
+                app.upkeep.runner = Arc::new(move |_, _, _, _| {
                     if running {
                         let _ = wait.lock().expect("wait").recv();
                     }

@@ -48,6 +48,242 @@ def test_delete_local_file_and_index_removes_file_and_rows(tmp_path: Path):
         assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
 
 
+def test_delete_gmail_message_removes_its_body_and_unshared_attachment_files(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    message = p.gmail_messages / "message.eml"
+    body_html = p.gmail_messages / "rendered" / "message.html"
+    attachment = p.gmail_attachments / "message" / "attachment.txt"
+    for path, content in [
+        (message, b"email"),
+        (body_html, b"<p>body</p>"),
+        (attachment, b"attachment"),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    with db.connect(p.db) as conn:
+        message_id = conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path,raw_sha256,source) VALUES (?,?,?,?,?)",
+            ("message-1", "Synthetic", str(message), "raw-1", "gmail_api"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO gmail_bodies (gmail_message_id,body_text,body_html_path) VALUES (?,?,?)",
+            (message_id, "body", str(body_html)),
+        )
+        conn.execute(
+            "INSERT INTO gmail_attachments (gmail_message_id,filename,path) VALUES (?,?,?)",
+            (message_id, "attachment.txt", str(attachment)),
+        )
+        for index, path in enumerate((message, body_html, attachment)):
+            conn.execute(
+                "INSERT INTO files (sha256,path,size) VALUES (?,?,?)",
+                (f"hash-{index}", str(path), path.stat().st_size),
+            )
+
+    removed = delete_local_file_and_index(p, message)
+
+    assert removed == 9
+    assert not message.exists()
+    assert not body_html.exists()
+    assert not attachment.exists()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gmail_messages").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM gmail_bodies").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM gmail_attachments").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+
+
+def test_delete_gmail_message_keeps_body_and_attachment_files_used_by_another_message(tmp_path: Path):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    message = p.gmail_messages / "message-1.eml"
+    other_message = p.gmail_messages / "message-2.eml"
+    body_html = p.gmail_messages / "rendered" / "shared.html"
+    attachment = p.gmail_attachments / "shared" / "attachment.txt"
+    for path, content in [
+        (message, b"email 1"),
+        (other_message, b"email 2"),
+        (body_html, b"<p>shared body</p>"),
+        (attachment, b"shared attachment"),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    with db.connect(p.db) as conn:
+        first_id = conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path,raw_sha256,source) VALUES (?,?,?,?,?)",
+            ("message-1", "First", str(message), "raw-1", "gmail_api"),
+        ).lastrowid
+        second_id = conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path,raw_sha256,source) VALUES (?,?,?,?,?)",
+            ("message-2", "Second", str(other_message), "raw-2", "gmail_api"),
+        ).lastrowid
+        for message_id, body in ((first_id, "first body"), (second_id, "second body")):
+            conn.execute(
+                "INSERT INTO gmail_bodies (gmail_message_id,body_text,body_html_path) VALUES (?,?,?)",
+                (message_id, body, str(body_html)),
+            )
+            conn.execute(
+                "INSERT INTO gmail_attachments (gmail_message_id,filename,path) VALUES (?,?,?)",
+                (message_id, "attachment.txt", str(attachment)),
+            )
+        for index, path in enumerate((message, other_message, body_html, attachment)):
+            conn.execute(
+                "INSERT INTO files (sha256,path,size) VALUES (?,?,?)",
+                (f"hash-{index}", str(path), path.stat().st_size),
+            )
+
+    delete_local_file_and_index(p, message)
+
+    assert not message.exists()
+    assert other_message.exists()
+    assert body_html.exists()
+    assert attachment.exists()
+    with db.connect(p.db) as conn:
+        assert [row[0] for row in conn.execute("SELECT id FROM gmail_messages")] == [second_id]
+        assert [row[0] for row in conn.execute("SELECT gmail_message_id FROM gmail_bodies")] == [second_id]
+        assert [row[0] for row in conn.execute("SELECT gmail_message_id FROM gmail_attachments")] == [second_id]
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM files WHERE path IN (?,?)",
+                (str(body_html), str(attachment)),
+            ).fetchone()[0]
+            == 2
+        )
+
+
+def test_delete_refuses_resolved_path_with_different_index_spelling(
+    tmp_path: Path, monkeypatch
+):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    message = p.gmail_messages / "message.eml"
+    body_html = p.gmail_messages / "rendered" / "message.html"
+    attachment = p.gmail_attachments / "message" / "attachment.txt"
+    for path, content in [
+        (message, b"email"),
+        (body_html, b"<p>body</p>"),
+        (attachment, b"attachment"),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    with db.connect(p.db) as conn:
+        message_id = conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path,raw_sha256,source) VALUES (?,?,?,?,?)",
+            ("message-1", "Synthetic", str(message), "raw-1", "gmail_api"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO gmail_bodies (gmail_message_id,body_text,body_html_path) VALUES (?,?,?)",
+            (message_id, "body", str(body_html)),
+        )
+        conn.execute(
+            "INSERT INTO gmail_attachments (gmail_message_id,filename,path) VALUES (?,?,?)",
+            (message_id, "attachment.txt", str(attachment)),
+        )
+        for index, path in enumerate((message, body_html, attachment)):
+            db.upsert_file(
+                conn,
+                sha256=f"hash-{index}",
+                path=path,
+                media_type="email",
+                mime_type="application/octet-stream",
+                size=path.stat().st_size,
+                source="gmail_api",
+            )
+
+    monkeypatch.chdir(p.root)
+    alternate_spelling = Path("vault/gmail/messages/message.eml")
+
+    with pytest.raises(ValueError, match="exact path recorded in the index"):
+        delete_local_file_and_index(p, alternate_spelling)
+
+    assert message.exists()
+    assert body_html.exists()
+    assert attachment.exists()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gmail_messages").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM gmail_bodies").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM gmail_attachments").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 3
+
+
+def test_delete_gmail_message_keeps_primary_and_reports_related_file_when_second_unlink_fails(
+    tmp_path: Path, monkeypatch
+):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    message = p.gmail_messages / "message.eml"
+    body_html = p.gmail_messages / "rendered" / "message.html"
+    attachment = p.gmail_attachments / "message" / "attachment.txt"
+    for path, content in [
+        (message, b"email"),
+        (body_html, b"<p>body</p>"),
+        (attachment, b"attachment"),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    with db.connect(p.db) as conn:
+        message_id = conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path,raw_sha256,source) VALUES (?,?,?,?,?)",
+            ("message-1", "Synthetic", str(message), "raw-1", "gmail_api"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO gmail_bodies (gmail_message_id,body_text,body_html_path) VALUES (?,?,?)",
+            (message_id, "body", str(body_html)),
+        )
+        conn.execute(
+            "INSERT INTO gmail_attachments (gmail_message_id,filename,path) VALUES (?,?,?)",
+            (message_id, "attachment.txt", str(attachment)),
+        )
+        for index, path in enumerate((message, body_html, attachment)):
+            conn.execute(
+                "INSERT INTO files (sha256,path,size) VALUES (?,?,?)",
+                (f"hash-{index}", str(path), path.stat().st_size),
+            )
+
+    real_unlink = os.unlink
+    unlinked: list[Path] = []
+
+    def fail_second_unlink(path, *args, **kwargs):
+        unlinked.append(Path(path))
+        if len(unlinked) == 2:
+            raise PermissionError("synthetic file lock")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr("localvault.vault_index.os.unlink", fail_second_unlink)
+
+    with pytest.raises(OSError) as caught:
+        delete_local_file_and_index(p, message)
+
+    succeeded, failed = unlinked
+    assert succeeded in {body_html, attachment}
+    assert failed in {body_html, attachment}
+    assert succeeded != failed
+    assert caught.value.remaining_paths == (str(failed),)
+    assert str(failed) in str(caught.value)
+    assert message.exists()
+    assert not succeeded.exists()
+    assert failed.exists()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gmail_messages").fetchone()[0] == 1
+        body = conn.execute(
+            "SELECT body_text,body_html_path FROM gmail_bodies WHERE gmail_message_id=?",
+            (message_id,),
+        ).fetchone()
+        assert body["body_text"] == "body"
+        assert body["body_html_path"] == (None if succeeded == body_html else str(body_html))
+        assert [row[0] for row in conn.execute("SELECT path FROM gmail_attachments")] == (
+            [] if succeeded == attachment else [str(attachment)]
+        )
+        indexed_paths = {row[0] for row in conn.execute("SELECT path FROM files")}
+        assert str(message) in indexed_paths
+        assert str(succeeded) not in indexed_paths
+        assert str(failed) in indexed_paths
+
+
 def test_dashboard_recent_files_only_shows_vault_paths(tmp_path: Path):
     root = tmp_path / "vault"
     p = ensure_directories(root)
@@ -182,6 +418,11 @@ def test_delete_uses_abspath_value_checked_at_filesystem_boundary(monkeypatch, t
     nested = target.parent / "nested"
     nested.mkdir()
     noncanonical = nested / ".." / target.name
+    with db.connect(p.db) as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,size) VALUES (?,?,?)",
+            ("synthetic", os.fspath(noncanonical), target.stat().st_size),
+        )
     monkeypatch.setattr("localvault.vault_index.safe_vault_path", lambda *_args, **_kwargs: noncanonical)
     monkeypatch.setattr("localvault.vault_index.os.path.realpath", lambda value: os.fspath(value))
     original_unlink = os.unlink
