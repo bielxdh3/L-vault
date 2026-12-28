@@ -992,6 +992,56 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_recent_file_delete_requires_confirmation() {
+        let (mut app, calls) = app(Screen::Dashboard);
+        app.message = None;
+        app.opened = None;
+        app.dashboard = DashboardState::Loaded(DashboardData {
+            recent_files: vec![crate::dashboard::DashboardFile {
+                name: "notas.txt".to_owned(),
+                file: PathBuf::from("C:/synthetic-vault/vault/manual/notas.txt"),
+                source: "Arquivo".to_owned(),
+                media_type: "file".to_owned(),
+                size_bytes: 12,
+                exists: true,
+            }],
+            ..DashboardData::default()
+        });
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+
+        press(&mut harness, "Excluir do cofre: notas.txt");
+        harness.get_by_label(
+            "Apaga o arquivo selecionado e o retira do índice. Para um e-mail, também apaga o texto, o HTML e os anexos não compartilhados. Arquivos compartilhados permanecem. Não há como desfazer.",
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Cancelar")
+                .is_focused()
+        );
+        press(&mut harness, "Cancelar");
+        assert!(calls.lock().expect("calls").is_empty());
+
+        press(&mut harness, "Excluir do cofre: notas.txt");
+        press(&mut harness, "Excluir definitivamente");
+
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            [(
+                "delete-file",
+                vec![
+                    "--".to_owned(),
+                    "C:/synthetic-vault/vault/manual/notas.txt".to_owned(),
+                ]
+            )]
+        );
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Arquivo: C:/synthetic-vault/vault/manual/notas.txt — Resultado: terminou com erro (código 1).",
+        );
+    }
+
+    #[test]
     fn executables_scripts_shortcuts_and_active_documents_are_save_only() {
         let (mut app, _) = app(Screen::Dashboard);
         let names = [
