@@ -786,6 +786,12 @@ impl DesktopApp {
         self.actions.removal.show(ui, &root, self.busy);
     }
 
+    pub(super) fn dashboard_removal_card(&mut self, ui: &mut egui::Ui) {
+        if let Some(root) = self.dashboard_root.clone() {
+            self.actions.removal.show(ui, &root, self.busy);
+        }
+    }
+
     pub(super) fn ask_removal(&mut self, context: &egui::Context, stored: String) {
         if let Some(root) = self.dashboard_root.clone() {
             let arguments = delete_arguments(&stored);
@@ -957,6 +963,7 @@ mod tests {
             recent_files: vec![
                 crate::dashboard::DashboardFile {
                     name: "praia.jpg".to_owned(),
+                    stored_path: "C:/synthetic-vault/vault/fotos/praia.jpg".to_owned(),
                     file: PathBuf::from("C:/synthetic-vault/vault/fotos/praia.jpg"),
                     source: "Fotos".to_owned(),
                     media_type: "photo".to_owned(),
@@ -965,6 +972,7 @@ mod tests {
                 },
                 crate::dashboard::DashboardFile {
                     name: "notas.txt".to_owned(),
+                    stored_path: "C:/synthetic-vault/vault/manual/notas.txt".to_owned(),
                     file: PathBuf::from("C:/synthetic-vault/vault/manual/notas.txt"),
                     source: "Arquivo".to_owned(),
                     media_type: "file".to_owned(),
@@ -992,13 +1000,14 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_recent_file_delete_requires_confirmation() {
+    fn dashboard_recent_file_delete_requires_confirmation_and_uses_index_path() {
         let (mut app, calls) = app(Screen::Dashboard);
         app.message = None;
         app.opened = None;
         app.dashboard = DashboardState::Loaded(DashboardData {
             recent_files: vec![crate::dashboard::DashboardFile {
                 name: "notas.txt".to_owned(),
+                stored_path: "C:/synthetic-vault/vault/manual/./notas.txt".to_owned(),
                 file: PathBuf::from("C:/synthetic-vault/vault/manual/notas.txt"),
                 source: "Arquivo".to_owned(),
                 media_type: "file".to_owned(),
@@ -1031,13 +1040,13 @@ mod tests {
                 "delete-file",
                 vec![
                     "--".to_owned(),
-                    "C:/synthetic-vault/vault/manual/notas.txt".to_owned(),
+                    "C:/synthetic-vault/vault/manual/./notas.txt".to_owned(),
                 ]
             )]
         );
         harness.get_by_role_and_label(
             Role::Status,
-            "Arquivo: C:/synthetic-vault/vault/manual/notas.txt — Resultado: terminou com erro (código 1).",
+            "Arquivo: C:/synthetic-vault/vault/manual/./notas.txt — Resultado: terminou com erro (código 1).",
         );
     }
 
@@ -1077,6 +1086,7 @@ mod tests {
                 .iter()
                 .map(|name| crate::dashboard::DashboardFile {
                     name: (*name).to_owned(),
+                    stored_path: format!("C:/synthetic-vault/vault/manual/{name}"),
                     file: PathBuf::from(format!("C:/synthetic-vault/vault/manual/{name}")),
                     source: "Arquivo".to_owned(),
                     media_type: "file".to_owned(),
@@ -1193,6 +1203,7 @@ mod tests {
         app.dashboard = DashboardState::Loaded(DashboardData {
             recent_files: vec![crate::dashboard::DashboardFile {
                 name: "praia.jpg".to_owned(),
+                stored_path: source.to_string_lossy().into_owned(),
                 file: source,
                 source: "Fotos".to_owned(),
                 media_type: "photo".to_owned(),
