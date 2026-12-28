@@ -210,6 +210,9 @@ mod tests {
         harness.step();
 
         press(&mut harness, "Excluir do cofre: arquivo do e-mail");
+        harness.get_by_label(
+            "Apaga o arquivo selecionado e o retira do índice. Para um e-mail, também apaga o texto, o HTML e os anexos não compartilhados. Arquivos compartilhados permanecem. Não há como desfazer.",
+        );
         assert!(
             harness
                 .get_by_role_and_label(Role::Button, "Cancelar")

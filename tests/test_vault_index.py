@@ -153,6 +153,81 @@ def test_delete_gmail_message_keeps_body_and_attachment_files_used_by_another_me
         )
 
 
+def test_delete_gmail_message_keeps_primary_and_reports_related_file_when_second_unlink_fails(
+    tmp_path: Path, monkeypatch
+):
+    p = ensure_directories(tmp_path / "vault")
+    db.init_db(p.db)
+    message = p.gmail_messages / "message.eml"
+    body_html = p.gmail_messages / "rendered" / "message.html"
+    attachment = p.gmail_attachments / "message" / "attachment.txt"
+    for path, content in [
+        (message, b"email"),
+        (body_html, b"<p>body</p>"),
+        (attachment, b"attachment"),
+    ]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    with db.connect(p.db) as conn:
+        message_id = conn.execute(
+            "INSERT INTO gmail_messages (gmail_id,subject,eml_path,raw_sha256,source) VALUES (?,?,?,?,?)",
+            ("message-1", "Synthetic", str(message), "raw-1", "gmail_api"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO gmail_bodies (gmail_message_id,body_text,body_html_path) VALUES (?,?,?)",
+            (message_id, "body", str(body_html)),
+        )
+        conn.execute(
+            "INSERT INTO gmail_attachments (gmail_message_id,filename,path) VALUES (?,?,?)",
+            (message_id, "attachment.txt", str(attachment)),
+        )
+        for index, path in enumerate((message, body_html, attachment)):
+            conn.execute(
+                "INSERT INTO files (sha256,path,size) VALUES (?,?,?)",
+                (f"hash-{index}", str(path), path.stat().st_size),
+            )
+
+    real_unlink = os.unlink
+    unlinked: list[Path] = []
+
+    def fail_second_unlink(path, *args, **kwargs):
+        unlinked.append(Path(path))
+        if len(unlinked) == 2:
+            raise PermissionError("synthetic file lock")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr("localvault.vault_index.os.unlink", fail_second_unlink)
+
+    with pytest.raises(OSError) as caught:
+        delete_local_file_and_index(p, message)
+
+    succeeded, failed = unlinked
+    assert succeeded in {body_html, attachment}
+    assert failed in {body_html, attachment}
+    assert succeeded != failed
+    assert getattr(caught.value, "remaining_paths", None) == (str(failed),)
+    assert str(failed) in str(caught.value)
+    assert message.exists()
+    assert not succeeded.exists()
+    assert failed.exists()
+    with db.connect(p.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gmail_messages").fetchone()[0] == 1
+        body = conn.execute(
+            "SELECT body_text,body_html_path FROM gmail_bodies WHERE gmail_message_id=?",
+            (message_id,),
+        ).fetchone()
+        assert body["body_text"] == "body"
+        assert body["body_html_path"] == (None if succeeded == body_html else str(body_html))
+        assert [row[0] for row in conn.execute("SELECT path FROM gmail_attachments")] == (
+            [] if succeeded == attachment else [str(attachment)]
+        )
+        indexed_paths = {row[0] for row in conn.execute("SELECT path FROM files")}
+        assert str(message) in indexed_paths
+        assert str(succeeded) not in indexed_paths
+        assert str(failed) in indexed_paths
+
+
 def test_dashboard_recent_files_only_shows_vault_paths(tmp_path: Path):
     root = tmp_path / "vault"
     p = ensure_directories(root)
