@@ -145,9 +145,7 @@ impl ItemActions {
 
 impl OpenCopy {
     fn idle(&self) -> bool {
-        self.confirmation.is_none()
-            && self.receiver.is_none()
-            && self.ready.is_none()
+        self.confirmation.is_none() && self.receiver.is_none() && self.ready.is_none()
     }
 
     fn request(&mut self, root: PathBuf, source: PathBuf) {
@@ -737,9 +735,9 @@ pub(super) fn open_default_button(ui: &mut egui::Ui, name: &str, enabled: bool) 
 
 // Only passive formats with a known default-open behavior are offered to external apps.
 const OPENABLE_EXTENSIONS: &[&str] = &[
-    "pdf", "txt", "eml", "docx", "xlsx", "pptx", "jpg", "jpeg", "png", "gif", "webp",
-    "heic", "tif", "tiff", "bmp", "avif", "ico", "mp3", "m4a", "wav", "flac", "aac", "ogg",
-    "opus", "wma", "mp4", "mov", "avi", "mkv", "webm", "3gp", "m4v",
+    "pdf", "txt", "eml", "docx", "xlsx", "pptx", "jpg", "jpeg", "png", "gif", "webp", "heic",
+    "tif", "tiff", "bmp", "avif", "ico", "mp3", "m4a", "wav", "flac", "aac", "ogg", "opus", "wma",
+    "mp4", "mov", "avi", "mkv", "webm", "3gp", "m4v",
 ];
 
 pub(super) fn can_open_generic_file(path: &Path) -> bool {
@@ -1480,11 +1478,9 @@ mod tests {
             .next_destination("next.txt")
             .expect("the app can create a new copy session");
         let next_session = reopened.session.as_ref().expect("new session");
-        assert!(
-            next.starts_with(
-                &crate::dashboard::lexical_path(next_session).expect("Explorer-compatible path")
-            )
-        );
+        assert!(next.starts_with(
+            &crate::dashboard::lexical_path(next_session).expect("Explorer-compatible path")
+        ));
         assert!(stale_session.exists(), "a locked copy is left for a later cleanup");
 
         drop(locked);
