@@ -210,6 +210,62 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_recent_files_offer_safe_open_save_and_delete_actions() {
+        let (mut app, _) = app(Screen::Dashboard);
+        app.dashboard = DashboardState::Loaded(DashboardData {
+            recent_files: vec![
+                crate::dashboard::DashboardFile {
+                    name: "praia.jpg".to_owned(),
+                    source: "Fotos".to_owned(),
+                    media_type: "photo".to_owned(),
+                    size_bytes: 10,
+                    exists: true,
+                },
+                crate::dashboard::DashboardFile {
+                    name: "notas.txt".to_owned(),
+                    source: "Arquivo".to_owned(),
+                    media_type: "file".to_owned(),
+                    size_bytes: 12,
+                    exists: true,
+                },
+            ],
+            ..DashboardData::default()
+        });
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: praia.jpg");
+        harness.get_by_role_and_label(Role::Button, "Salvar cópia: notas.txt");
+        harness.get_by_role_and_label(Role::Button, "Excluir do cofre: notas.txt");
+        assert!(harness
+            .query_by_label("Abrir no aplicativo padrão: notas.txt")
+            .is_none());
+    }
+
+    #[test]
+    fn gmail_attachments_offer_save_copy_without_revealing_the_source() {
+        let (mut app, _) = app(Screen::Gmail);
+        app.message = Some(GmailMessage {
+            attachments: vec![crate::gmail::GmailAttachment {
+                name: "relatorio.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                size_bytes: 12,
+                file: Some(PathBuf::from(
+                    "C:/synthetic-vault/vault/gmail/attachments/relatorio.txt",
+                )),
+            }],
+            ..GmailMessage::default()
+        });
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Button, "Salvar cópia: relatorio.txt");
+        assert!(harness
+            .query_by_label("Mostrar na pasta: relatorio.txt")
+            .is_none());
+    }
+
+    #[test]
     fn a_file_is_deleted_only_after_being_confirmed_and_by_its_stored_path() {
         let (app, calls) = app(Screen::Gmail);
         let mut harness = harness(app, 1160.0, 760.0);
