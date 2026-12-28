@@ -237,9 +237,11 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: praia.jpg");
         harness.get_by_role_and_label(Role::Button, "Salvar cópia: notas.txt");
         harness.get_by_role_and_label(Role::Button, "Excluir do cofre: notas.txt");
-        assert!(harness
-            .query_by_label("Abrir no aplicativo padrão: notas.txt")
-            .is_none());
+        assert!(
+            harness
+                .query_by_label("Abrir no aplicativo padrão: notas.txt")
+                .is_none()
+        );
     }
 
     #[test]
@@ -260,9 +262,11 @@ mod tests {
         harness.step();
 
         harness.get_by_role_and_label(Role::Button, "Salvar cópia: relatorio.txt");
-        assert!(harness
-            .query_by_label("Mostrar na pasta: relatorio.txt")
-            .is_none());
+        assert!(
+            harness
+                .query_by_label("Mostrar na pasta: relatorio.txt")
+                .is_none()
+        );
     }
 
     #[test]
