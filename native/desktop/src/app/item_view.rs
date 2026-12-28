@@ -235,7 +235,9 @@ mod tests {
         let (finish, wait_to_finish) = std::sync::mpsc::channel();
         let wait_to_finish = std::sync::Mutex::new(wait_to_finish);
         app.actions.removal.runner = Arc::new(move |_, _, _, _| {
-            started.send(()).expect("test is waiting for delete to start");
+            started
+                .send(())
+                .expect("test is waiting for delete to start");
             wait_to_finish
                 .lock()
                 .expect("test wait lock")
