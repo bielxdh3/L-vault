@@ -1370,7 +1370,7 @@ impl DesktopApp {
 
     fn navigate_to(&mut self, screen: Screen) {
         if self.screen != screen {
-            self.actions.removal.dismiss();
+            self.actions.removal.forget_question();
         }
         self.screen = screen;
     }

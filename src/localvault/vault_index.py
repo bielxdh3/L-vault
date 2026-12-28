@@ -189,6 +189,8 @@ def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     removed = 0
     remaining: set[str] = set()
     with db.connect(p.db) as conn:
+        if not _path_is_indexed(conn, value):
+            raise ValueError("Path does not match an exact path recorded in the index.")
         related_paths = {
             str(row["path"])
             for row in conn.execute(
@@ -258,6 +260,17 @@ def delete_local_file_and_index(p: VaultPaths, path: Path) -> int:
     if remaining:
         raise PartialDeleteError(remaining)
     return removed
+
+
+def _path_is_indexed(conn, path: str) -> bool:
+    queries = (
+        "SELECT 1 FROM files WHERE path=? LIMIT 1",
+        "SELECT 1 FROM gmail_messages WHERE eml_path=? LIMIT 1",
+        "SELECT 1 FROM gmail_attachments WHERE path=? LIMIT 1",
+        "SELECT 1 FROM gmail_bodies WHERE body_html_path=? LIMIT 1",
+        "SELECT 1 FROM photo_items WHERE path=? LIMIT 1",
+    )
+    return any(conn.execute(query, (path,)).fetchone() for query in queries)
 
 
 def _path_is_referenced_elsewhere(conn, path: str, deleting_message_path: str) -> bool:
