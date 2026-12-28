@@ -18,13 +18,17 @@ use crate::timeline::{
 use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
 
+mod maintenance_view;
 mod photos_view;
 mod transfer_view;
 
+use maintenance_view::Upkeep;
 use photos_view::Photos;
 use transfer_view::Transfers;
 
 const NAVIGATION_WIDTH: f32 = 224.0;
+// Eleven of these fit the smallest window.
+const NAVIGATION_BUTTON: f32 = 38.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
@@ -136,6 +140,7 @@ pub enum Screen {
     Reports,
     Restore,
     Replica,
+    Maintenance,
     Settings,
 }
 
@@ -204,6 +209,7 @@ pub struct DesktopApp {
     focus_back: bool,
     photos: Photos,
     transfers: Transfers,
+    upkeep: Upkeep,
     // The row to focus when the list is shown again after a message.
     return_focus: Option<i64>,
     // Shows an archived file in the file manager. The tests replace it.
@@ -285,6 +291,7 @@ impl Default for DesktopApp {
             focus_back: false,
             photos: Photos::default(),
             transfers: Transfers::default(),
+            upkeep: Upkeep::default(),
             return_focus: None,
             reveal: show_in_folder,
             reveal_failed: false,
@@ -351,6 +358,7 @@ impl DesktopApp {
             Screen::Reports => self.reports_content(ui),
             Screen::Restore => self.transfer_content(ui, Kind::Restore),
             Screen::Replica => self.transfer_content(ui, Kind::Replica),
+            Screen::Maintenance => self.maintenance_content(ui),
             Screen::Settings => self.settings_content(ui),
         }
     }
@@ -367,7 +375,7 @@ impl DesktopApp {
             Screen::Photos => self.photos_loading(),
             Screen::Settings => self.settings_loading(),
             // These screens show nothing read in the background from the vault.
-            Screen::Restore | Screen::Replica => false,
+            Screen::Restore | Screen::Replica | Screen::Maintenance => false,
             // Following a run reads again behind the list, which stays on screen.
             Screen::Backups | Screen::Reports => self.history_loading(),
         };
@@ -415,7 +423,7 @@ impl DesktopApp {
             Screen::Gmail => self.gmail_failed && self.gmail.is_some(),
             Screen::Photos => self.photos.failed && self.photos.data.is_some(),
             Screen::Settings => self.settings_old && self.settings.is_some(),
-            Screen::Restore | Screen::Replica => false,
+            Screen::Restore | Screen::Replica | Screen::Maintenance => false,
         }
     }
 
@@ -1084,6 +1092,7 @@ impl DesktopApp {
             self.gmail_draft = GmailQuery::default();
             self.gmail_query = GmailQuery::default();
             self.transfers.forget_forms();
+            self.upkeep.forget_question();
             // A refresh of the same vault keeps the last reading until the new one arrives.
             self.settings = None;
             self.settings_old = false;
@@ -1149,6 +1158,7 @@ impl DesktopApp {
     fn poll_reads(&mut self, context: &egui::Context) {
         self.follow_runs(context);
         self.transfers.poll(context);
+        self.upkeep.poll(context);
         if let Some(result) = self.dashboard_read.poll(context) {
             self.dashboard_failed = result.is_err();
             self.dashboard_stamp.finish(result.is_ok());
@@ -1290,7 +1300,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Dashboard").selected(self.screen == Screen::Dashboard),
             )
             .clicked()
@@ -1300,7 +1310,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Saúde").selected(self.screen == Screen::Health),
             )
             .clicked()
@@ -1318,7 +1328,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Backups").selected(self.screen == Screen::Backups),
             )
             .clicked()
@@ -1328,7 +1338,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Gmail").selected(self.screen == Screen::Gmail),
             )
             .clicked()
@@ -1342,7 +1352,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Linha do tempo").selected(self.screen == Screen::Timeline),
             )
             .clicked()
@@ -1357,7 +1367,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Fotos e vídeos").selected(self.screen == Screen::Photos),
             )
             .clicked()
@@ -1371,7 +1381,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Relatórios").selected(self.screen == Screen::Reports),
             )
             .clicked()
@@ -1379,10 +1389,14 @@ impl DesktopApp {
             self.screen = Screen::Reports;
         }
 
-        for (screen, label) in [(Screen::Restore, "Restaurar"), (Screen::Replica, "Réplica")] {
+        for (screen, label) in [
+            (Screen::Restore, "Restaurar"),
+            (Screen::Replica, "Réplica"),
+            (Screen::Maintenance, "Manutenção"),
+        ] {
             if ui
                 .add_sized(
-                    [NAVIGATION_WIDTH - 28.0, 42.0],
+                    [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                     egui::Button::new(label).selected(self.screen == screen),
                 )
                 .clicked()
@@ -1393,7 +1407,7 @@ impl DesktopApp {
 
         if ui
             .add_sized(
-                [NAVIGATION_WIDTH - 28.0, 42.0],
+                [NAVIGATION_WIDTH - 28.0, NAVIGATION_BUTTON],
                 egui::Button::new("Configuração").selected(self.screen == Screen::Settings),
             )
             .clicked()
@@ -2761,8 +2775,8 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Ten navigation buttons and the open action come before the 25 rows.
-        for _ in 0..36 {
+        // Eleven navigation buttons and the open action come before the 25 rows.
+        for _ in 0..37 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2923,8 +2937,8 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Ten navigation buttons, the open action, nine checks, four indicators and one run.
-        for _ in 0..25 {
+        // Eleven navigation buttons, the open action, nine checks, four indicators and one run.
+        for _ in 0..26 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -2948,7 +2962,7 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
         // Past the last run, which the test above reaches, the one indexed origin and the replica.
-        for _ in 0..28 {
+        for _ in 0..29 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3103,7 +3117,7 @@ pub(super) mod tests {
                     health_app(),
                 );
             // To the end of the list, where the replica and what is not evaluated are.
-            for _ in 0..24 {
+            for _ in 0..25 {
                 harness.key_press(egui::Key::Tab);
                 harness.run();
             }
@@ -3813,7 +3827,7 @@ pub(super) mod tests {
         let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
 
         // Navigation, header actions, filters and paging come first.
-        for _ in 0..43 {
+        for _ in 0..44 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             if harness
@@ -4656,8 +4670,8 @@ pub(super) mod tests {
                 history_app(Screen::Reports, 12),
             );
 
-        // Ten navigation buttons, the open action, twelve runs and one error.
-        for _ in 0..24 {
+        // Eleven navigation buttons, the open action, twelve runs and one error.
+        for _ in 0..25 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -4687,8 +4701,8 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
         assert!(harness.query_by_label_contains("causa real").is_none());
 
-        // Ten navigation buttons, the open action, one run, one error and then its details.
-        for _ in 0..14 {
+        // Eleven navigation buttons, the open action, one run, one error and then its details.
+        for _ in 0..15 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -5990,8 +6004,8 @@ pub(super) mod tests {
         let (app, launches, _) = vault_app(Screen::Backups, "keyboard");
         let mut harness = harness_for(app);
 
-        // Ten navigation buttons, refresh, open and then the first routine.
-        for _ in 0..13 {
+        // Eleven navigation buttons, refresh, open and then the first routine.
+        for _ in 0..14 {
             harness.key_press(egui::Key::Tab);
             harness.step();
         }
@@ -6125,7 +6139,7 @@ pub(super) mod tests {
                 settings_app(synthetic_settings()),
             );
 
-        for _ in 0..30 {
+        for _ in 0..31 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             if harness
@@ -6182,7 +6196,7 @@ pub(super) mod tests {
                 },
             );
             let name = format!("health-sources-dark-{width}x{height}.png");
-            render_evidence(app, egui::Theme::Dark, (width, height), 22, &name);
+            render_evidence(app, egui::Theme::Dark, (width, height), 23, &name);
         }
     }
 

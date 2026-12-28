@@ -130,11 +130,15 @@ pub fn command_for(program: &Path, root: &Path, choice: BackupChoice) -> Command
 }
 
 fn plain_command(program: &Path, root: &Path, name: &str) -> Command {
+    let mut command = base_command(program, root, name);
+    command.arg("--root").arg(root);
+    command
+}
+
+fn base_command(program: &Path, root: &Path, name: &str) -> Command {
     let mut command = Command::new(program);
     command
         .arg(name)
-        .arg("--root")
-        .arg(root)
         .current_dir(root)
         // Redirected output would otherwise use the legacy code page and fail on accents.
         .env("PYTHONIOENCODING", "utf-8")
@@ -174,7 +178,18 @@ pub(crate) fn launch_command(
     name: &str,
     options: &[OsString],
 ) -> io::Result<(Receiver<Option<i32>>, PathBuf)> {
-    start(program, root, name, options, spawn_monitor)
+    let vault = plain_command(program, root, name);
+    start(vault, root, name, options, spawn_monitor)
+}
+
+/// As `launch_command`, for the few commands that take no `--root`.
+pub(crate) fn launch_rootless(
+    program: &Path,
+    root: &Path,
+    name: &str,
+) -> io::Result<(Receiver<Option<i32>>, PathBuf)> {
+    let command = base_command(program, root, name);
+    start(command, root, name, &[], spawn_monitor)
 }
 
 fn launch_with(
@@ -183,11 +198,12 @@ fn launch_with(
     choice: BackupChoice,
     start_monitor: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
 ) -> io::Result<Receiver<Option<i32>>> {
-    start(program, root, choice.command(), &[], start_monitor).map(|(done, _)| done)
+    let command = command_for(program, root, choice);
+    start(command, root, choice.command(), &[], start_monitor).map(|(done, _)| done)
 }
 
 fn start(
-    program: &Path,
+    mut command: Command,
     root: &Path,
     name: &str,
     options: &[OsString],
@@ -223,7 +239,7 @@ fn start(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
     let (path, log) = create_log(&logs, &format!("manual_{stamp}_{name}"))?;
-    let child = plain_command(program, root, name)
+    let child = command
         .args(options)
         .stdout(log.try_clone()?)
         .stderr(log)

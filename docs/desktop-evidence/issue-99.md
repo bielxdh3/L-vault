@@ -29,6 +29,7 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - Configuração is read-only. Each value is a focusable row carrying its name, value and note; long values can be opened and copied; Tab reaches the last row at 900×620. It reads only `config/config.yaml` and whether `config/auth.json` holds a password record, never through a link, and does not look up network or relative source paths. Its 1280×800 render is in the CI artifact and is not committed.
 - Saúde also totals the indexed files by their recorded origin.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
+- Manutenção lists the command-line routines for integrity, source intake, Gmail upkeep, media indexing and scheduled tasks. Each one asks for confirmation (focus starts on Cancelar), then shows the exit status and the last lines of its log. Installing scheduled tasks needs the app to be run as administrator. The tests replace the command line; no real routine or task registration runs. Its renders are in the CI artifact and are not committed.
 
 ## Validation limits
 

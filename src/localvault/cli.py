@@ -102,6 +102,10 @@ def root_option() -> Path:
     return typer.Option(DEFAULT_ROOT, "--root", help="LocalVault root folder.")
 
 
+def yes_option() -> bool:
+    return typer.Option(False, "--yes", help="Do not ask for confirmation in the script.")
+
+
 def dry_option() -> bool:
     return typer.Option(False, "--dry-run", help="Preview work without copying or indexing data.")
 
@@ -1263,15 +1267,17 @@ def schedule(root: Path = root_option()):
 
 
 @app.command("schedule-install")
-def schedule_install(root: Path = root_option()):
-    result = run_powershell_script(generate_schedule_files(prepare(root)).install)
+def schedule_install(root: Path = root_option(), yes: bool = yes_option()):
+    script = generate_schedule_files(prepare(root)).install
+    result = run_powershell_script(script, *(["-Yes"] if yes else []))
     if result.returncode:
         raise typer.Exit(result.returncode)
 
 
 @app.command("schedule-remove")
-def schedule_remove(root: Path = root_option()):
-    result = run_powershell_script(generate_schedule_files(prepare(root)).remove)
+def schedule_remove(root: Path = root_option(), yes: bool = yes_option()):
+    script = generate_schedule_files(prepare(root)).remove
+    result = run_powershell_script(script, *(["-Yes"] if yes else []))
     if result.returncode:
         raise typer.Exit(result.returncode)
 
