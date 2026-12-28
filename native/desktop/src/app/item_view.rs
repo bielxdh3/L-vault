@@ -128,6 +128,10 @@ impl ItemActions {
         self.open.cancel();
     }
 
+    pub(super) fn dismiss_open_copy_confirmation(&mut self) {
+        self.open.dismiss_confirmation();
+    }
+
     pub(super) fn show_save_status(&mut self, ui: &mut egui::Ui) {
         self.save.show(ui);
     }
@@ -179,11 +183,14 @@ impl OpenCopy {
                     request.file_name
                 ));
                 ui.horizontal(|ui| {
-                    cancel = ui.button("Cancelar abertura").clicked();
-                    let button = ui.button("Continuar e abrir");
+                    let cancel_button = ui.button("Cancelar abertura");
                     if self.confirmation_focus {
-                        button.request_focus();
+                        cancel_button.request_focus();
+                        cancel_button.scroll_to_me(None);
                     }
+                    cancel = cancel_button.clicked()
+                        || ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    let button = ui.button("Continuar e abrir");
                     confirm = button.clicked();
                 });
             });
@@ -194,12 +201,11 @@ impl OpenCopy {
             announced(ui, notice);
         }
 
-        if confirm {
-            return self.confirmation.take();
-        }
         if cancel {
-            self.confirmation = None;
+            self.dismiss_confirmation();
             self.notice = Some("Abertura cancelada.".to_owned());
+        } else if confirm {
+            return self.confirmation.take();
         }
         None
     }
@@ -261,11 +267,15 @@ impl OpenCopy {
     }
 
     fn cancel(&mut self) {
-        self.confirmation = None;
-        self.confirmation_focus = false;
+        self.dismiss_confirmation();
         self.receiver = None;
         self.ready = None;
         self.notice = None;
+    }
+
+    fn dismiss_confirmation(&mut self) {
+        self.confirmation = None;
+        self.confirmation_focus = false;
     }
 }
 
@@ -1206,7 +1216,7 @@ mod tests {
             .expect("create synthetic attachment folder");
         std::fs::write(&source, b"conteudo de anexo").expect("write synthetic attachment");
         let source = std::fs::canonicalize(source).expect("resolve synthetic attachment");
-        let mut copies = TemporaryCopies::initialize_at(&root.0)
+        let copies = TemporaryCopies::initialize_at(&root.0)
             .expect("initialize the private app-data folder");
         let session = copies.session.clone().expect("temporary session");
         let expected_session =
@@ -1273,6 +1283,127 @@ mod tests {
             std::fs::read(&source).expect("read unchanged source attachment"),
             b"conteudo de anexo"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enter_on_open_copy_confirmation_cancels_before_creating_plaintext() {
+        let root = CopyRoot::new();
+        let source = root.0.join("vault/gmail/mensagem.txt");
+        std::fs::create_dir_all(source.parent().expect("source parent"))
+            .expect("create synthetic message folder");
+        std::fs::write(&source, b"conteudo sintetico").expect("write synthetic message");
+        let source = std::fs::canonicalize(source).expect("resolve synthetic message");
+        let copies = TemporaryCopies::initialize_at(&root.0)
+            .expect("initialize the private app-data folder");
+        let session = copies.session.clone().expect("temporary session");
+        let (mut app, _) = app(Screen::Gmail);
+        app.dashboard_root = Some(root.0.clone());
+        app.temporary_copies = copies;
+        app.photos.open = capture_media_open;
+        app.message = Some(GmailMessage {
+            file: Some(source),
+            ..GmailMessage::default()
+        });
+        OPENED_MEDIA.with(|opened| opened.borrow_mut().clear());
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.run_steps(3);
+
+        harness
+            .get_by_role_and_label(
+                Role::Button,
+                "Abrir no aplicativo padrão: arquivo do e-mail",
+            )
+            .focus();
+        harness.step();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        harness.get_by_role_and_label(Role::Heading, "Abrir uma cópia sem criptografia?");
+        let cancel_focused = harness
+            .get_by_role_and_label(Role::Button, "Cancelar abertura")
+            .is_focused();
+        harness.key_press(egui::Key::Enter);
+        for _ in 0..200 {
+            harness.step();
+            if harness.state().actions.open.receiver.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert!(
+            cancel_focused,
+            "Enter must focus the safe cancel action first"
+        );
+        assert_eq!(
+            harness.state().actions.open.notice.as_deref(),
+            Some("Abertura cancelada.")
+        );
+        assert!(
+            std::fs::read_dir(&session)
+                .expect("read temporary session")
+                .next()
+                .is_none(),
+            "Enter must not create a plaintext copy"
+        );
+        assert!(OPENED_MEDIA.with(|opened| opened.borrow().is_empty()));
+    }
+
+    #[test]
+    fn escape_cancels_a_pending_open_copy_confirmation() {
+        let (app, _) = app(Screen::Gmail);
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.run_steps(3);
+
+        harness
+            .get_by_role_and_label(
+                Role::Button,
+                "Abrir no aplicativo padrão: arquivo do e-mail",
+            )
+            .click();
+        harness.run_steps(3);
+        harness.get_by_role_and_label(Role::Heading, "Abrir uma cópia sem criptografia?");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+
+        assert!(
+            harness
+                .query_by_label("Abrir uma cópia sem criptografia?")
+                .is_none()
+        );
+        assert_eq!(
+            harness.state().actions.open.notice.as_deref(),
+            Some("Abertura cancelada.")
+        );
+    }
+
+    #[test]
+    fn navigating_away_dismisses_a_pending_open_copy_confirmation() {
+        let (app, _) = app(Screen::Gmail);
+        let mut harness = harness(app, 1160.0, 760.0);
+        harness.run_steps(3);
+
+        harness
+            .get_by_role_and_label(
+                Role::Button,
+                "Abrir no aplicativo padrão: arquivo do e-mail",
+            )
+            .click();
+        harness.run_steps(3);
+        assert!(!harness.state().actions.save_copy_enabled());
+
+        harness
+            .get_by_role_and_label(Role::Button, "Dashboard")
+            .click();
+        harness.run_steps(3);
+
+        assert_eq!(harness.state().screen, Screen::Dashboard);
+        assert!(
+            harness
+                .query_by_label("Abrir uma cópia sem criptografia?")
+                .is_none()
+        );
+        assert!(harness.state().actions.save_copy_enabled());
     }
 
     #[test]
@@ -1460,7 +1591,14 @@ mod tests {
         let root = CopyRoot::new();
         let mut copies = TemporaryCopies::initialize_at(&root.0)
             .expect("initialize the private app-data folder");
-        let stale_session = copies.session.clone().expect("active session");
+        let active_session = copies.session.take().expect("active session");
+        let stale_session = copies.root.as_ref().expect("private root").join(format!(
+            "open-session-{}-0",
+            std::process::id().wrapping_add(1)
+        ));
+        std::fs::rename(&active_session, &stale_session)
+            .expect("simulate a session from a previous app process");
+        copies.session = Some(stale_session.clone());
         let stale_file = stale_session.join("open-0-relatorio.txt");
         std::fs::write(&stale_file, b"plaintext copy").expect("write temporary copy");
         let locked = std::fs::OpenOptions::new()

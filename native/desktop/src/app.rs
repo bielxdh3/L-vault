@@ -1476,6 +1476,7 @@ impl DesktopApp {
     fn navigate_to(&mut self, screen: Screen) {
         if self.screen != screen {
             self.actions.removal.forget_question();
+            self.actions.dismiss_open_copy_confirmation();
             self.actions.dismiss_notices();
         }
         self.screen = screen;
