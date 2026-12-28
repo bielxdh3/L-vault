@@ -1320,7 +1320,15 @@ mod tests {
         }
         assert_eq!(app.actions.save.result.as_deref(), Some(status.as_str()));
 
+        let rendered_status = app
+            .actions
+            .save
+            .result
+            .take()
+            .expect("copy completion notice");
         let mut harness = harness(app, 1160.0, 760.0);
+        harness.state_mut().actions.action_notice(rendered_status);
+        harness.step();
         harness.get_by_role_and_label(Role::Status, &status);
         assert_eq!(
             std::fs::read(&destination).expect("read saved copy"),
