@@ -215,6 +215,8 @@ pub struct DesktopApp {
     actions: ItemActions,
     // The row to focus when the list is shown again after a message.
     return_focus: Option<i64>,
+    // Shows a photo or video in the file manager.
+    reveal: fn(&Path) -> std::io::Result<()>,
     launcher: Launcher,
     // Where the command line is. The tests replace it.
     program: fn() -> Option<PathBuf>,
@@ -299,6 +301,7 @@ impl Default for DesktopApp {
             upkeep: Upkeep::default(),
             actions: ItemActions::default(),
             return_focus: None,
+            reveal: show_in_folder,
             launcher: Arc::new(launch),
             program: installed_program,
             request: None,
