@@ -368,16 +368,53 @@ mod tests {
 
     #[test]
     fn the_maintenance_screen_has_a_1280_pixel_render() {
-        for (theme, name, ask) in [
-            (egui::Theme::Dark, "maintenance-dark", false),
-            (egui::Theme::Light, "maintenance-confirm-light", true),
-        ] {
+        const ASK: &str = "Testar recuperação do cofre";
+        let states: [(egui::Theme, &str, &[&str]); 4] = [
+            (egui::Theme::Dark, "maintenance-dark", &[]),
+            (egui::Theme::Light, "maintenance-confirm-light", &[ASK]),
+            (
+                egui::Theme::Light,
+                "maintenance-running-light",
+                &[ASK, "Executar"],
+            ),
+            (
+                egui::Theme::Dark,
+                "maintenance-result-dark",
+                &[ASK, "Executar"],
+            ),
+        ];
+        for (theme, name, presses) in states {
             for (width, height) in [(1280, 800), (900, 620)] {
-                let (app, _) = app();
+                let (mut app, _) = app();
+                // A running routine answers only when `finish` is dropped.
+                let (finish, wait) = std::sync::mpsc::channel::<()>();
+                let wait = Mutex::new(wait);
+                let running = name.contains("running");
+                app.upkeep.runner = Arc::new(move |_, _, _| {
+                    if running {
+                        let _ = wait.lock().expect("wait").recv();
+                    }
+                    Ok(Outcome {
+                        code: Some(1),
+                        output: "linha sintética longa da resposta da rotina ".repeat(12),
+                        log: PathBuf::from("synthetic.log"),
+                    })
+                });
                 let mut harness = harness(app, width as f32, height as f32, theme);
                 harness.step();
-                if ask {
-                    press(&mut harness, "Testar recuperação do cofre");
+                for button in presses {
+                    press(&mut harness, button);
+                }
+                let status = match name {
+                    "maintenance-running-light" => {
+                        Some("Executando… Fechar a janela não interrompe.")
+                    }
+                    "maintenance-result-dark" => Some("Resultado: terminou com erro (código 1)."),
+                    _ => None,
+                };
+                if let Some(status) = status {
+                    let shown = harness.get_by_role_and_label(Role::Status, status);
+                    assert!(shown.rect().right() <= width as f32);
                 }
                 // Every area stays reachable in the smallest window.
                 let last = harness.get_by_role_and_label(Role::Button, "Configuração");
@@ -390,6 +427,7 @@ mod tests {
                 {
                     image.save(path).expect("save desktop screenshot evidence");
                 }
+                drop(finish);
             }
         }
     }
