@@ -1052,12 +1052,16 @@ mod tests {
         let seen = calls.clone();
         let (started, started_receiver) = mpsc::channel();
         let (release, release_receiver) = mpsc::channel();
+        let release_receiver = Arc::new(Mutex::new(release_receiver));
         app.data_clone.runner = Arc::new(move |_, _, operation, _| {
             seen.lock().expect("calls").push(operation);
             match operation {
                 Operation::Start => {
                     let _ = started.send(());
-                    let _ = release_receiver.recv_timeout(Duration::from_secs(2));
+                    let _ = release_receiver
+                        .lock()
+                        .expect("release receiver")
+                        .recv_timeout(Duration::from_secs(2));
                     Ok(Answer::Status(status("starting", "PRECHECK")))
                 }
                 Operation::Status => Ok(Answer::Status(status("starting", "PRECHECK"))),
