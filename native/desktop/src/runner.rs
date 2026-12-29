@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -197,6 +197,34 @@ pub(crate) fn run_capture(
     }
     let mut command = plain_command(program, root, name);
     command.args(options).output()
+}
+
+/// Sends a short private request through standard input and captures only the command response.
+pub(crate) fn run_capture_stdin(
+    program: &Path,
+    root: &Path,
+    name: &str,
+    options: &[OsString],
+    input: &[u8],
+) -> io::Result<Output> {
+    let mut command = plain_command(program, root, name);
+    command
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::BrokenPipe, "stdin was not available")
+    })?;
+    if let Err(error) = stdin.write_all(input) {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    drop(stdin);
+    child.wait_with_output()
 }
 
 /// As `launch_command`, for the few commands that take no `--root`.

@@ -20,7 +20,14 @@ from rich.table import Table
 
 from . import __version__, db
 from .backup_manifest import verify_manifest
-from .config import DEFAULT_ROOT, ensure_config, ensure_directories, load_config, paths
+from .config import (
+    DEFAULT_ROOT,
+    ensure_config,
+    ensure_directories,
+    load_config,
+    paths,
+    write_desktop_settings,
+)
 from .auth import auth_path, load_auth, set_password
 from .auto_takeout import auto_takeout as run_auto_takeout
 from .dedupe import build_duplicate_report
@@ -520,6 +527,21 @@ def write_gmail_oauth(
     atomic_write_text(cfg_path, cfg_text, encoding="utf-8")
     console.print(f"[green]OAuth file written:[/] {target}")
     console.print("Next: python -m localvault backup-gmail-api --root E:\\LocalVault --max-messages 1")
+
+
+@app.command("settings-write")
+def settings_write(root: Path = root_option()):
+    """Write the desktop's allowlisted configuration updates from one JSON object on stdin."""
+    try:
+        raw = sys.stdin.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("Desktop settings input is too large.")
+        write_desktop_settings(root, json.loads(raw))
+    except (json.JSONDecodeError, OSError, ValueError) as exc:
+        raise typer.BadParameter(
+            "Desktop settings were not saved; review the values and retry."
+        ) from exc
+    console.print("[green]Desktop settings saved.[/]")
 
 
 @app.command("sources-status")
@@ -1345,10 +1367,22 @@ def validate_viewer_exposure(host: str, allow_lan: bool, authentication_configur
 
 
 @app.command("auth-set-password")
-def auth_set_password(root: Path = root_option()):
+def auth_set_password(
+    root: Path = root_option(),
+    password_stdin: bool = typer.Option(
+        False, "--password-stdin", help="Read one hidden password line from stdin."
+    ),
+):
     """Set or rotate the single-user viewer password."""
+    target = auth_path(root)
+    if target.parent.is_symlink() or target.is_symlink() or (target.exists() and not target.is_file()):
+        raise typer.BadParameter("The password file path is not a regular file location.")
     p = ensure_directories(root)
-    password = typer.prompt("Viewer password", hide_input=True, confirmation_prompt=True)
+    if target.parent.is_symlink() or target.is_symlink():
+        raise typer.BadParameter("The password file path changed; no password was written.")
+    password = sys.stdin.readline().rstrip("\r\n") if password_stdin else typer.prompt(
+        "Viewer password", hide_input=True, confirmation_prompt=True
+    )
     if not password:
         raise typer.BadParameter("Password cannot be empty.")
     set_password(p.root, password)

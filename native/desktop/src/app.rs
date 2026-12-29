@@ -22,12 +22,14 @@ mod clone_view;
 mod item_view;
 mod maintenance_view;
 mod photos_view;
+mod settings_view;
 mod transfer_view;
 
 use clone_view::DataCloneView;
 use item_view::{ItemActions, TemporaryCopies};
 use maintenance_view::Upkeep;
 use photos_view::Photos;
+use settings_view::SettingsView;
 use transfer_view::Transfers;
 
 const NAVIGATION_WIDTH: f32 = 224.0;
@@ -173,6 +175,7 @@ pub struct DesktopApp {
     // `None` with no read pending means the vault folder could not be read.
     settings: Option<SettingsData>,
     settings_read: Reader<SettingsData>,
+    settings_editor: SettingsView,
     // The last read failed, so reading again must not bring the loading card back.
     history_failed: bool,
     health_failed: bool,
@@ -275,6 +278,7 @@ impl Default for DesktopApp {
             history_read: Reader::new("lvault-history-read"),
             settings: None,
             settings_read: Reader::new("lvault-settings-read"),
+            settings_editor: SettingsView::default(),
             history_failed: false,
             health_failed: false,
             dashboard_failed: false,
@@ -505,25 +509,18 @@ impl DesktopApp {
         self.header(
             ui,
             "Configuração",
-            "Somente leitura. Alterações continuam sendo feitas pela linha de comando.",
+            "Edite fontes, caminhos, credenciais e preferências do cofre.",
         );
         if self.settings_loading() {
             loading_card(ui);
             return;
         }
-        match &self.settings {
-            Some(settings) => render_settings(ui, settings),
-            None if self.dashboard_root.is_none() => message_card(
-                ui,
-                "Nenhum cofre aberto",
-                "Abra um cofre para ver a configuração.",
-            ),
-            None => message_card(
-                ui,
-                "Configuração indisponível",
-                "Não foi possível ler a pasta do cofre.",
-            ),
-        }
+        self.settings_editor.show(
+            ui,
+            self.dashboard_root.as_deref(),
+            self.settings.as_ref(),
+            self.program,
+        );
     }
 
     fn settings_loading(&self) -> bool {
@@ -1210,6 +1207,7 @@ impl DesktopApp {
         self.dashboard_read = Reader::new(self.dashboard_read.name);
         self.health_read = Reader::new(self.health_read.name);
         self.settings_read = Reader::new(self.settings_read.name);
+        self.settings_editor.forget();
         self.history_read = Reader::new(self.history_read.name);
         self.timeline_read = Reader::new(self.timeline_read.name);
         self.gmail_read = Reader::new(self.gmail_read.name);
@@ -1336,6 +1334,12 @@ impl DesktopApp {
         self.transfers.poll(context);
         self.data_clone.poll(context);
         self.upkeep.poll(context);
+        if self.settings_editor.poll(context)
+            && let Some(root) = self.dashboard_root.clone()
+        {
+            let read = self.settings_stamp.before(&self.watch, &root, read_settings);
+            self.settings_read.start(read);
+        }
         // A deleted file must leave every list, also where no watcher sees the index change.
         if let Some((vault, deleted_path)) = self.actions.poll(context) {
             self.reload_after_delete(&vault, &deleted_path);
@@ -2076,6 +2080,20 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
         lan,
         "",
     );
+    setting_row(
+        ui,
+        "certificado TLS",
+        "Certificado TLS",
+        &config.tls_certfile,
+        "O arquivo não é lido nesta tela.",
+    );
+    setting_row(
+        ui,
+        "chave TLS",
+        "Chave TLS",
+        &config.tls_keyfile,
+        "O arquivo não é lido nesta tela.",
+    );
 
     ui.add_space(20.0);
     heading(ui, "Gmail");
@@ -2092,10 +2110,36 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
         gmail,
         "Autorização, credencial e token permanecem manuais e não são lidos.",
     );
+    setting_row(
+        ui,
+        "credenciais Gmail",
+        "Arquivo de credenciais Gmail",
+        &config.gmail_credentials_file,
+        "O conteúdo do arquivo não é lido nesta tela.",
+    );
+    setting_row(
+        ui,
+        "token Gmail",
+        "Arquivo de token Gmail",
+        &config.gmail_token_file,
+        "O conteúdo do arquivo não é lido nesta tela.",
+    );
 
     ui.add_space(20.0);
     heading(ui, "Fontes do Takeout");
     ui.add_space(8.0);
+    let source_sync = if config.source_sync_enabled {
+        "Habilitada"
+    } else {
+        "Desabilitada"
+    };
+    setting_row(
+        ui,
+        "sincronização automática do Takeout",
+        "Sincronização automática",
+        source_sync,
+        "",
+    );
     if config.sources.is_empty() {
         ui.label("Nenhuma fonte configurada.");
     }
@@ -2114,11 +2158,16 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     heading(ui, "Agendamento configurado");
     ui.add_space(8.0);
     ui.label("Esta tela não consulta nem instala tarefas do Windows.");
-    if config.tasks.is_empty() {
+    let enabled_tasks = config.tasks.iter().filter(|task| task.enabled);
+    if !config.tasks.iter().any(|task| task.enabled) {
         ui.label("Nenhuma tarefa habilitada na configuração.");
     }
-    for (index, task) in config.tasks.iter().enumerate() {
-        let when = format!("{} às {}", task.frequency, task.time);
+    for (index, task) in enabled_tasks.enumerate() {
+        let when = if task.frequency == "weekly" && !task.days.is_empty() {
+            format!("{} às {} ({})", task.frequency, task.time, task.days.join(", "))
+        } else {
+            format!("{} às {}", task.frequency, task.time)
+        };
         setting_row(ui, &format!("tarefa {}", index + 1), &task.name, &when, "");
     }
     if config.more_tasks > 0 {
@@ -6325,14 +6374,23 @@ pub(super) mod tests {
                 port: 8787,
                 tls_enabled: false,
                 allow_lan: false,
+                tls_certfile: String::new(),
+                tls_keyfile: String::new(),
                 gmail_api_enabled: true,
+                gmail_credentials_file:
+                    "C:/synthetic-vault/config/google_oauth_client_secret.json".to_owned(),
+                gmail_token_file: "C:/synthetic-vault/config/gmail_token.json".to_owned(),
+                source_sync_enabled: true,
                 sources: vec![folder("C:/synthetic/Downloads", FolderState::Found)],
                 more_sources: 0,
                 more_tasks: 0,
                 tasks: vec![crate::settings::Task {
+                    key: "daily_backup".to_owned(),
+                    enabled: true,
                     name: "Daily Backup".to_owned(),
                     frequency: "daily".to_owned(),
                     time: "02:00".to_owned(),
+                    days: Vec::new(),
                 }],
             }),
             inbox: folder(
@@ -6373,9 +6431,9 @@ pub(super) mod tests {
     fn settings_editor_exposes_named_configuration_and_password_fields() {
         let mut harness = harness_for(settings_app(synthetic_settings()));
 
-        press(&mut harness, "Editar configuraÃ§Ã£o");
+        press(&mut harness, "Editar configuração");
         for label in [
-            "EndereÃ§o do painel",
+            "Endereço do painel",
             "Porta",
             "Arquivo de credenciais Gmail",
             "Arquivo de token Gmail",
@@ -6445,7 +6503,7 @@ pub(super) mod tests {
                 settings_app(synthetic_settings()),
             );
 
-        for _ in 0..31 {
+        for _ in 0..64 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             if harness
@@ -6485,6 +6543,30 @@ pub(super) mod tests {
                 let app = settings_app(synthetic_settings());
                 let name = format!("settings-{shade}-{width}x{height}.png");
                 render_evidence(app, theme, (width, height), 0, &name);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_editor_has_dark_and_light_renders_at_both_supported_sizes() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(f32::from(width), f32::from(height)))
+                    .with_theme(theme)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        settings_app(synthetic_settings()),
+                    );
+                press(&mut harness, "Editar configuração");
+                let image = harness.render().expect("render settings editor");
+                assert_eq!(image.dimensions(), (width.into(), height.into()));
+                let name = format!("settings-editor-{shade}-{width}x{height}.png");
+                if let Some(path) = evidence_path(&name) {
+                    image.save(path).expect("save settings editor screenshot evidence");
+                }
             }
         }
     }

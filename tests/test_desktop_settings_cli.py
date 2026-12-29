@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import yaml
 from typer.testing import CliRunner
 
 from localvault.auth import load_auth, verify_password
@@ -108,6 +109,9 @@ def test_desktop_settings_update_only_changes_supported_values(tmp_path: Path):
     assert task["command"] == "daily-backup"
     assert task["days"] == []
     assert config["custom"]["retain"] == "this value"
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert "weekly_takeout" in saved["automation"]["tasks"]
+    assert saved["automation"]["tasks"]["weekly_takeout"]["command"] == "auto-takeout"
 
 
 def test_desktop_settings_reject_invalid_or_secret_fields_without_writing(tmp_path: Path):
