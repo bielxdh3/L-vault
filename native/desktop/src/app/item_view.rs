@@ -1990,4 +1990,114 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dashboard_delete_confirmation_has_a_1280_pixel_render() {
+        for (width, height) in [(1280, 800), (900, 620)] {
+            let (mut app, calls) = app(Screen::Dashboard);
+            let stored = "C:/synthetic-vault/vault/manual/relatorio.txt";
+            app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
+            app.dashboard = DashboardState::Loaded(DashboardData {
+                recent_files: vec![crate::dashboard::DashboardFile {
+                    name: "relatorio.txt".to_owned(),
+                    stored_path: stored.to_owned(),
+                    file: PathBuf::from(stored),
+                    source: "Arquivo".to_owned(),
+                    media_type: "file".to_owned(),
+                    size_bytes: 12,
+                    exists: true,
+                }],
+                ..DashboardData::default()
+            });
+            let mut harness = harness(app, width as f32, height as f32);
+            harness.step();
+
+            press(&mut harness, "Excluir do cofre: relatorio.txt");
+
+            assert!(harness.state().dashboard_root.is_some());
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Cancelar")
+                    .is_focused()
+            );
+            harness.get_by_label(
+                "Apaga o arquivo selecionado e o retira do índice. Para um e-mail, também apaga o texto, o HTML e os anexos não compartilhados. Arquivos compartilhados permanecem. Não há como desfazer.",
+            );
+            assert!(calls.lock().expect("calls").is_empty());
+
+            let image = harness
+                .render()
+                .expect("render Dashboard delete confirmation");
+            assert_eq!(image.dimensions(), (width, height));
+            if let Some(path) = evidence_path(&format!(
+                "dashboard-delete-confirm-dark-{width}x{height}.png"
+            )) {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_open_warning_has_a_1280_pixel_render() {
+        for (width, height) in [(1280, 800), (900, 620)] {
+            let root = CopyRoot::new();
+            let source = root.0.join("vault/manual/relatorio.txt");
+            std::fs::create_dir_all(source.parent().expect("fixture parent"))
+                .expect("create fixture vault folder");
+            std::fs::write(&source, b"conteudo sintetico").expect("write fixture vault file");
+            let source = std::fs::canonicalize(source).expect("resolve fixture file");
+            let copies = TemporaryCopies::initialize_at(&root.0)
+                .expect("initialize private fixture app folder");
+            let session = copies.session.clone().expect("temporary session");
+            OPENED_MEDIA.with(|opened| opened.borrow_mut().clear());
+
+            let (mut app, _) = app(Screen::Dashboard);
+            app.dashboard_root = Some(root.0.clone());
+            app.temporary_copies = copies;
+            app.photos.open = capture_media_open;
+            app.dashboard = DashboardState::Loaded(DashboardData {
+                recent_files: vec![crate::dashboard::DashboardFile {
+                    name: "relatorio.txt".to_owned(),
+                    stored_path: source.to_string_lossy().into_owned(),
+                    file: source,
+                    source: "Arquivo".to_owned(),
+                    media_type: "file".to_owned(),
+                    size_bytes: 18,
+                    exists: true,
+                }],
+                ..DashboardData::default()
+            });
+            let mut harness = harness(app, width as f32, height as f32);
+            harness.step();
+
+            harness
+                .get_by_role_and_label(Role::Button, "Abrir no aplicativo padrão: relatorio.txt")
+                .click();
+            harness.run_steps(3);
+
+            assert!(harness.state().dashboard_root.is_some());
+            harness.get_by_role_and_label(Role::Heading, "Abrir uma cópia sem criptografia?");
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Cancelar abertura")
+                    .is_focused()
+            );
+            harness.get_by_role_and_label(Role::Button, "Continuar e abrir");
+            assert!(OPENED_MEDIA.with(|opened| opened.borrow().is_empty()));
+            assert!(
+                std::fs::read_dir(&session)
+                    .expect("read empty temporary session")
+                    .next()
+                    .is_none()
+            );
+
+            let image = harness.render().expect("render Dashboard open warning");
+            assert_eq!(image.dimensions(), (width, height));
+            if let Some(path) =
+                evidence_path(&format!("dashboard-open-warning-dark-{width}x{height}.png"))
+            {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
+    }
 }
