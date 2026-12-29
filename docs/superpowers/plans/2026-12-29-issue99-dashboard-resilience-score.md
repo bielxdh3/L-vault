@@ -60,7 +60,7 @@
 - [x] Add a compiling default parser stub so hosted CI reports behavior assertion failures rather than compile errors.
 - [x] Push the parser test-first checkpoint; run 578 Rust desktop tests reported 217 passed and exactly the 3 new parser tests failed against the default result.
 - [x] Implement bounded JSON parsing and preserve score/evidence values without interpreting paths or secrets.
-- [ ] Push the parser checkpoint and confirm the Rust contract tests pass.
+- [x] Push the parser checkpoint and confirm the Rust contract tests pass: CI run 581 passed the desktop tests and all other required jobs; CodeQL run 590 passed.
 
 ### Task 3: Render the Dashboard score and evidence
 
@@ -73,8 +73,8 @@
 - Consumes `ResilienceData` from the off-thread CLI reader.
 - Renders an expandable, keyboard-reachable advisory section with score, components, copy evidence, configuration errors, and deductions.
 
-- [ ] Add `dashboard_resilience_exposes_score_topology_errors_and_deductions` for the score, component totals, empty topology, configuration errors, and deduction text.
-- [ ] Add `dashboard_resilience_has_a_1280_pixel_render`, included by the current CI screenshot filter, for 1280x800 and 900x620.
+- [x] Add `dashboard_resilience_exposes_score_topology_errors_and_deductions` for the score, component totals, empty topology, configuration errors, and deduction text.
+- [x] Add `dashboard_resilience_has_a_1280_pixel_render`, included by the current CI screenshot filter, for 1280x800 and 900x620.
 - [ ] Confirm the UI tests fail in hosted CI before implementation.
 - [ ] Implement the compact Portuguese presentation using existing focusable controls and no new visual style.
 - [ ] Push and confirm the full required CI and CodeQL checks pass on the candidate HEAD.

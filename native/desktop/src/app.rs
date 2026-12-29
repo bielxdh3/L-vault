@@ -22,6 +22,7 @@ mod clone_view;
 mod item_view;
 mod maintenance_view;
 mod photos_view;
+mod resilience_view;
 mod settings_view;
 mod transfer_view;
 
@@ -29,6 +30,7 @@ use clone_view::DataCloneView;
 use item_view::{ItemActions, TemporaryCopies};
 use maintenance_view::Upkeep;
 use photos_view::Photos;
+use resilience_view::ResilienceView;
 use settings_view::SettingsView;
 use transfer_view::Transfers;
 
@@ -155,6 +157,7 @@ pub struct DesktopApp {
     screen: Screen,
     dashboard_root: Option<PathBuf>,
     dashboard: DashboardState,
+    resilience: ResilienceView,
     // `None` with no health read pending means the health data could not be read.
     health: Option<HealthData>,
     // Each read publishes on its own, so a slow one does not hold the other screen back.
@@ -266,6 +269,7 @@ impl Default for DesktopApp {
             screen: Screen::Dashboard,
             dashboard_root: None,
             dashboard: DashboardState::NotLoaded,
+            resilience: ResilienceView::default(),
             health: None,
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
@@ -828,7 +832,13 @@ impl DesktopApp {
                 None
             }
             DashboardState::Loaded(data) => {
-                render_dashboard_data(ui, data, has_vault, item_actions_enabled)
+                render_dashboard_data(
+                    ui,
+                    data,
+                    has_vault,
+                    item_actions_enabled,
+                    &mut self.resilience,
+                )
             }
         };
         match action {
@@ -1692,6 +1702,7 @@ fn render_dashboard_data(
     data: &DashboardData,
     actions_visible: bool,
     item_actions_enabled: bool,
+    resilience: &mut ResilienceView,
 ) -> Option<DashboardAction> {
     heading(ui, "Indicadores do cofre");
     ui.add_space(12.0);
@@ -1718,6 +1729,7 @@ fn render_dashboard_data(
         ui.add_space(8.0);
     }
 
+    resilience.show(ui);
     ui.add_space(24.0);
     heading(ui, "Arquivos recentes");
     ui.add_space(8.0);
@@ -2918,6 +2930,11 @@ pub(super) mod tests {
         harness.get_by_role_and_label(Role::Label, "synthetic-report.txt");
         harness.get_by_role_and_label(Role::Label, "1.00 GiB");
         harness.get_by_role_and_label(Role::Label, "1.50 MiB");
+        assert!(
+            harness
+                .query_by_label("Resumo local do cofre e das atividades recentes.")
+                .is_none()
+        );
     }
 
     #[test]
@@ -3187,6 +3204,38 @@ pub(super) mod tests {
 
         if let Some(path) = evidence_path("dashboard-dark-1280x800.png") {
             image.save(path).expect("save desktop screenshot evidence");
+        }
+    }
+
+    #[test]
+    fn dashboard_resilience_has_a_1280_pixel_render() {
+        for (width, height) in [(1280, 800), (900, 620)] {
+            let mut app = DesktopApp::default();
+            app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
+            app.dashboard = DashboardState::Loaded(DashboardData::default());
+            app.resilience.data = Some(resilience_view::fixture());
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(width as f32, height as f32))
+                .with_theme(egui::Theme::Dark)
+                .build_ui_state(
+                    |ui, app: &mut DesktopApp| {
+                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                    },
+                    app,
+                );
+            harness.run();
+            harness.get_by_label("Resiliência · 33/100").click();
+            harness.step();
+
+            let image = harness.render().expect("render the dashboard resilience score");
+            assert_eq!(image.dimensions(), (width as u32, height as u32));
+            if let Some(path) =
+                evidence_path(&format!("dashboard-resilience-dark-{width}x{height}.png"))
+            {
+                image
+                    .save(path)
+                    .expect("save dashboard resilience screenshot evidence");
+            }
         }
     }
 
