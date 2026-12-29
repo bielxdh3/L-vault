@@ -6553,7 +6553,7 @@ pub(super) mod tests {
             let file_buttons: Vec<_> = harness
                 .get_all_by_role_and_label(Role::Button, "Selecionar arquivo")
                 .collect();
-            assert_eq!(file_buttons.len(), 2);
+            assert_eq!(file_buttons.len(), 4);
             for button in file_buttons {
                 assert!(
                     button.rect().right() <= right_edge,
