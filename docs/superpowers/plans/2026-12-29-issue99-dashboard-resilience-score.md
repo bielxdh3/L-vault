@@ -40,9 +40,9 @@
 - Produces `dashboard-resilience --root <vault>` with one JSON object containing schema version, score, component totals, copy rows, topology errors, deductions, and the advisory note.
 - Calls existing `recovery_dashboard_data(paths(root))`; it does not create or modify vault files.
 
-- [ ] Extend `test_dashboard_scores_explicit_copy_domains_and_shows_their_evidence` to assert CLI score `33`, topology `26/30`, backup evidence `7/20`, restore evidence `0/50`, both declared copies, a restore deduction, and no password/auth-path leakage.
-- [ ] Commit and push this test-first checkpoint; confirm the new test fails in hosted CI because the command is not yet registered.
-- [ ] Add the read-only command and bounded JSON serialization without duplicating the scorer.
+- [x] Extend `test_dashboard_scores_explicit_copy_domains_and_shows_their_evidence` to assert CLI score `33`, topology `26/30`, backup evidence `7/20`, restore evidence `0/50`, both declared copies, a restore deduction, and no password/auth-path leakage.
+- [x] Commit and push this test-first checkpoint; hosted CI run 576 confirmed the expected missing-command failure with 897 passed and 6 skipped.
+- [x] Add the read-only command and JSON serialization without duplicating the scorer.
 - [ ] Push the command checkpoint and confirm the new CLI test passes in hosted CI.
 
 ### Task 2: Load and parse the score in the native desktop
