@@ -6436,7 +6436,12 @@ pub(super) mod tests {
 
     #[test]
     fn settings_editor_exposes_named_configuration_and_password_fields() {
-        let mut harness = harness_for(settings_app(synthetic_settings()));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 2400.0))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| app.ui(ui),
+                settings_app(synthetic_settings()),
+            );
 
         press(&mut harness, "Editar configuração");
         for label in [
