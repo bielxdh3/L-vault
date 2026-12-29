@@ -1039,7 +1039,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(calls.lock().expect("calls").as_slice(), &[Operation::Status]);
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            &[Operation::Status]
+        );
         assert!(harness.state().data_clone.error.is_some());
 
         harness.state_mut().data_clone.last_poll = Instant::now() - STATUS_INTERVAL;
