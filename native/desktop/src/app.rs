@@ -3132,8 +3132,9 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Twelve navigation buttons and the open action come before the 25 rows.
-        for _ in 0..38 {
+        // Twelve navigation buttons, the resilience disclosure, and the open action precede the
+        // 25 rows.
+        for _ in 0..39 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }

@@ -252,7 +252,9 @@ mod tests {
             Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
 
         let heading = harness.get_by_label("Resiliência indicativa · 33/100");
-        heading.click();
+        heading.focus();
+        harness.step();
+        harness.key_press(egui::Key::Enter);
         harness.step();
 
         harness.get_by_role_and_label(Role::Label, "Topologia: 26/30");
@@ -271,9 +273,17 @@ mod tests {
             .get_by_label("−25 pontos: O status do exercício de restauração não foi registrado.");
         harness.get_by_label("Pontuação indicativa; não garante recuperação.");
 
+        harness
+            .get_by_label("Resiliência indicativa · 33/100")
+            .focus();
+        harness.step();
         harness.key_press(egui::Key::Enter);
         harness.step();
         assert!(harness.query_by_label("Topologia: 26/30").is_none());
+        harness
+            .get_by_label("Resiliência indicativa · 33/100")
+            .focus();
+        harness.step();
         harness.key_press(egui::Key::Enter);
         harness.step();
         harness.get_by_role_and_label(Role::Label, "Topologia: 26/30");
