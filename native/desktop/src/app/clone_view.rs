@@ -1056,12 +1056,14 @@ mod tests {
             calls.lock().expect("calls").as_slice(),
             &[Operation::Status, Operation::Status]
         );
-        assert!(harness
-            .state()
-            .data_clone
-            .status
-            .as_ref()
-            .is_some_and(Status::active));
+        assert!(
+            harness
+                .state()
+                .data_clone
+                .status
+                .as_ref()
+                .is_some_and(Status::active)
+        );
         assert!(harness.state().data_clone.error.is_none());
     }
 

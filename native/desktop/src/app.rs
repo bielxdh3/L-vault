@@ -5315,8 +5315,7 @@ pub(super) mod tests {
         for _ in 0..500 {
             harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
             harness.step();
-            dashboard_was_loaded |=
-                matches!(&harness.state().dashboard, DashboardState::Loaded(_));
+            dashboard_was_loaded |= matches!(&harness.state().dashboard, DashboardState::Loaded(_));
             if dashboard_was_loaded {
                 assert!(
                     harness
