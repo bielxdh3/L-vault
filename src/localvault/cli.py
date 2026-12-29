@@ -40,6 +40,7 @@ from .disk_clone import (
     validated_disk_clone_config,
 )
 from .disk_clone_ui import native_countdown, run_native_ui
+from .first_party_data_clone import FirstPartyDataCloneProvider
 from .offline_clone import OfflineCloneBlocked, ProductionOfflineSignatureVerifier, simulate_offline_round_trip
 from .offline_preparation import ProductionPreparationAdapter
 from .clonezilla_artifacts import (
@@ -838,6 +839,67 @@ def replica_command(root: Path = root_option(), destination: Optional[Path] = _r
     print(json.dumps(result.public(), ensure_ascii=False, separators=(",", ":")))
     if result.status not in {"completed", "stale", "dry_run"}:
         raise typer.Exit(1)
+
+
+def _data_clone_payload(provider, action: str, confirmation: str | None = None) -> dict:
+    try:
+        if action == "preflight":
+            return provider.preflight()
+        if action == "start":
+            provider.launch(confirmation=confirmation)
+        elif action == "cancel":
+            provider.cancel()
+        elif action == "recover-vss":
+            provider.recover_vss()
+        elif action != "status":
+            raise ValueError("unknown data-clone operation")
+        from .viewer import _clone_status_for_owner
+
+        return _clone_status_for_owner(provider.monitor())
+    except Exception as exc:
+        from .viewer import _safe_clone_error
+
+        return {"error": _safe_clone_error(exc)}
+
+
+def _data_clone_command(root: Path, action: str, confirmation: str | None = None) -> None:
+    payload = _data_clone_payload(FirstPartyDataCloneProvider(root), action, confirmation)
+    typer.echo(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    if "error" in payload:
+        raise typer.Exit(2)
+
+
+@app.command("data-clone-status")
+def data_clone_status(root: Path = root_option()):
+    """Read the first-party clone status without preparing or changing the vault."""
+    _data_clone_command(root, "status")
+
+
+@app.command("data-clone-preflight")
+def data_clone_preflight(root: Path = root_option()):
+    """Check first-party clone readiness without starting a clone."""
+    _data_clone_command(root, "preflight")
+
+
+@app.command("data-clone-start")
+def data_clone_start(
+    root: Path = root_option(),
+    confirmation: str = typer.Option(..., "--confirmation"),
+):
+    """Start the protected first-party clone after explicit confirmation."""
+    _data_clone_command(root, "start", confirmation)
+
+
+@app.command("data-clone-cancel")
+def data_clone_cancel(root: Path = root_option()):
+    """Request cancellation when the protected provider says it is still safe."""
+    _data_clone_command(root, "cancel")
+
+
+@app.command("data-clone-recover-vss")
+def data_clone_recover_vss(root: Path = root_option()):
+    """Ask the protected provider to finish required VSS cleanup."""
+    _data_clone_command(root, "recover-vss")
 
 
 @app.command("disk-clone-status")
