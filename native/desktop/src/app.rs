@@ -18,18 +18,20 @@ use crate::timeline::{
 use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
 
+mod clone_view;
 mod item_view;
 mod maintenance_view;
 mod photos_view;
 mod transfer_view;
 
+use clone_view::DataCloneView;
 use item_view::{ItemActions, TemporaryCopies};
 use maintenance_view::Upkeep;
 use photos_view::Photos;
 use transfer_view::Transfers;
 
 const NAVIGATION_WIDTH: f32 = 224.0;
-// Eleven of these fit the smallest window.
+// Twelve of these fit the smallest window.
 const NAVIGATION_BUTTON: f32 = 38.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
@@ -142,6 +144,7 @@ pub enum Screen {
     Reports,
     Restore,
     Replica,
+    DataClone,
     Maintenance,
     Settings,
 }
@@ -211,6 +214,7 @@ pub struct DesktopApp {
     focus_back: bool,
     photos: Photos,
     transfers: Transfers,
+    data_clone: DataCloneView,
     upkeep: Upkeep,
     actions: ItemActions,
     temporary_copies: TemporaryCopies,
@@ -301,6 +305,7 @@ impl Default for DesktopApp {
             focus_back: false,
             photos: Photos::default(),
             transfers: Transfers::default(),
+            data_clone: DataCloneView::default(),
             upkeep: Upkeep::default(),
             actions: ItemActions::default(),
             temporary_copies: TemporaryCopies::default(),
@@ -370,6 +375,7 @@ impl DesktopApp {
             Screen::Reports => self.reports_content(ui),
             Screen::Restore => self.transfer_content(ui, Kind::Restore),
             Screen::Replica => self.transfer_content(ui, Kind::Replica),
+            Screen::DataClone => self.data_clone_content(ui),
             Screen::Maintenance => self.maintenance_content(ui),
             Screen::Settings => self.settings_content(ui),
         }
@@ -386,6 +392,7 @@ impl DesktopApp {
             Screen::Gmail => self.gmail_loading(),
             Screen::Photos => self.photos_loading(),
             Screen::Settings => self.settings_loading(),
+            Screen::DataClone => self.data_clone.busy(),
             // These screens show nothing read in the background from the vault.
             Screen::Restore | Screen::Replica | Screen::Maintenance => false,
             // Following a run reads again behind the list, which stays on screen.
@@ -441,7 +448,7 @@ impl DesktopApp {
             Screen::Gmail => self.gmail_failed && self.gmail.is_some(),
             Screen::Photos => self.photos.failed && self.photos.data.is_some(),
             Screen::Settings => self.settings_old && self.settings.is_some(),
-            Screen::Restore | Screen::Replica | Screen::Maintenance => false,
+            Screen::Restore | Screen::Replica | Screen::DataClone | Screen::Maintenance => false,
         }
     }
 
@@ -1327,6 +1334,7 @@ impl DesktopApp {
     fn poll_reads(&mut self, context: &egui::Context) {
         self.follow_runs(context);
         self.transfers.poll(context);
+        self.data_clone.poll(context);
         self.upkeep.poll(context);
         // A deleted file must leave every list, also where no watcher sees the index change.
         if let Some((vault, deleted_path)) = self.actions.poll(context) {
@@ -1481,6 +1489,7 @@ impl DesktopApp {
             self.actions.removal.forget_question();
             self.actions.dismiss_open_copy_confirmation();
             self.actions.dismiss_notices();
+            self.data_clone.forget_question();
         }
         self.screen = screen;
     }
@@ -1588,6 +1597,7 @@ impl DesktopApp {
         for (screen, label) in [
             (Screen::Restore, "Restaurar"),
             (Screen::Replica, "Réplica"),
+            (Screen::DataClone, "Clone de dados"),
             (Screen::Maintenance, "Manutenção"),
         ] {
             if ui
@@ -6028,7 +6038,7 @@ pub(super) mod tests {
                 Screen::Photos => app.photos.read.start(move || Err(failure)),
                 Screen::Backups | Screen::Reports => app.history_read.start(move || Err(failure)),
                 Screen::Settings => app.settings_read.start(move || Err(failure)),
-                Screen::Restore | Screen::Replica | Screen::Maintenance => {
+                Screen::Restore | Screen::Replica | Screen::DataClone | Screen::Maintenance => {
                     unreachable!("nothing is read")
                 }
             }
@@ -6040,7 +6050,7 @@ pub(super) mod tests {
                 Screen::Photos => app.photos.failed,
                 Screen::Backups | Screen::Reports => app.history_failed,
                 Screen::Settings => app.settings_failed,
-                Screen::Restore | Screen::Replica | Screen::Maintenance => {
+                Screen::Restore | Screen::Replica | Screen::DataClone | Screen::Maintenance => {
                     unreachable!("nothing is read")
                 }
             };

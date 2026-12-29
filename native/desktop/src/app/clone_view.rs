@@ -1,0 +1,920 @@
+//! The Data Clone screen uses the first-party provider's existing identity and worker checks.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, WidgetInfo, accesskit::Role};
+use yaml_rust2::Yaml;
+
+use super::{DesktopApp, NO_PROGRAM, announced, message_card};
+use crate::maintenance::{self, Task};
+use crate::yaml;
+
+const STATUS_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Operation {
+    Status,
+    Preflight,
+    Start,
+    Cancel,
+    RecoverVss,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DiskRole {
+    model: String,
+    masked_serial: String,
+    size_bytes: u64,
+    is_system: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Progress {
+    files: u64,
+    expected_files: u64,
+    bytes: u64,
+    expected_bytes: u64,
+    eta_seconds: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Status {
+    state: String,
+    phase: String,
+    source: Option<DiskRole>,
+    target: Option<DiskRole>,
+    protected: Option<DiskRole>,
+    progress: Progress,
+    verified: Option<bool>,
+    file_count: Option<u64>,
+    logical_bytes: Option<u64>,
+    exclusion_count: Option<u64>,
+    target_damaged: bool,
+    vss_recovery_required: bool,
+}
+
+impl Status {
+    fn active(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "precheck"
+                | "snapshot"
+                | "target_prepare"
+                | "copy"
+                | "verify"
+                | "cleanup"
+                | "cancelling"
+        )
+    }
+
+    fn cancellable(&self) -> bool {
+        self.active()
+            && !matches!(self.phase.as_str(), "TARGET_PREPARE" | "CLEANUP")
+            && self.state != "cancelling"
+    }
+
+    fn can_start(&self) -> bool {
+        !self.target_damaged
+            && !self.vss_recovery_required
+            && (self.state == "ready"
+                || (self.state == "complete" && self.verified == Some(true))
+                || matches!(self.state.as_str(), "failed" | "blocked" | "cancelled"))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Preflight {
+    ready: bool,
+    blocker: String,
+    source: Option<DiskRole>,
+    target: Option<DiskRole>,
+    protected: Option<DiskRole>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Answer {
+    Status(Status),
+    Preflight(Preflight),
+}
+
+type Runner =
+    Arc<dyn Fn(&Path, &Path, Operation, Option<&str>) -> Result<Answer, String> + Send + Sync>;
+
+struct Pending {
+    root: PathBuf,
+    operation: Operation,
+    receiver: Receiver<Result<Answer, String>>,
+}
+
+pub(super) struct DataCloneView {
+    status_root: Option<PathBuf>,
+    status: Option<Status>,
+    preflight: Option<Preflight>,
+    pending: Option<Pending>,
+    error: Option<String>,
+    confirm: bool,
+    confirm_focus_done: bool,
+    confirmation: String,
+    last_poll: Instant,
+    program: Option<fn() -> Option<PathBuf>>,
+    runner: Runner,
+}
+
+impl Default for DataCloneView {
+    fn default() -> Self {
+        Self {
+            status_root: None,
+            status: None,
+            preflight: None,
+            pending: None,
+            error: None,
+            confirm: false,
+            confirm_focus_done: false,
+            confirmation: String::new(),
+            last_poll: Instant::now(),
+            program: None,
+            runner: Arc::new(run),
+        }
+    }
+}
+
+impl DataCloneView {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some() || self.status.as_ref().is_some_and(Status::active)
+    }
+
+    pub(super) fn forget_question(&mut self) {
+        self.confirm = false;
+        self.confirm_focus_done = false;
+        self.confirmation.clear();
+    }
+
+    pub(super) fn open(
+        &mut self,
+        root: &Path,
+        program: fn() -> Option<PathBuf>,
+        context: &egui::Context,
+    ) {
+        self.program = Some(program);
+        if self.status_root.as_deref() != Some(root) {
+            if self.busy() {
+                return;
+            }
+            self.status_root = Some(root.to_owned());
+            self.status = None;
+            self.preflight = None;
+            self.error = None;
+            self.forget_question();
+        }
+        if self.status.is_none() && self.pending.is_none() {
+            self.start(root.to_owned(), Operation::Status, String::new(), context);
+        }
+    }
+
+    pub(super) fn poll(&mut self, context: &egui::Context) {
+        let completed =
+            self.pending
+                .as_ref()
+                .and_then(|pending| match pending.receiver.try_recv() {
+                    Ok(result) => Some((pending.root.clone(), pending.operation, result)),
+                    Err(TryRecvError::Disconnected) => Some((
+                        pending.root.clone(),
+                        pending.operation,
+                        Err("A tarefa de clonagem terminou sem resposta.".to_owned()),
+                    )),
+                    Err(TryRecvError::Empty) => None,
+                });
+
+        if let Some((root, operation, result)) = completed {
+            self.pending = None;
+            self.last_poll = Instant::now();
+            self.error = None;
+            match result {
+                Ok(Answer::Status(status)) => {
+                    self.status_root = Some(root);
+                    self.status = Some(status);
+                    if operation != Operation::Status {
+                        self.preflight = None;
+                    }
+                }
+                Ok(Answer::Preflight(preflight)) => {
+                    self.status_root = Some(root);
+                    self.preflight = Some(preflight);
+                }
+                Err(error) => self.error = Some(error),
+            }
+            context.request_repaint();
+        } else if self.pending.is_some() {
+            context.request_repaint_after(Duration::from_millis(100));
+        }
+
+        if self.pending.is_none()
+            && self.status.as_ref().is_some_and(Status::active)
+            && self.last_poll.elapsed() >= STATUS_INTERVAL
+            && let (Some(root), Some(program)) = (self.status_root.clone(), self.program)
+        {
+            self.program = Some(program);
+            self.start(root, Operation::Status, String::new(), context);
+        }
+    }
+
+    fn start(
+        &mut self,
+        root: PathBuf,
+        operation: Operation,
+        confirmation: String,
+        context: &egui::Context,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(program) = self.program else {
+            self.error = Some(NO_PROGRAM.to_owned());
+            return;
+        };
+        let runner = self.runner.clone();
+        let worker_root = root.clone();
+        let repaint = context.clone();
+        let confirmation = (!confirmation.is_empty()).then_some(confirmation);
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("lvault-data-clone".to_owned())
+            .spawn(move || {
+                let result = program()
+                    .ok_or_else(|| NO_PROGRAM.to_owned())
+                    .and_then(|found| {
+                        runner(&found, &worker_root, operation, confirmation.as_deref())
+                    });
+                let _ = sender.send(result);
+                repaint.request_repaint();
+            });
+        match worker {
+            Ok(_) => {
+                self.pending = Some(Pending {
+                    root: root.clone(),
+                    operation,
+                    receiver,
+                });
+                self.status_root = Some(root);
+                self.last_poll = Instant::now();
+                self.error = None;
+            }
+            Err(_) => {
+                self.error = Some("Não foi possível iniciar a tarefa de clonagem.".to_owned())
+            }
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, root: &Path) {
+        let mut check = false;
+        let mut refresh = false;
+        let mut cancel = false;
+        let mut recover = false;
+        let mut ask_start = false;
+        let mut start = false;
+
+        if let Some(pending) = &self.pending
+            && pending.root != root
+        {
+            announced(
+                ui,
+                "Há uma operação de clonagem em andamento. Acompanhe-a antes de trocar de cofre.",
+            );
+            return;
+        }
+        if self.status_root.as_deref() != Some(root)
+            && self.status.as_ref().is_some_and(Status::active)
+        {
+            announced(
+                ui,
+                "Há uma clonagem em andamento para outro cofre. O destino fica bloqueado até a operação terminar.",
+            );
+            return;
+        }
+
+        if let Some(error) = &self.error {
+            announced(ui, error);
+        }
+        if let Some(status) = &self.status {
+            let message = state_label(&status.state);
+            announced(ui, &message);
+            ui.label(format!("Etapa: {}", phase_label(&status.phase)));
+            if status.progress.expected_files > 0 || status.progress.files > 0 {
+                ui.label(format!(
+                    "Arquivos: {} de {}",
+                    status.progress.files, status.progress.expected_files
+                ));
+            }
+            if status.progress.expected_bytes > 0 || status.progress.bytes > 0 {
+                ui.label(format!(
+                    "Dados: {} de {}",
+                    human_bytes(status.progress.bytes),
+                    human_bytes(status.progress.expected_bytes)
+                ));
+            }
+            if status.progress.eta_seconds > 0 {
+                ui.label(format!("Tempo estimado: {} s", status.progress.eta_seconds));
+            }
+            if status.target_damaged {
+                announced(
+                    ui,
+                    "O destino pode conter uma clonagem parcial. Revise-o antes de tentar novamente.",
+                );
+            }
+            if let Some(verified) = status.verified {
+                if verified {
+                    ui.label("A verificação do resultado passou.");
+                } else {
+                    announced(ui, "A verificação do resultado não passou.");
+                }
+            }
+            if let Some(count) = status.file_count {
+                ui.label(format!("Arquivos verificados: {count}"));
+            }
+            if let Some(bytes) = status.logical_bytes {
+                ui.label(format!("Dados verificados: {}", human_bytes(bytes)));
+            }
+            if let Some(count) = status.exclusion_count
+                && count > 0
+            {
+                ui.label(format!("Itens excluídos pela política: {count}"));
+            }
+        } else if self.pending.is_some() {
+            announced(ui, "Lendo o estado da clonagem…");
+        }
+
+        ui.add_space(12.0);
+        ui.label("Esta operação apaga o disco de destino. A clonagem de dados não cria um disco inicializável.");
+        if let Some(preflight) = &self.preflight {
+            role_line(ui, "Origem", preflight.source.as_ref());
+            role_line(ui, "Destino", preflight.target.as_ref());
+            role_line(ui, "Disco protegido", preflight.protected.as_ref());
+            if !preflight.ready {
+                announced(
+                    ui,
+                    if preflight.blocker.is_empty() {
+                        "O ambiente não passou pela verificação de prontidão."
+                    } else {
+                        preflight.blocker.as_str()
+                    },
+                );
+            }
+        }
+
+        let waiting = self.pending.is_some() || self.confirm;
+        if ui
+            .add_enabled(!waiting, egui::Button::new("Atualizar estado"))
+            .clicked()
+        {
+            refresh = true;
+        }
+
+        if self.status.as_ref().is_none_or(|status| !status.active()) {
+            if ui
+                .add_enabled(!waiting, egui::Button::new("Verificar discos"))
+                .clicked()
+            {
+                check = true;
+            }
+            if self
+                .preflight
+                .as_ref()
+                .is_some_and(|preflight| preflight.ready)
+                && self.status.as_ref().is_some_and(Status::can_start)
+                && ui
+                    .add_enabled(!waiting, egui::Button::new("Preparar clonagem…"))
+                    .clicked()
+            {
+                ask_start = true;
+            }
+        }
+        if let Some(status) = &self.status {
+            if status.cancellable()
+                && !status.vss_recovery_required
+                && ui
+                    .add_enabled(!waiting, egui::Button::new("Cancelar clonagem"))
+                    .clicked()
+            {
+                cancel = true;
+            }
+            if status.vss_recovery_required
+                && ui
+                    .add_enabled(!waiting, egui::Button::new("Recuperar limpeza VSS"))
+                    .clicked()
+            {
+                recover = true;
+            }
+        }
+
+        if ask_start {
+            self.confirm = true;
+            self.confirm_focus_done = false;
+            self.confirmation.clear();
+        }
+        if self.confirm {
+            self.confirmation_card(ui, root, &mut start);
+        }
+        if refresh {
+            self.start(root.to_owned(), Operation::Status, String::new(), ui.ctx());
+        } else if check {
+            self.start(
+                root.to_owned(),
+                Operation::Preflight,
+                String::new(),
+                ui.ctx(),
+            );
+        } else if start {
+            let confirmation = std::mem::take(&mut self.confirmation);
+            self.confirm = false;
+            self.confirm_focus_done = false;
+            self.start(root.to_owned(), Operation::Start, confirmation, ui.ctx());
+        } else if cancel {
+            self.start(root.to_owned(), Operation::Cancel, String::new(), ui.ctx());
+        } else if recover {
+            self.start(
+                root.to_owned(),
+                Operation::RecoverVss,
+                String::new(),
+                ui.ctx(),
+            );
+        }
+    }
+
+    fn confirmation_card(&mut self, ui: &mut egui::Ui, root: &Path, start: &mut bool) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let heading = "Apagar o destino e iniciar a clonagem?";
+            let response = ui.heading(heading);
+            response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, heading));
+            if let Some(target) = self
+                .preflight
+                .as_ref()
+                .and_then(|preflight| preflight.target.as_ref())
+            {
+                role_line(ui, "Destino que será apagado", Some(target));
+            }
+            ui.label(format!("Cofre vinculado: {}", root.display()));
+            ui.label("Digite CLONE para autorizar. O provedor repete as verificações de identidade antes de alterar o destino.");
+            let label = ui.label("Confirmação");
+            ui.add(egui::TextEdit::singleline(&mut self.confirmation).hint_text("CLONE"))
+                .labelled_by(label.id);
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancelar");
+                if !self.confirm_focus_done {
+                    cancel.request_focus();
+                    cancel.scroll_to_me(None);
+                    self.confirm_focus_done = true;
+                }
+                if cancel.clicked() || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    self.confirm = false;
+                    self.confirm_focus_done = false;
+                    self.confirmation.clear();
+                } else if ui
+                    .add_enabled(
+                        self.confirmation == "CLONE",
+                        egui::Button::new("Iniciar clonagem"),
+                    )
+                    .clicked()
+                {
+                    *start = true;
+                }
+            });
+        });
+    }
+}
+
+impl DesktopApp {
+    pub(super) fn data_clone_content(&mut self, ui: &mut egui::Ui) {
+        let Some(root) = self.dashboard_root.clone() else {
+            self.header(
+                ui,
+                "Clone de dados",
+                "Clone protegido entre discos Windows.",
+            );
+            message_card(ui, "Nenhum cofre aberto", "Abra um cofre para continuar.");
+            return;
+        };
+        self.data_clone.open(&root, self.program, ui.ctx());
+        self.header(
+            ui,
+            "Clone de dados",
+            "Clone protegido entre discos Windows.",
+        );
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| self.data_clone.show(ui, &root));
+    }
+}
+
+fn role_line(ui: &mut egui::Ui, label: &str, role: Option<&DiskRole>) {
+    let Some(role) = role else {
+        return;
+    };
+    let mut detail = role.model.clone();
+    if !role.masked_serial.is_empty() {
+        detail.push_str(&format!(" ({})", role.masked_serial));
+    }
+    if role.size_bytes > 0 {
+        detail.push_str(&format!(", {}", human_bytes(role.size_bytes)));
+    }
+    if role.is_system {
+        detail.push_str(", disco do sistema");
+    }
+    ui.label(format!("{label}: {detail}"));
+}
+
+fn state_label(state: &str) -> String {
+    match state {
+        "ready" => "A clonagem não foi iniciada.".to_owned(),
+        "precheck" => "Verificando identidades dos discos…".to_owned(),
+        "snapshot" => "Preparando uma visão consistente da origem…".to_owned(),
+        "target_prepare" => "Preparando o destino…".to_owned(),
+        "copy" => "Copiando dados…".to_owned(),
+        "verify" => "Verificando a cópia…".to_owned(),
+        "cleanup" => "Limpando recursos da operação…".to_owned(),
+        "cancelling" => "Cancelamento solicitado…".to_owned(),
+        "complete" => "Clonagem concluída.".to_owned(),
+        "blocked" => {
+            "A operação foi bloqueada por uma verificação de segurança. Revise o estado local."
+                .to_owned()
+        }
+        "failed" => {
+            "A clonagem falhou. Revise o estado local antes de tentar novamente.".to_owned()
+        }
+        "partial" => {
+            "O destino pode conter uma clonagem parcial. Revise antes de tentar novamente."
+                .to_owned()
+        }
+        "cancelled" => "A clonagem foi cancelada; o destino pode estar parcial.".to_owned(),
+        _ => "O estado da clonagem está indisponível.".to_owned(),
+    }
+}
+
+fn phase_label(phase: &str) -> &str {
+    match phase {
+        "PRECHECK" => "verificação inicial",
+        "SNAPSHOT" => "visão consistente da origem",
+        "TARGET_PREPARE" => "preparo do destino",
+        "COPY" => "cópia",
+        "VERIFY" => "verificação",
+        "CLEANUP" => "limpeza",
+        "COMPLETE" => "concluída",
+        _ => "indisponível",
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if value < 1024.0 || unit == "TiB" {
+            return format!("{value:.1} {unit}");
+        }
+        value /= 1024.0;
+    }
+    unreachable!()
+}
+
+fn run(
+    program: &Path,
+    root: &Path,
+    operation: Operation,
+    confirmation: Option<&str>,
+) -> Result<Answer, String> {
+    let command = match operation {
+        Operation::Status => "data-clone-status",
+        Operation::Preflight => "data-clone-preflight",
+        Operation::Start => "data-clone-start",
+        Operation::Cancel => "data-clone-cancel",
+        Operation::RecoverVss => "data-clone-recover-vss",
+    };
+    let task = Task {
+        group: "Clone de dados",
+        label: "Operação do clone de dados",
+        detail: "O provedor protegido mantém as verificações de identidade e segurança.",
+        command,
+        flags: &[],
+        rootless: false,
+    };
+    let mut arguments = Vec::<OsString>::new();
+    if operation == Operation::Start {
+        arguments.extend([
+            "--confirmation".into(),
+            confirmation.unwrap_or_default().into(),
+        ]);
+    }
+    let outcome = maintenance::run(program, root, &task, &arguments)?;
+    let value = json_value(&outcome.output)?;
+    if outcome.code != Some(0) {
+        return Err(value["error"]
+            .as_str()
+            .unwrap_or("Não foi possível concluir a solicitação de clonagem.")
+            .to_owned());
+    }
+    match operation {
+        Operation::Preflight => parse_preflight(value).map(Answer::Preflight),
+        Operation::Status | Operation::Start | Operation::Cancel | Operation::RecoverVss => {
+            parse_status(value).map(Answer::Status)
+        }
+    }
+}
+
+fn json_value(output: &str) -> Result<Yaml, String> {
+    output
+        .lines()
+        .rev()
+        .find_map(|line| yaml::load_json(line.trim()))
+        .ok_or_else(|| "A resposta da clonagem não continha JSON válido.".to_owned())
+}
+
+fn parse_status(value: Yaml) -> Result<Status, String> {
+    let progress = &value["progress"];
+    let result = &value["result"];
+    if let Some(error) = value["error"].as_str() {
+        return Err(error.to_owned());
+    }
+    Ok(Status {
+        state: value["state"].as_str().unwrap_or("unknown").to_owned(),
+        phase: value["phase"].as_str().unwrap_or("PRECHECK").to_owned(),
+        source: parse_role(&value["source"]),
+        target: parse_role(&value["target"]),
+        protected: parse_role(&value["protected"]),
+        progress: Progress {
+            files: integer(progress, "files"),
+            expected_files: integer(progress, "expected_files"),
+            bytes: integer(progress, "bytes"),
+            expected_bytes: integer(progress, "expected_bytes"),
+            eta_seconds: integer(progress, "eta_seconds"),
+        },
+        verified: result["verified"].as_bool(),
+        file_count: optional_integer(result, "file_count"),
+        logical_bytes: optional_integer(result, "logical_bytes"),
+        exclusion_count: optional_integer(result, "exclusion_count"),
+        target_damaged: value["target_damaged"].as_bool().unwrap_or(false),
+        vss_recovery_required: value["vss_recovery_required"].as_bool().unwrap_or(false),
+    })
+}
+
+fn parse_preflight(value: Yaml) -> Result<Preflight, String> {
+    if let Some(error) = value["error"].as_str() {
+        return Err(error.to_owned());
+    }
+    Ok(Preflight {
+        ready: value["ready"].as_bool().unwrap_or(false),
+        blocker: value["blocker"].as_str().unwrap_or("").to_owned(),
+        source: parse_role(&value["source"]),
+        target: parse_role(&value["target"]),
+        protected: parse_role(&value["protected"]),
+    })
+}
+
+fn parse_role(value: &Yaml) -> Option<DiskRole> {
+    value.as_hash()?;
+    Some(DiskRole {
+        model: value["model"].as_str().unwrap_or("").to_owned(),
+        masked_serial: value["masked_serial"].as_str().unwrap_or("").to_owned(),
+        size_bytes: integer(value, "size_bytes"),
+        is_system: value["is_system"].as_bool().unwrap_or(false),
+    })
+}
+
+fn integer(value: &Yaml, key: &str) -> u64 {
+    optional_integer(value, key).unwrap_or(0)
+}
+
+fn optional_integer(value: &Yaml, key: &str) -> Option<u64> {
+    u64::try_from(value[key].as_i64()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT as _, Queryable as _},
+    };
+
+    use super::*;
+    use crate::dashboard::DashboardData;
+
+    type Calls = Arc<Mutex<Vec<Operation>>>;
+
+    fn role(model: &str) -> DiskRole {
+        DiskRole {
+            model: model.to_owned(),
+            masked_serial: "****0000".to_owned(),
+            size_bytes: 1_000_000_000,
+            is_system: false,
+        }
+    }
+
+    fn status(state: &str, phase: &str) -> Status {
+        Status {
+            state: state.to_owned(),
+            phase: phase.to_owned(),
+            source: Some(role("synthetic-source")),
+            target: Some(role("synthetic-target")),
+            protected: Some(role("synthetic-protected")),
+            progress: Progress::default(),
+            verified: None,
+            file_count: None,
+            logical_bytes: None,
+            exclusion_count: None,
+            target_damaged: false,
+            vss_recovery_required: false,
+        }
+    }
+
+    fn preflight() -> Preflight {
+        Preflight {
+            ready: true,
+            blocker: String::new(),
+            source: Some(role("synthetic-source")),
+            target: Some(role("synthetic-target")),
+            protected: Some(role("synthetic-protected")),
+        }
+    }
+
+    fn app() -> (DesktopApp, Calls) {
+        let root = PathBuf::from("C:/synthetic-vault");
+        let calls = Calls::default();
+        let seen = calls.clone();
+        let mut app = DesktopApp {
+            screen: super::super::Screen::DataClone,
+            dashboard_root: Some(root.clone()),
+            dashboard: super::super::DashboardState::Loaded(DashboardData::default()),
+            program: || Some(PathBuf::from("synthetic-localvault")),
+            ..DesktopApp::default()
+        };
+        app.data_clone.status_root = Some(root);
+        app.data_clone.status = Some(status("ready", "PRECHECK"));
+        app.data_clone.preflight = Some(preflight());
+        app.data_clone.runner = Arc::new(move |_, _, operation, _| {
+            seen.lock().expect("calls").push(operation);
+            match operation {
+                Operation::Preflight => Ok(Answer::Preflight(preflight())),
+                _ => Ok(Answer::Status(status("precheck", "PRECHECK"))),
+            }
+        });
+        (app, calls)
+    }
+
+    fn harness(app: DesktopApp, width: f32, height: f32) -> Harness<'static, DesktopApp> {
+        Harness::builder()
+            .with_size(egui::vec2(width, height))
+            .with_theme(egui::Theme::Dark)
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| {
+                    egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                },
+                app,
+            )
+    }
+
+    fn click(harness: &mut Harness<'_, DesktopApp>, label: &str) {
+        harness.get_by_role_and_label(Role::Button, label).click();
+        for _ in 0..500 {
+            harness.step();
+            if harness.state().data_clone.pending.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        harness.step();
+    }
+
+    #[test]
+    fn clone_start_requires_ready_disks_and_the_typed_confirmation() {
+        let (app, calls) = app();
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+
+        harness
+            .get_by_role_and_label(Role::Button, "Preparar clonagem…")
+            .click();
+        harness.step();
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Cancelar")
+                .is_focused()
+        );
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Iniciar clonagem")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(calls.lock().expect("calls").is_empty());
+
+        harness.state_mut().data_clone.confirmation = "CLONE".to_owned();
+        harness.step();
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Iniciar clonagem")
+                .accesskit_node()
+                .is_disabled()
+        );
+        click(&mut harness, "Cancelar");
+        assert!(calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn explicit_confirmation_uses_the_provider_start_operation() {
+        let (app, calls) = app();
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+        harness
+            .get_by_role_and_label(Role::Button, "Preparar clonagem…")
+            .click();
+        harness.step();
+        harness.state_mut().data_clone.confirmation = "CLONE".to_owned();
+        harness.step();
+        click(&mut harness, "Iniciar clonagem");
+
+        assert_eq!(calls.lock().expect("calls").as_slice(), &[Operation::Start]);
+    }
+
+    #[test]
+    fn cancellation_uses_the_provider_only_before_target_preparation() {
+        let (mut app, calls) = app();
+        app.data_clone.preflight = None;
+        app.data_clone.status = Some(status("copy", "COPY"));
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+        click(&mut harness, "Cancelar clonagem");
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            &[Operation::Cancel]
+        );
+
+        let mut blocked = status("target_prepare", "TARGET_PREPARE");
+        assert!(!blocked.cancellable());
+        blocked.phase = "CLEANUP".to_owned();
+        assert!(!blocked.cancellable());
+    }
+
+    #[test]
+    fn vss_recovery_is_only_offered_when_the_provider_requires_it() {
+        let (mut app, calls) = app();
+        app.data_clone.status = Some(Status {
+            vss_recovery_required: true,
+            ..status("failed", "CLEANUP")
+        });
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+        click(&mut harness, "Recuperar limpeza VSS");
+
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            &[Operation::RecoverVss]
+        );
+    }
+
+    #[test]
+    fn partial_or_unverified_clone_results_cannot_be_restarted() {
+        assert!(!status("partial", "COPY").can_start());
+
+        let mut damaged = status("failed", "COPY");
+        damaged.target_damaged = true;
+        assert!(!damaged.can_start());
+
+        let mut needs_cleanup = status("failed", "CLEANUP");
+        needs_cleanup.vss_recovery_required = true;
+        assert!(!needs_cleanup.can_start());
+
+        assert!(!status("complete", "COMPLETE").can_start());
+        let mut verified = status("complete", "COMPLETE");
+        verified.verified = Some(true);
+        assert!(verified.can_start());
+    }
+
+    #[test]
+    fn a_clone_screen_has_a_1280_pixel_render() {
+        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+            let (mut app, _) = app();
+            app.data_clone.confirm = true;
+            let mut harness = harness(app, f32::from(width), f32::from(height));
+            harness.step();
+            let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
+            assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
+            harness.get_by_label("Destino: synthetic-target (****0000), 953.7 MiB");
+            assert!(
+                harness
+                    .get_by_role_and_label(Role::Button, "Iniciar clonagem")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+            let image = harness.render().expect("render the Data Clone screen");
+            assert_eq!(image.dimensions(), (width.into(), height.into()));
+            if let Some(path) =
+                super::super::tests::evidence_path(&format!("data-clone-dark-{width}x{height}.png"))
+            {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
+    }
+}

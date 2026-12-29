@@ -60,3 +60,58 @@ def test_data_clone_start_requires_the_explicit_confirmation(monkeypatch, tmp_pa
     assert result.exit_code == 0, result.output
     assert launched == ["CLONE"]
     assert json.loads(result.output)["state"] == "precheck"
+
+
+def test_data_clone_preflight_cancel_and_vss_recovery_use_the_provider(monkeypatch, tmp_path):
+    calls = []
+
+    class Provider:
+        def __init__(self, root):
+            assert root == tmp_path
+
+        def preflight(self):
+            calls.append("preflight")
+            return {"ready": True, "source": {"model": "synthetic-source"}}
+
+        def cancel(self):
+            calls.append("cancel")
+
+        def recover_vss(self):
+            calls.append("recover-vss")
+
+        def monitor(self):
+            return {"state": "cancelled", "phase": "CLEANUP"}
+
+    monkeypatch.setattr(cli, "FirstPartyDataCloneProvider", Provider)
+    runner = CliRunner()
+    preflight = runner.invoke(cli.app, ["data-clone-preflight", "--root", str(tmp_path)])
+    cancelled = runner.invoke(cli.app, ["data-clone-cancel", "--root", str(tmp_path)])
+    recovered = runner.invoke(cli.app, ["data-clone-recover-vss", "--root", str(tmp_path)])
+
+    assert preflight.exit_code == 0, preflight.output
+    assert json.loads(preflight.output)["ready"] is True
+    assert cancelled.exit_code == 0, cancelled.output
+    assert recovered.exit_code == 0, recovered.output
+    assert calls == ["preflight", "cancel", "recover-vss"]
+
+
+def test_data_clone_start_without_confirmation_never_calls_the_provider(monkeypatch, tmp_path):
+    launched = []
+
+    class Provider:
+        def __init__(self, root):
+            assert root == tmp_path
+
+        def launch(self, *, confirmation):
+            launched.append(confirmation)
+            return {"state": "precheck"}
+
+    monkeypatch.setattr(cli, "FirstPartyDataCloneProvider", Provider)
+    result = CliRunner().invoke(
+        cli.app,
+        ["data-clone-start", "--root", str(tmp_path)],
+    )
+
+    assert result.exit_code != 0
+    assert "confirmation" in result.output.casefold()
+    assert launched == []

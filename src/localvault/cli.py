@@ -871,7 +871,7 @@ def _data_clone_command(root: Path, action: str, confirmation: str | None = None
 
 @app.command("data-clone-status")
 def data_clone_status(root: Path = root_option()):
-    """Read the first-party clone status without preparing or changing the vault."""
+    """Read the first-party clone status without preparing a vault."""
     _data_clone_command(root, "status")
 
 
