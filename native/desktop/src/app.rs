@@ -32,7 +32,7 @@ use transfer_view::Transfers;
 
 const NAVIGATION_WIDTH: f32 = 224.0;
 // Twelve of these fit the smallest window.
-const NAVIGATION_BUTTON: f32 = 38.0;
+const NAVIGATION_BUTTON: f32 = 36.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
@@ -3051,8 +3051,8 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Eleven navigation buttons and the open action come before the 25 rows.
-        for _ in 0..37 {
+        // Twelve navigation buttons and the open action come before the 25 rows.
+        for _ in 0..38 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3219,8 +3219,8 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Eleven navigation buttons, the open action, nine checks, four indicators and one run.
-        for _ in 0..26 {
+        // Twelve navigation buttons, the open action, nine checks, four indicators and one run.
+        for _ in 0..27 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3244,7 +3244,7 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
         // Past the last run, which the test above reaches, the one indexed origin and the replica.
-        for _ in 0..29 {
+        for _ in 0..30 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3399,7 +3399,7 @@ pub(super) mod tests {
                     health_app(),
                 );
             // To the end of the list, where the replica and what is not evaluated are.
-            for _ in 0..25 {
+            for _ in 0..26 {
                 harness.key_press(egui::Key::Tab);
                 harness.run();
             }
@@ -4940,8 +4940,8 @@ pub(super) mod tests {
                 history_app(Screen::Reports, 12),
             );
 
-        // Eleven navigation buttons, the open action, twelve runs and one error.
-        for _ in 0..25 {
+        // Twelve navigation buttons, the open action, twelve runs and one error.
+        for _ in 0..26 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -4971,8 +4971,8 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
         assert!(harness.query_by_label_contains("causa real").is_none());
 
-        // Eleven navigation buttons, the open action, one run, one error and then its details.
-        for _ in 0..15 {
+        // Twelve navigation buttons, the open action, one run, one error and then its details.
+        for _ in 0..16 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -6278,8 +6278,8 @@ pub(super) mod tests {
         let (app, launches, _) = vault_app(Screen::Backups, "keyboard");
         let mut harness = harness_for(app);
 
-        // Eleven navigation buttons, refresh, open and then the first routine.
-        for _ in 0..14 {
+        // Twelve navigation buttons, refresh, open and then the first routine.
+        for _ in 0..15 {
             harness.key_press(egui::Key::Tab);
             harness.step();
         }
