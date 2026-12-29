@@ -671,7 +671,7 @@ def test_clone_provider_automatically_installs_runtime_after_identity_preflight(
     owner = "S-1-5-21-111111111-222222222-333333333-1001"
     disks = _known_disks()
     report = SimpleNamespace(ready=False, installable=True, evidence={"caller_sid": owner, "runtime_trust": "installation_required"})
-    calls = {"build": 0, "installer": [], "worker": [], "gate": []}
+    calls = {"build": 0, "installer": [], "worker": [], "gate": [], "launch_state": None}
 
     class Gate:
         def close(self):
@@ -684,6 +684,8 @@ def test_clone_provider_automatically_installs_runtime_after_identity_preflight(
             pass
         def load(self):
             return None
+        def new_job(self, value):
+            calls["launch_state"] = dict(value)
         def cancel_gate(self, job_id, *, create, owner_sid_override=None):
             calls["gate"].append((job_id, create, owner_sid_override))
             return Gate()
@@ -714,6 +716,7 @@ def test_clone_provider_automatically_installs_runtime_after_identity_preflight(
 
     result = provider.launch(confirmation="CLONE")
     assert result["state"] == "starting"
+    assert calls["launch_state"]["state"] == "starting"
     assert calls["build"] == 1
     assert len(calls["installer"]) == 1
     assert re.fullmatch(r"[a-f0-9]{32}", calls["installer"][0][1])
