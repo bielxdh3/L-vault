@@ -345,13 +345,43 @@ class CloneJobStore:
             self.job_root = common_data / "L-vault" / "clone-state"
         else:
             self.job_root = paths(root).logs / "first_party_data_clone"
-            self.job_root.mkdir(parents=True, exist_ok=True)
         self.active_path = self.job_root / "active.json"
 
     def new_job(self, state: dict[str, Any]) -> None:
+        if not self.protected:
+            logs = self.job_root.parent
+            try:
+                if logs.exists() and _is_reparse_path(logs):
+                    raise OSError("vault logs directory is a reparse path")
+                logs.mkdir(parents=True, exist_ok=True)
+                if _is_reparse_path(logs):
+                    raise OSError("vault logs directory is a reparse path")
+                if self.job_root.exists() and _is_reparse_path(self.job_root):
+                    raise OSError("clone state directory is a reparse path")
+                self.job_root.mkdir(exist_ok=True)
+                if _is_reparse_path(self.job_root):
+                    raise OSError("clone state directory is a reparse path")
+                try:
+                    self.active_path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if _is_reparse_path(self.active_path):
+                        raise OSError("clone launch state is a reparse path")
+            except OSError as exc:
+                raise DataCloneError("Clone startup state could not be protected.", "blocked_audit") from exc
         atomic_write_text(self.active_path, json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
 
     def load(self) -> dict[str, Any] | None:
+        if not self.protected:
+            try:
+                self.active_path.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise DataCloneError("Clone startup state could not be read.", "blocked_audit") from exc
+            if _is_reparse_path(self.active_path):
+                raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
         try:
             value = json.loads(self.active_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -359,6 +389,54 @@ class CloneJobStore:
         except (OSError, json.JSONDecodeError) as exc:
             raise DataCloneError("O registro local de clonagem está inválido; não inicie outra operação.", "blocked_audit") from exc
         return value if isinstance(value, dict) else None
+
+    def _cancel_request_path(self, job_id: str, *, allow_missing: bool = False) -> Path | None:
+        if self.protected or not re.fullmatch(r"[a-f0-9]{32}", job_id):
+            raise DataCloneError("A solicitação de cancelamento não é segura.", "blocked_cancel_gate")
+        try:
+            self.job_root.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                try:
+                    self.job_root.parent.lstat()
+                except FileNotFoundError:
+                    return None
+                except OSError as exc:
+                    raise DataCloneError("Clone startup state is not safe.", "blocked_audit") from exc
+                if _is_reparse_path(self.job_root.parent) or not self.job_root.parent.is_dir():
+                    raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
+                return None
+            raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
+        except OSError as exc:
+            raise DataCloneError("Clone startup state is not safe.", "blocked_audit") from exc
+        if _is_reparse_path(self.job_root) or not self.job_root.is_dir():
+            raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
+        return self.job_root / f"cancel-{job_id}.request"
+
+    def request_cancel(self, job_id: str) -> None:
+        marker = self._cancel_request_path(job_id)
+        try:
+            descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return
+        except OSError as exc:
+            raise DataCloneError("Clone cancellation could not be protected.", "blocked_cancel_gate") from exc
+        try:
+            os.close(descriptor)
+        except OSError as exc:
+            raise DataCloneError("Clone cancellation could not be protected.", "blocked_cancel_gate") from exc
+
+    def cancel_requested(self, job_id: str) -> bool:
+        marker = self._cancel_request_path(job_id, allow_missing=True)
+        if marker is None:
+            return False
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise DataCloneError("Clone cancellation state could not be read safely.", "blocked_cancel_gate") from exc
+        return True
 
     def update(self, job_id: str, **fields: Any) -> dict[str, Any]:
         state = self.load()
@@ -409,10 +487,8 @@ class CloneJobStore:
                 owner_sid = owner_file.read_text(encoding="ascii").strip()
                 if owner_sid_override and owner_sid.casefold() != owner_sid_override.casefold():
                     raise OSError("owner override does not match protected binding")
-            elif create and owner_sid_override:
-                # First-use bootstrap: the current Windows SID comes from the
-                # read-only ACL inventory and is pinned by the elevated local
-                # installer before it launches the worker.
+            elif owner_sid_override:
+                # Before first-install binding, use the current SID from Windows' ACL inventory.
                 owner_sid = owner_sid_override
             else:
                 raise OSError("owner binding is missing")
@@ -1089,6 +1165,7 @@ class FirstPartyDataCloneProvider:
         self.runtime_stage_preparer = runtime_stage_preparer or _prepare_runtime_stage
         self.runtime_security_verifier = runtime_security_verifier or verify_clone_runtime_security
         self.store = CloneJobStore(self.root, protected=True)
+        self.launch_store = CloneJobStore(self.root)
         self._pending_state: dict[str, Any] | None = None
         self._cancel_pending = False
         self._launch_guard = threading.Lock()
@@ -1178,6 +1255,21 @@ class FirstPartyDataCloneProvider:
         if not capabilities["available"]:
             raise DiskCloneBlocked(capabilities["blocker"], "blocked_backend")
         prior = self.store.load()
+        launch_prior = self.launch_store.load()
+        if (
+            prior
+            and launch_prior
+            and prior.get("job_id") == launch_prior.get("job_id")
+            and prior.get("state") not in ACTIVE_STATES | {"partial"}
+        ):
+            launch_prior = None
+        if launch_prior and launch_prior.get("state") in ACTIVE_STATES:
+            if _process_is_running(launch_prior.get("launcher_pid")) is not False:
+                raise DiskCloneBlocked("A clone is already starting in this vault.", "blocked_active_job")
+            launch_prior.update(state="failed", error="The clone launch process ended before worker startup was recorded.")
+            self.launch_store.new_job(launch_prior)
+        elif launch_prior and launch_prior.get("state") == "partial":
+            raise DiskCloneBlocked("A previous clone is partial. Review its result before retrying.", "blocked_active_job")
         prior_needs_review = bool(
             prior
             and prior.get("phase") in {"SNAPSHOT", "TARGET_PREPARE", "COPY", "VERIFY", "CLEANUP"}
@@ -1193,16 +1285,12 @@ class FirstPartyDataCloneProvider:
             "schema": 1,
             "job_id": job_id,
             "state": "starting",
+            "launcher_pid": os.getpid(),
             "phase": "PRECHECK",
             "created_at": _utc_now(),
             "updated_at": _utc_now(),
             "mode": MODE_LABEL,
             "bootable": False,
-            "source": _public_disk(source),
-            "target": _public_disk(target),
-            "protected": _public_disk(protected),
-            "source_layout_sha256": _layout_digest(source),
-            "protected_layout_sha256": _layout_digest(protected),
             "target_destroyed": False,
             "progress": {"files": 0, "bytes": 0},
             "result": None,
@@ -1210,7 +1298,10 @@ class FirstPartyDataCloneProvider:
         }
         self._cancel_pending = False
         self._pending_state = state
+        launch_state_saved = False
         try:
+            self.launch_store.new_job(state)
+            launch_state_saved = True
             runtime_security = self.runtime_security_verifier()
             if not runtime_security.ready:
                 if not runtime_security.installable:
@@ -1219,24 +1310,23 @@ class FirstPartyDataCloneProvider:
                 # exact staged bytes, pins them under ProgramData, and then
                 # launches only the protected copy under the same UAC consent.
                 self.runtime_stage_preparer(self.root)
-                if self._cancel_pending:
-                    state.update(state="cancelled", error="Cancelled before the target was changed.")
+                if self._cancel_requested():
+                    state.update(state="cancelled", cancel_requested=True, error="Cancelled before the target was changed.")
                     self._pending_state = state
+                    self.launch_store.new_job(state)
                     return self.monitor()
                 fresh = self._roles()
                 if tuple(_identity_digest(disk) for disk in fresh[:3]) != initial_roles:
                     raise DiskCloneBlocked("The source, target, or protected disk identity changed while L-vault prepared the clone.", "blocked_identity")
                 if (_layout_digest(fresh[0]), _layout_digest(fresh[2])) != initial_layouts:
                     raise DiskCloneBlocked("The Kingston or protected HGST layout changed while L-vault prepared the clone.", "blocked_identity")
-                source, target, protected = fresh[:3]
-                state.update(
-                    source=_public_disk(source),
-                    target=_public_disk(target),
-                    protected=_public_disk(protected),
-                    source_layout_sha256=_layout_digest(source),
-                    protected_layout_sha256=_layout_digest(protected),
-                )
+                if self._cancel_requested():
+                    state.update(state="cancelled", cancel_requested=True, error="Cancelled before the target was changed.")
+                    self._pending_state = state
+                    self.launch_store.new_job(state)
+                    return self.monitor()
                 self._pending_state = state
+                self.launch_store.new_job(state)
                 runtime_security = self.runtime_security_verifier()
                 if not runtime_security.installable:
                     raise DiskCloneBlocked("The protected L-vault clone runtime failed its Windows safety checks.", "blocked_backend")
@@ -1249,18 +1339,30 @@ class FirstPartyDataCloneProvider:
             # inventory; the elevated installer writes the protected binding.
             self._cancel_gate = self.store.cancel_gate(job_id, create=True, owner_sid_override=caller_sid)
             self._cancel_gate_job_id = job_id
-            if self._cancel_pending:
+            if self._cancel_requested():
                 self._cancel_gate.signal_cancel()
-                state.update(state="cancelled", error="Cancelled before the target was changed.")
+                state.update(state="cancelled", cancel_requested=True, error="Cancelled before the target was changed.")
                 self._pending_state = state
+                self.launch_store.new_job(state)
                 self._cancel_gate.close()
                 self._cancel_gate = None
                 self._cancel_gate_job_id = None
+                return self.monitor()
+            state["worker_starting"] = True
+            self.launch_store.new_job(state)
+            if self._cancel_requested():
+                self._cancel_gate.signal_cancel()
+                state.update(state="cancelled", cancel_requested=True, error="Cancelled before the target was changed.")
+                self.launch_store.new_job(state)
+                self._pending_state = state
                 return self.monitor()
             if runtime_security.ready:
                 self.worker_launcher(self.root, job_id)
             else:
                 self.installer_launcher(self.root, job_id, caller_sid)
+            if self._cancel_requested() and self._cancel_gate is not None:
+                with self._cancel_gate.locked():
+                    self._cancel_gate.signal_cancel()
         except Exception as exc:
             if self._cancel_gate is not None:
                 if not state.get("target_destroyed"):
@@ -1274,8 +1376,11 @@ class FirstPartyDataCloneProvider:
                 self._cancel_gate_job_id = None
             failure_state = str(getattr(exc, "state", "blocked_elevation"))
             failure_reason = str(getattr(exc, "reason", "Não foi possível iniciar o trabalhador elevado."))
-            state.update(state="cancelled" if self._cancel_pending else "blocked", phase="PRECHECK", error=failure_reason)
-            if self._cancel_pending:
+            cancel_requested = self._cancel_requested()
+            state.update(state="cancelled" if cancel_requested else "blocked", phase="PRECHECK", error=failure_reason)
+            if launch_state_saved:
+                self.launch_store.new_job(state)
+            if cancel_requested:
                 self._pending_state = state
                 return self.monitor()
             if isinstance(exc, DiskCloneBlocked):
@@ -1283,11 +1388,77 @@ class FirstPartyDataCloneProvider:
             raise DiskCloneBlocked(failure_reason, failure_state) from exc
         return self.monitor()
 
+    def _launch_cancel_requested(self, state: dict[str, Any]) -> bool:
+        if state.get("cancel_requested") is True:
+            return True
+        job_id = state.get("job_id")
+        if not isinstance(job_id, str):
+            return False
+        try:
+            marker_exists = self.launch_store.cancel_requested(job_id)
+        except DataCloneError:
+            return True
+        if marker_exists:
+            return True
+        try:
+            launch_state = self.launch_store.load()
+        except DataCloneError:
+            return False
+        return bool(
+            launch_state
+            and launch_state.get("job_id") == job_id
+            and launch_state.get("cancel_requested") is True
+        )
+
+    @staticmethod
+    def _launch_record_preempts_protected(
+        launch_state: dict[str, Any] | None,
+        protected_state: dict[str, Any] | None,
+    ) -> bool:
+        if not launch_state or not launch_state.get("launcher_pid"):
+            return False
+        if protected_state is None:
+            return True
+        if launch_state.get("job_id") == protected_state.get("job_id") or protected_state.get("state") in ACTIVE_STATES:
+            return False
+        try:
+            launch_created = datetime.fromisoformat(launch_state["created_at"])
+            protected_created = datetime.fromisoformat(protected_state["created_at"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if launch_created.utcoffset() is None or protected_created.utcoffset() is None:
+            return False
+        return launch_created > protected_created
+
+    def _cancel_requested(self) -> bool:
+        return self._cancel_pending or bool(
+            self._pending_state and self._launch_cancel_requested(self._pending_state)
+        )
+
     def monitor(self) -> dict[str, Any]:
-        state = self.store.load()
+        protected_state = self.store.load()
+        launch_state = self.launch_store.load()
+        state = protected_state
+        state_store = self.store
+        if self._launch_record_preempts_protected(launch_state, protected_state):
+            state = launch_state
+            state_store = self.launch_store
+        elif state is None:
+            state = launch_state
+            state_store = self.launch_store
         if state is None and self._pending_state is not None:
             state = dict(self._pending_state)
         if state:
+            if state_store is self.launch_store and state.get("launcher_pid") and not state.get("worker_pid"):
+                running = _process_is_running(state.get("launcher_pid"))
+                if running is False and state.get("state") in ACTIVE_STATES:
+                    state = dict(state)
+                    was_cancelled = self._launch_cancel_requested(state) or state.get("state") == "cancelling"
+                    state.update(
+                        state="cancelled" if was_cancelled else "failed",
+                        error="The clone launch process ended before worker startup was recorded.",
+                    )
+                    self.launch_store.new_job(state)
             if state.get("state") in ACTIVE_STATES and state.get("worker_pid"):
                 running = _process_is_running(state.get("worker_pid"))
                 if running is False:
@@ -1303,6 +1474,9 @@ class FirstPartyDataCloneProvider:
                         error="O trabalhador terminou inesperadamente; revise a operação e os temporários locais.",
                         updated_at=_utc_now(),
                     )
+            if state.get("state") in ACTIVE_STATES and self._launch_cancel_requested(state):
+                state = dict(state)
+                state["state"] = "cancelling"
             if self._cancel_pending and self._pending_state and state.get("job_id") == self._pending_state.get("job_id") and state.get("state") in ACTIVE_STATES:
                 state = dict(state)
                 state["state"] = "cancelling"
@@ -1355,7 +1529,13 @@ class FirstPartyDataCloneProvider:
         return self.monitor()
 
     def cancel(self) -> dict[str, Any]:
-        state = self.store.load()
+        protected_state = self.store.load()
+        launch_state = self.launch_store.load()
+        state = protected_state
+        if self._launch_record_preempts_protected(launch_state, protected_state):
+            state = launch_state
+        elif state is None:
+            state = launch_state
         if state is None and self._pending_state and self._pending_state.get("state") in ACTIVE_STATES:
             if self._pending_state.get("target_destroyed") or self._pending_state.get("phase") in {"TARGET_PREPARE", "CLEANUP"}:
                 raise DiskCloneBlocked("Target preparation has started, so cancellation is no longer available safely.", "blocked_cancel_too_late")
@@ -1363,6 +1543,30 @@ class FirstPartyDataCloneProvider:
             if self._cancel_gate is not None and self._cancel_gate_job_id == self._pending_state.get("job_id"):
                 with self._cancel_gate.locked():
                     self._cancel_gate.signal_cancel()
+            return self.monitor()
+        if state and state.get("launcher_pid") and not state.get("worker_pid") and state.get("state") in ACTIVE_STATES:
+            if _process_is_running(state.get("launcher_pid")) is False:
+                return self.monitor()
+            job_id = str(state["job_id"])
+            self.launch_store.request_cancel(job_id)
+            self.launch_store.update(job_id, state="cancelling", cancel_requested=True)
+            if self._pending_state and self._pending_state.get("job_id") == job_id:
+                self._cancel_pending = True
+            if state.get("worker_starting"):
+                try:
+                    runtime_security = self.runtime_security_verifier()
+                    owner_sid = str(runtime_security.evidence.get("caller_sid", ""))
+                    if re.fullmatch(r"S-1-\d+(?:-\d+)+", owner_sid):
+                        with self.store.cancel_gate(
+                            job_id,
+                            create=False,
+                            owner_sid_override=owner_sid,
+                        ) as gate:
+                            with gate.locked():
+                                gate.signal_cancel()
+                except (CloneCancelGateError, DataCloneError, OSError):
+                    # The durable launch-state request is retried by the process starting the worker.
+                    pass
             return self.monitor()
         if not state or state.get("state") not in ACTIVE_STATES:
             raise DiskCloneBlocked("Não há uma clonagem ativa para cancelar.", "blocked_active_job")

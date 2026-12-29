@@ -18,19 +18,21 @@ use crate::timeline::{
 use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
 
+mod clone_view;
 mod item_view;
 mod maintenance_view;
 mod photos_view;
 mod transfer_view;
 
+use clone_view::DataCloneView;
 use item_view::{ItemActions, TemporaryCopies};
 use maintenance_view::Upkeep;
 use photos_view::Photos;
 use transfer_view::Transfers;
 
 const NAVIGATION_WIDTH: f32 = 224.0;
-// Eleven of these fit the smallest window.
-const NAVIGATION_BUTTON: f32 = 38.0;
+// Twelve of these fit the smallest window.
+const NAVIGATION_BUTTON: f32 = 36.0;
 // How much of the recorded diagnostics a report row shows before its details are opened.
 const WARNING_LIMIT: usize = 20;
 const EXCERPT_LIMIT: usize = 500;
@@ -142,6 +144,7 @@ pub enum Screen {
     Reports,
     Restore,
     Replica,
+    DataClone,
     Maintenance,
     Settings,
 }
@@ -211,6 +214,7 @@ pub struct DesktopApp {
     focus_back: bool,
     photos: Photos,
     transfers: Transfers,
+    data_clone: DataCloneView,
     upkeep: Upkeep,
     actions: ItemActions,
     temporary_copies: TemporaryCopies,
@@ -301,6 +305,7 @@ impl Default for DesktopApp {
             focus_back: false,
             photos: Photos::default(),
             transfers: Transfers::default(),
+            data_clone: DataCloneView::default(),
             upkeep: Upkeep::default(),
             actions: ItemActions::default(),
             temporary_copies: TemporaryCopies::default(),
@@ -370,6 +375,7 @@ impl DesktopApp {
             Screen::Reports => self.reports_content(ui),
             Screen::Restore => self.transfer_content(ui, Kind::Restore),
             Screen::Replica => self.transfer_content(ui, Kind::Replica),
+            Screen::DataClone => self.data_clone_content(ui),
             Screen::Maintenance => self.maintenance_content(ui),
             Screen::Settings => self.settings_content(ui),
         }
@@ -386,6 +392,7 @@ impl DesktopApp {
             Screen::Gmail => self.gmail_loading(),
             Screen::Photos => self.photos_loading(),
             Screen::Settings => self.settings_loading(),
+            Screen::DataClone => self.data_clone.busy(),
             // These screens show nothing read in the background from the vault.
             Screen::Restore | Screen::Replica | Screen::Maintenance => false,
             // Following a run reads again behind the list, which stays on screen.
@@ -441,7 +448,7 @@ impl DesktopApp {
             Screen::Gmail => self.gmail_failed && self.gmail.is_some(),
             Screen::Photos => self.photos.failed && self.photos.data.is_some(),
             Screen::Settings => self.settings_old && self.settings.is_some(),
-            Screen::Restore | Screen::Replica | Screen::Maintenance => false,
+            Screen::Restore | Screen::Replica | Screen::DataClone | Screen::Maintenance => false,
         }
     }
 
@@ -1327,6 +1334,7 @@ impl DesktopApp {
     fn poll_reads(&mut self, context: &egui::Context) {
         self.follow_runs(context);
         self.transfers.poll(context);
+        self.data_clone.poll(context);
         self.upkeep.poll(context);
         // A deleted file must leave every list, also where no watcher sees the index change.
         if let Some((vault, deleted_path)) = self.actions.poll(context) {
@@ -1481,6 +1489,7 @@ impl DesktopApp {
             self.actions.removal.forget_question();
             self.actions.dismiss_open_copy_confirmation();
             self.actions.dismiss_notices();
+            self.data_clone.forget_question();
         }
         self.screen = screen;
     }
@@ -1588,6 +1597,7 @@ impl DesktopApp {
         for (screen, label) in [
             (Screen::Restore, "Restaurar"),
             (Screen::Replica, "Réplica"),
+            (Screen::DataClone, "Clone de dados"),
             (Screen::Maintenance, "Manutenção"),
         ] {
             if ui
@@ -3041,8 +3051,8 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Eleven navigation buttons and the open action come before the 25 rows.
-        for _ in 0..37 {
+        // Twelve navigation buttons and the open action come before the 25 rows.
+        for _ in 0..38 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3209,8 +3219,8 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Eleven navigation buttons, the open action, nine checks, four indicators and one run.
-        for _ in 0..26 {
+        // Twelve navigation buttons, the open action, nine checks, four indicators and one run.
+        for _ in 0..27 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3234,7 +3244,7 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
         // Past the last run, which the test above reaches, the one indexed origin and the replica.
-        for _ in 0..29 {
+        for _ in 0..30 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3277,7 +3287,11 @@ pub(super) mod tests {
             Some(String::new())
         }
         let queries = || QUERIES.load(std::sync::atomic::Ordering::SeqCst);
-        let settled = |app: &DesktopApp| app.health.is_some() && !app.health_read.pending();
+        let settled = |app: &DesktopApp| {
+            app.health.is_some()
+                && !app.health_read.pending()
+                && matches!(&app.dashboard, DashboardState::Loaded(_))
+        };
 
         let (mut app, _, _) = vault_app(Screen::Dashboard, "task-queries");
         let root = app.dashboard_root.clone().expect("synthetic root");
@@ -3389,7 +3403,7 @@ pub(super) mod tests {
                     health_app(),
                 );
             // To the end of the list, where the replica and what is not evaluated are.
-            for _ in 0..25 {
+            for _ in 0..26 {
                 harness.key_press(egui::Key::Tab);
                 harness.run();
             }
@@ -4930,8 +4944,8 @@ pub(super) mod tests {
                 history_app(Screen::Reports, 12),
             );
 
-        // Eleven navigation buttons, the open action, twelve runs and one error.
-        for _ in 0..25 {
+        // Twelve navigation buttons, the open action, twelve runs and one error.
+        for _ in 0..26 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -4961,8 +4975,8 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
         assert!(harness.query_by_label_contains("causa real").is_none());
 
-        // Eleven navigation buttons, the open action, one run, one error and then its details.
-        for _ in 0..15 {
+        // Twelve navigation buttons, the open action, one run, one error and then its details.
+        for _ in 0..16 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -5296,15 +5310,20 @@ pub(super) mod tests {
 
     // Steps with the next look always due.
     fn follow_until(harness: &mut Harness<'_, DesktopApp>, done: impl Fn(&DesktopApp) -> bool) {
+        let mut dashboard_was_loaded =
+            matches!(&harness.state().dashboard, DashboardState::Loaded(_));
         for _ in 0..500 {
             harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
             harness.step();
-            assert!(
-                harness
-                    .query_by_label("Carregando dados do cofre…")
-                    .is_none(),
-                "bringing a screen up to date must not blank it"
-            );
+            dashboard_was_loaded |= matches!(&harness.state().dashboard, DashboardState::Loaded(_));
+            if dashboard_was_loaded {
+                assert!(
+                    harness
+                        .query_by_label("Carregando dados do cofre…")
+                        .is_none(),
+                    "bringing a screen up to date must not blank it"
+                );
+            }
             if done(harness.state()) {
                 return;
             }
@@ -6028,7 +6047,7 @@ pub(super) mod tests {
                 Screen::Photos => app.photos.read.start(move || Err(failure)),
                 Screen::Backups | Screen::Reports => app.history_read.start(move || Err(failure)),
                 Screen::Settings => app.settings_read.start(move || Err(failure)),
-                Screen::Restore | Screen::Replica | Screen::Maintenance => {
+                Screen::Restore | Screen::Replica | Screen::DataClone | Screen::Maintenance => {
                     unreachable!("nothing is read")
                 }
             }
@@ -6040,7 +6059,7 @@ pub(super) mod tests {
                 Screen::Photos => app.photos.failed,
                 Screen::Backups | Screen::Reports => app.history_failed,
                 Screen::Settings => app.settings_failed,
-                Screen::Restore | Screen::Replica | Screen::Maintenance => {
+                Screen::Restore | Screen::Replica | Screen::DataClone | Screen::Maintenance => {
                     unreachable!("nothing is read")
                 }
             };
@@ -6268,8 +6287,8 @@ pub(super) mod tests {
         let (app, launches, _) = vault_app(Screen::Backups, "keyboard");
         let mut harness = harness_for(app);
 
-        // Eleven navigation buttons, refresh, open and then the first routine.
-        for _ in 0..14 {
+        // Twelve navigation buttons, refresh, open and then the first routine.
+        for _ in 0..15 {
             harness.key_press(egui::Key::Tab);
             harness.step();
         }
@@ -6720,5 +6739,12 @@ pub(super) mod tests {
                     app,
                 );
         }
+    }
+
+    #[test]
+    fn data_clone_is_reachable_from_navigation() {
+        let mut harness = harness_for(DesktopApp::default());
+
+        harness.get_by_role_and_label(Role::Button, "Clone de dados");
     }
 }

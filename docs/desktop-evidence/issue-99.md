@@ -37,6 +37,12 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - `dashboard-open-warning-dark` renders the Dashboard with a disposable fixture vault after requesting to open a generic file. Cancel is focused; no plaintext copy is created and the default-app handler is not called.
 - Both states are captured at 1280×800 and 900×620. Their screenshots are published in the CI artifact and are not committed.
 
+## Data Clone (CI artifact only)
+
+- `data-clone-dark` renders the native screen with a synthetic vault and synthetic source, target, and protected-disk labels.
+- The view shows the readiness check and the typed confirmation requirement. It does not run the provider or touch a physical disk.
+- Both 1280×800 and 900×620 renders are published in the CI artifact and are not committed.
+
 ## Validation limits
 
 The screenshot is a headless render of the app UI, not a capture of the Windows window. A real Windows screen-reader session and Windows system text scaling were not tested. All screenshot values and filenames are synthetic.

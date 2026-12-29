@@ -251,6 +251,7 @@ pub struct Outcome {
     pub code: Option<i32>,
     /// The last lines it printed.
     pub output: String,
+    /// Empty when a short read-only command was captured without a vault log.
     pub log: PathBuf,
 }
 
@@ -262,11 +263,28 @@ pub fn run(
     task: &Task,
     arguments: &[OsString],
 ) -> Result<Outcome, String> {
+    let mut options: Vec<OsString> = task.flags.iter().map(OsString::from).collect();
+    options.extend_from_slice(arguments);
+    if task.command == "data-clone-status" {
+        let captured = runner::run_capture(program, root, task.command, &options)
+            .map_err(|error| format!("Não foi possível iniciar a linha de comando: {error}."))?;
+        let mut output = String::from_utf8_lossy(&captured.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&captured.stderr);
+        if !stderr.is_empty() {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&stderr);
+        }
+        return Ok(Outcome {
+            code: captured.status.code(),
+            output,
+            log: PathBuf::new(),
+        });
+    }
     let started = if task.rootless {
         runner::launch_rootless(program, root, task.command)
     } else {
-        let mut options: Vec<OsString> = task.flags.iter().map(OsString::from).collect();
-        options.extend_from_slice(arguments);
         runner::launch_command(program, root, task.command, &options)
     };
     let (done, log) = started
@@ -287,6 +305,35 @@ pub fn run(
         None => tail(&log).map_err(unreadable)?,
     };
     Ok(Outcome { code, output, log })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_data_clone_status_does_not_leave_a_log_in_the_vault() {
+        let root = std::env::temp_dir().join(format!(
+            "lvault-data-clone-status-log-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("db")).expect("create synthetic vault");
+        std::fs::write(root.join("db/localvault.sqlite"), "").expect("create synthetic index");
+        let task = Task {
+            group: "Clone de dados",
+            label: "Operação do clone de dados",
+            detail: "Consulta de estado",
+            command: "data-clone-status",
+            flags: &[],
+            rootless: false,
+        };
+
+        assert!(run(&root.join("missing-localvault.exe"), &root, &task, &[]).is_err());
+        assert!(!root.join("logs").exists());
+
+        std::fs::remove_dir_all(root).expect("remove synthetic vault");
+    }
 }
 
 fn tail(log: &Path) -> io::Result<String> {

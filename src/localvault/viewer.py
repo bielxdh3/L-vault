@@ -230,17 +230,17 @@ def _clone_status_for_owner(value):
 def _safe_clone_error(exc: Exception) -> str:
     state = str(getattr(exc, "state", ""))
     return {
-        "blocked_confirmation": "Type CLONE to authorize erasing the Seagate target.",
-        "blocked_backend": "Windows cloning requirements are unavailable.",
-        "blocked_cancel_too_late": "Target preparation has started, so cancellation is no longer available safely.",
-        "blocked_active_job": "A previous clone is active or incomplete. Review its status before starting again.",
-        "blocked_vss_recovery": "The previous Windows snapshot needs safe cleanup before another clone can start.",
-        "blocked_elevation": "Windows did not grant the required permission. The target was not changed.",
-        "blocked_audit": "L-vault could not validate the clone audit state. No new operation was started.",
-        "blocked_identity": "L-vault could not uniquely confirm the source, target, and protected disks. No new operation was started.",
-        "partial": "The target may contain an incomplete clone. Review it before any retry.",
-        "failed": "The clone failed. Review the local operation details before trying again.",
-    }.get(state, "L-vault could not start the clone. Review disk readiness and local operation details.")
+        "blocked_confirmation": "Digite CLONE para autorizar o apagamento do disco Seagate.",
+        "blocked_backend": "Os requisitos de clonagem do Windows não estão disponíveis.",
+        "blocked_cancel_too_late": "A preparação do destino já começou; o cancelamento não é mais seguro.",
+        "blocked_active_job": "Há uma clonagem anterior ativa ou incompleta. Revise o estado antes de iniciar outra.",
+        "blocked_vss_recovery": "O snapshot anterior do Windows precisa ser limpo antes de iniciar outra clonagem.",
+        "blocked_elevation": "O Windows não concedeu a permissão necessária. O destino não foi alterado.",
+        "blocked_audit": "O L-vault não conseguiu validar o estado de auditoria da clonagem. Nenhuma operação foi iniciada.",
+        "blocked_identity": "O L-vault não conseguiu confirmar de forma única os discos de origem, destino e proteção. Nenhuma operação foi iniciada.",
+        "partial": "O destino pode conter uma clonagem incompleta. Revise-o antes de tentar novamente.",
+        "failed": "A clonagem falhou. Revise os detalhes locais da operação antes de tentar novamente.",
+    }.get(state, "O L-vault não conseguiu iniciar a clonagem. Revise a prontidão dos discos e os detalhes locais da operação.")
 
 
 def recovery_dashboard_data(p: VaultPaths) -> dict[str, Any]:
