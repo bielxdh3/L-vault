@@ -1,15 +1,21 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use super::{Reader, announced};
+use super::{Reader, Stamp, announced};
 use crate::dashboard::DashboardError;
 use crate::resilience::{ResilienceData, read_resilience};
+use crate::watch::{Version, Watch};
+
+const MINIMUM_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct ResilienceView {
     pub(super) data: Option<ResilienceData>,
     read: Reader<ResilienceData>,
-    failed: bool,
+    stamp: Stamp,
+    last_started: Option<Instant>,
+    pub(super) failed: bool,
 }
 
 impl Default for ResilienceView {
@@ -17,27 +23,47 @@ impl Default for ResilienceView {
         Self {
             data: None,
             read: Reader::new("lvault-resilience-read"),
+            stamp: Stamp::default(),
+            last_started: None,
             failed: false,
         }
     }
 }
 
 impl ResilienceView {
-    pub(super) fn load(&mut self, root: PathBuf, program: fn() -> Option<PathBuf>) {
-        self.failed = false;
-        let Some(program) = program() else {
-            self.read = Reader::new("lvault-resilience-read");
-            self.failed = true;
+    pub(super) fn load(
+        &mut self,
+        watch: &Watch,
+        root: PathBuf,
+        program: fn() -> Option<PathBuf>,
+    ) {
+        if self.read.pending() {
             return;
-        };
-        self.read.start(move || {
-            read_resilience(&program, &root).map_err(|_| DashboardError::IndexUnreadable)
+        }
+        let program = program();
+        let read = self.stamp.before(watch, &root, move |root| {
+            let Some(program) = program else {
+                return Err(DashboardError::IndexUnreadable);
+            };
+            read_resilience(&program, root).map_err(|_| DashboardError::IndexUnreadable)
         });
+        self.last_started = Some(Instant::now());
+        self.read.start(read);
+    }
+
+    pub(super) fn refresh_due(&self, version: Option<Version>) -> bool {
+        !self.read.pending()
+            && self.stamp.outdated(version)
+            && self
+                .last_started
+                .is_none_or(|started| started.elapsed() >= MINIMUM_REFRESH_INTERVAL)
     }
 
     pub(super) fn forget(&mut self) {
         self.data = None;
         self.read = Reader::new("lvault-resilience-read");
+        self.stamp = Stamp::default();
+        self.last_started = None;
         self.failed = false;
     }
 
@@ -45,6 +71,7 @@ impl ResilienceView {
         let Some(result) = self.read.poll(context) else {
             return;
         };
+        self.stamp.finish(result.is_ok());
         self.failed = result.is_err();
         if let Ok(data) = result {
             self.data = Some(data);
@@ -53,6 +80,12 @@ impl ResilienceView {
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
         let title = match &self.data {
+            Some(data) if self.failed => {
+                format!("Resiliência indicativa · {}/100 · leitura anterior", data.score)
+            }
+            Some(data) if self.read.pending() => {
+                format!("Resiliência indicativa · {}/100 · atualizando", data.score)
+            }
             Some(data) => format!("Resiliência indicativa · {}/100", data.score),
             None if self.read.pending() => "Resiliência · carregando".to_owned(),
             None => "Resiliência · indisponível".to_owned(),
@@ -97,46 +130,70 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
         "Cópias independentes: {}",
         data.independent_copy_count
     ));
-    for copy in &data.copies {
-        ui.label(format!(
-            "Cópia: {} · domínio de falha: {} · mídia: {}",
-            copy.copy_id,
-            copy.failure_domain
-                .as_deref()
-                .unwrap_or("domínio não informado"),
-            copy.media_type.as_deref().unwrap_or("mídia não informada")
-        ));
-        ui.label(format!(
-            "Fora do dispositivo: {} · fora do local: {} · fonte: {}",
-            bool_label(copy.off_device),
-            bool_label(copy.off_site),
-            source_label(&copy.evidence_source)
-        ));
-        ui.label(format!(
-            "Backup: {} · alcance: {} · verificação: {}",
-            state_label(&copy.freshness_status),
-            state_label(&copy.reachability_status),
-            state_label(&copy.verification_status)
-        ));
-        if let Some(timestamp) = &copy.freshness_timestamp {
-            ui.label(format!("Backup em: {timestamp}"));
+    if !data.copies.is_empty() {
+        section_heading(ui, "Cópias");
+        for (index, copy) in data.copies.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(6.0);
+            }
+            ui.label(format!(
+                "Cópia: {} · domínio de falha: {} · mídia: {}",
+                copy.copy_id,
+                copy.failure_domain
+                    .as_deref()
+                    .unwrap_or("domínio não informado"),
+                copy.media_type.as_deref().unwrap_or("mídia não informada")
+            ));
+            ui.label(format!(
+                "Fora do dispositivo: {} · fora do local: {} · fonte: {}",
+                bool_label(copy.off_device),
+                bool_label(copy.off_site),
+                source_label(&copy.evidence_source)
+            ));
+            ui.label(format!(
+                "Backup: {} · alcance: {} · verificação: {}",
+                state_label(&copy.freshness_status),
+                state_label(&copy.reachability_status),
+                state_label(&copy.verification_status)
+            ));
+            if let Some(timestamp) = &copy.freshness_timestamp {
+                ui.label(format!("Backup em: {timestamp}"));
+            }
+            if let Some(timestamp) = &copy.verification_timestamp {
+                ui.label(format!("Verificação em: {timestamp}"));
+            }
         }
-        if let Some(timestamp) = &copy.verification_timestamp {
-            ui.label(format!("Verificação em: {timestamp}"));
+    }
+    if !data.topology_config_errors.is_empty() {
+        section_heading(ui, "Problemas na topologia");
+        for (index, error) in data.topology_config_errors.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(6.0);
+            }
+            ui.label(format!("Problema: {}", error.message));
+            ui.label(format!("Ação: {}", error.action));
         }
     }
-    for error in &data.topology_config_errors {
-        ui.label(format!("Problema: {}", error.message));
-        ui.label(format!("Ação: {}", error.action));
+    if !data.deductions.is_empty() {
+        section_heading(ui, "Deduções");
+        for (index, deduction) in data.deductions.iter().enumerate() {
+            if index > 0 {
+                ui.add_space(6.0);
+            }
+            ui.label(format!(
+                "−{} pontos: {}",
+                deduction.points, deduction.reason
+            ));
+            ui.label(format!("Ação: {}", deduction.action));
+        }
     }
-    for deduction in &data.deductions {
-        ui.label(format!(
-            "−{} pontos: {}",
-            deduction.points, deduction.reason
-        ));
-        ui.label(format!("Ação: {}", deduction.action));
-    }
+    ui.add_space(8.0);
     ui.label(&data.advisory_note);
+}
+
+fn section_heading(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(label).strong());
 }
 
 fn bool_label(value: Option<bool>) -> &'static str {
@@ -261,6 +318,7 @@ mod tests {
         harness.get_by_role_and_label(Role::Label, "Backup: 7/20");
         harness.get_by_role_and_label(Role::Label, "Restauração: 0/50");
         harness.get_by_role_and_label(Role::Label, "Cópias independentes: 2");
+        harness.get_by_role_and_label(Role::Label, "Cópias");
         harness.get_by_label(
             "Cópia: vault · domínio de falha: workstation-disk · mídia: internal-disk",
         );
@@ -268,9 +326,11 @@ mod tests {
             "Cópia: archive · domínio de falha: cloud-account · mídia: object-storage",
         );
         harness.get_by_label("Problema: Entrada inválida em backup_topology.copies[2].");
+        harness.get_by_role_and_label(Role::Label, "Problemas na topologia");
         harness.get_by_label("Ação: Revise a configuração das cópias.");
         harness
             .get_by_label("−25 pontos: O status do exercício de restauração não foi registrado.");
+        harness.get_by_role_and_label(Role::Label, "Deduções");
         harness.get_by_label("Pontuação indicativa; não garante recuperação.");
 
         harness
@@ -322,5 +382,53 @@ mod tests {
         harness.get_by_role_and_label(Role::Label, "Backup: 0/20");
         harness.get_by_role_and_label(Role::Label, "Restauração: 0/50");
         harness.get_by_role_and_label(Role::Label, "Cópias independentes: 0");
+    }
+
+    #[test]
+    fn failed_resilience_read_stays_visible_and_retries_after_the_minimum_interval() {
+        use std::time::Instant;
+
+        let mut view = ResilienceView {
+            data: Some(fixture()),
+            failed: true,
+            ..ResilienceView::default()
+        };
+        view.stamp.finish(false);
+        view.last_started = Some(Instant::now());
+
+        assert!(!view.refresh_due(None));
+        view.last_started = Some(Instant::now() - super::MINIMUM_REFRESH_INTERVAL);
+        assert!(view.refresh_due(None));
+
+        let mut harness =
+            Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
+        harness.get_by_label("Resiliência indicativa · 33/100 · leitura anterior");
+    }
+
+    #[test]
+    fn load_does_not_queue_while_a_resilience_read_is_in_flight() {
+        use std::path::PathBuf;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crate::watch::Watch;
+
+        let (release, wait) = mpsc::channel();
+        let (completed, done) = mpsc::channel();
+        let mut view = ResilienceView::default();
+        view.read.start(move || {
+            wait.recv().expect("release the in-flight resilience read");
+            let data = fixture();
+            completed.send(()).expect("report the completed fixture read");
+            Ok(data)
+        });
+        assert!(view.read.pending());
+
+        view.load(&Watch::default(), PathBuf::from("synthetic-vault"), || None);
+
+        assert!(view.read.queued.is_none());
+        release.send(()).expect("complete the in-flight resilience read");
+        done.recv_timeout(Duration::from_secs(2))
+            .expect("the in-flight resilience read completes");
     }
 }

@@ -450,7 +450,8 @@ impl DesktopApp {
     fn shows_an_old_read(&self) -> bool {
         match self.screen {
             Screen::Dashboard => {
-                self.dashboard_failed && matches!(self.dashboard, DashboardState::Loaded(_))
+                (self.dashboard_failed && matches!(self.dashboard, DashboardState::Loaded(_)))
+                    || (self.resilience.failed && self.resilience.data.is_some())
             }
             Screen::Health => self.health_failed && self.health.is_some(),
             Screen::Backups | Screen::Reports => self.history_failed && self.history.is_some(),
@@ -1329,7 +1330,7 @@ impl DesktopApp {
             .dashboard_stamp
             .before(&self.watch, &root, read_dashboard);
         self.dashboard_read.start(dashboard);
-        self.resilience.load(root.clone(), self.program);
+        self.resilience.load(&self.watch, root.clone(), self.program);
         self.dashboard = if self.dashboard_read.pending() {
             DashboardState::Loading
         } else {
@@ -1463,7 +1464,10 @@ impl DesktopApp {
                 .dashboard_stamp
                 .before(&self.watch, root, read_dashboard);
             self.dashboard_read.start(read);
-            self.resilience.load(root.to_path_buf(), self.program);
+        }
+        if self.resilience.refresh_due(version) {
+            self.resilience
+                .load(&self.watch, root.to_path_buf(), self.program);
         }
         if self.health_stamp.outdated(version) && !self.health_read.pending() {
             let health = self.health_reader();
@@ -6120,6 +6124,19 @@ pub(super) mod tests {
             assert!(!harness.state().shows_an_old_read());
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn dashboard_announces_when_it_shows_an_old_resilience_score() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "resilience-old-read");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        app.resilience.data = Some(resilience_view::fixture());
+        app.resilience.failed = true;
+
+        let harness = harness_for(app);
+
+        harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
