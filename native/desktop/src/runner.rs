@@ -214,9 +214,10 @@ pub(crate) fn run_capture_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    let mut stdin = child.stdin.take().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::BrokenPipe, "stdin was not available")
-    })?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "stdin was not available"))?;
     if let Err(error) = stdin.write_all(input) {
         drop(stdin);
         let _ = child.kill();

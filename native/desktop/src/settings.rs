@@ -108,7 +108,11 @@ impl SettingsDraft {
             gmail_credentials_file: config.gmail_credentials_file.clone(),
             gmail_token_file: config.gmail_token_file.clone(),
             source_sync_enabled: config.source_sync_enabled,
-            sources: config.sources.iter().map(|source| source.path.clone()).collect(),
+            sources: config
+                .sources
+                .iter()
+                .map(|source| source.path.clone())
+                .collect(),
             more_sources: config.more_sources,
             tasks: config.tasks.clone(),
             more_tasks: config.more_tasks,
@@ -155,7 +159,13 @@ impl SettingsDraft {
                 || task.days.iter().any(|day| {
                     !matches!(
                         day.as_str(),
-                        "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday"
+                        "Sunday"
+                            | "Monday"
+                            | "Tuesday"
+                            | "Wednesday"
+                            | "Thursday"
+                            | "Friday"
+                            | "Saturday"
                     )
                 })
             {

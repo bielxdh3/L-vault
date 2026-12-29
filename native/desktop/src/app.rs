@@ -1337,7 +1337,9 @@ impl DesktopApp {
         if self.settings_editor.poll(context)
             && let Some(root) = self.dashboard_root.clone()
         {
-            let read = self.settings_stamp.before(&self.watch, &root, read_settings);
+            let read = self
+                .settings_stamp
+                .before(&self.watch, &root, read_settings);
             self.settings_read.start(read);
         }
         // A deleted file must leave every list, also where no watcher sees the index change.
@@ -2164,7 +2166,12 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     }
     for (index, task) in enabled_tasks.enumerate() {
         let when = if task.frequency == "weekly" && !task.days.is_empty() {
-            format!("{} às {} ({})", task.frequency, task.time, task.days.join(", "))
+            format!(
+                "{} às {} ({})",
+                task.frequency,
+                task.time,
+                task.days.join(", ")
+            )
         } else {
             format!("{} às {}", task.frequency, task.time)
         };
@@ -6377,8 +6384,8 @@ pub(super) mod tests {
                 tls_certfile: String::new(),
                 tls_keyfile: String::new(),
                 gmail_api_enabled: true,
-                gmail_credentials_file:
-                    "C:/synthetic-vault/config/google_oauth_client_secret.json".to_owned(),
+                gmail_credentials_file: "C:/synthetic-vault/config/google_oauth_client_secret.json"
+                    .to_owned(),
                 gmail_token_file: "C:/synthetic-vault/config/gmail_token.json".to_owned(),
                 source_sync_enabled: true,
                 sources: vec![folder("C:/synthetic/Downloads", FolderState::Found)],
@@ -6565,7 +6572,9 @@ pub(super) mod tests {
                 assert_eq!(image.dimensions(), (width.into(), height.into()));
                 let name = format!("settings-editor-{shade}-{width}x{height}.png");
                 if let Some(path) = evidence_path(&name) {
-                    image.save(path).expect("save settings editor screenshot evidence");
+                    image
+                        .save(path)
+                        .expect("save settings editor screenshot evidence");
                 }
             }
         }

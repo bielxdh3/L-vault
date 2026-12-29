@@ -61,7 +61,10 @@ impl SettingsView {
             self.password_confirmation.clear();
             if result.is_ok() {
                 self.password_open = false;
-                self.notice = Some(("Senha alterada. As sessões do painel web foram invalidadas.", true));
+                self.notice = Some((
+                    "Senha alterada. As sessões do painel web foram invalidadas.",
+                    true,
+                ));
                 refresh = true;
             } else {
                 self.notice = Some(("Não foi possível salvar a senha.", false));
@@ -187,7 +190,10 @@ impl SettingsView {
                     )
                     .clicked();
                 cancel_password = ui
-                    .add_enabled(!self.password_save.pending(), egui::Button::new("Cancelar senha"))
+                    .add_enabled(
+                        !self.password_save.pending(),
+                        egui::Button::new("Cancelar senha"),
+                    )
                     .clicked();
             });
             if save_password {
@@ -215,9 +221,8 @@ impl SettingsView {
             }
         };
         self.notice = None;
-        self.config_save.start(move || {
-            run_cli_input(program, &root, "settings-write", &[], input.as_bytes())
-        });
+        self.config_save
+            .start(move || run_cli_input(program, &root, "settings-write", &[], input.as_bytes()));
     }
 
     fn start_password_save(&mut self, root: PathBuf, program: fn() -> Option<PathBuf>) {
@@ -273,7 +278,13 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
         root,
         &["pem", "crt"],
     );
-    file_path_field(ui, "Chave TLS", &mut draft.tls_keyfile, root, &["pem", "key"]);
+    file_path_field(
+        ui,
+        "Chave TLS",
+        &mut draft.tls_keyfile,
+        root,
+        &["pem", "key"],
+    );
 
     ui.add_space(16.0);
     heading(ui, "Gmail");
@@ -296,7 +307,10 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
 
     ui.add_space(16.0);
     heading(ui, "Fontes do Takeout");
-    ui.checkbox(&mut draft.source_sync_enabled, "Sincronizar fontes automaticamente");
+    ui.checkbox(
+        &mut draft.source_sync_enabled,
+        "Sincronizar fontes automaticamente",
+    );
     let can_change_source_count = draft.more_sources == 0;
     let mut remove_source = None;
     for index in 0..draft.sources.len() {
@@ -349,10 +363,20 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
                 })
                 .response
                 .labelled_by(label.id);
-            text_field(ui, &format!("Horário: {}", task.name), &mut task.time, false);
+            text_field(
+                ui,
+                &format!("Horário: {}", task.name),
+                &mut task.time,
+                false,
+            );
             if task.frequency == "weekly" {
                 let mut days = task.days.join(", ");
-                if text_field(ui, &format!("Dias da semana: {}", task.name), &mut days, false) {
+                if text_field(
+                    ui,
+                    &format!("Dias da semana: {}", task.name),
+                    &mut days,
+                    false,
+                ) {
                     task.days = days
                         .split(',')
                         .map(str::trim)
