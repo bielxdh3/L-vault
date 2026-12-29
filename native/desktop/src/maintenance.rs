@@ -304,11 +304,7 @@ pub fn run(
         Some(summary) => summary,
         None => tail(&log).map_err(unreadable)?,
     };
-    Ok(Outcome {
-        code,
-        output,
-        log,
-    })
+    Ok(Outcome { code, output, log })
 }
 
 #[cfg(test)]
