@@ -6370,6 +6370,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn settings_editor_exposes_named_configuration_and_password_fields() {
+        let mut harness = harness_for(settings_app(synthetic_settings()));
+
+        press(&mut harness, "Editar configuraÃ§Ã£o");
+        for label in [
+            "EndereÃ§o do painel",
+            "Porta",
+            "Arquivo de credenciais Gmail",
+            "Arquivo de token Gmail",
+            "Fonte 1",
+        ] {
+            harness.get_by_role_and_label(Role::TextInput, label);
+        }
+
+        press(&mut harness, "Alterar senha");
+        harness.get_by_role_and_label(Role::TextInput, "Nova senha");
+        harness.get_by_role_and_label(Role::TextInput, "Confirmar senha");
+    }
+
+    #[test]
     fn an_unreadable_configuration_shows_no_default_in_its_place() {
         let mut settings = synthetic_settings();
         settings.config = None;
