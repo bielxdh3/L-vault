@@ -6482,8 +6482,8 @@ pub(super) mod tests {
         harness.get_by_role_and_label(Role::TextInput, "Dias da semana: Weekly Takeout Import");
 
         press(&mut harness, "Alterar senha");
-        harness.get_by_role_and_label(Role::TextInput, "Nova senha");
-        harness.get_by_role_and_label(Role::TextInput, "Confirmar senha");
+        harness.get_by_role_and_label(Role::PasswordInput, "Nova senha");
+        harness.get_by_role_and_label(Role::PasswordInput, "Confirmar senha");
     }
 
     #[test]
