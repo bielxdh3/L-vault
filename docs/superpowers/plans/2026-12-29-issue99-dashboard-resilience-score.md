@@ -58,8 +58,8 @@
 
 - [x] Add `parse_resilience_payload_preserves_component_and_copy_values`, `parse_resilience_payload_preserves_empty_topology`, and `rejects_incomplete_resilience_payload` for valid, empty, malformed, unexpected-schema, and missing-field payloads.
 - [x] Add a compiling default parser stub so hosted CI reports behavior assertion failures rather than compile errors.
-- [ ] Push the parser test-first checkpoint and confirm the named behavior failures in hosted CI.
-- [ ] Implement bounded JSON parsing and preserve the score/evidence values without interpreting paths or secrets.
+- [x] Push the parser test-first checkpoint; run 578 Rust desktop tests reported 217 passed and exactly the 3 new parser tests failed against the default result.
+- [x] Implement bounded JSON parsing and preserve score/evidence values without interpreting paths or secrets.
 - [ ] Push the parser checkpoint and confirm the Rust contract tests pass.
 
 ### Task 3: Render the Dashboard score and evidence

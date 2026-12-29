@@ -1,3 +1,13 @@
+use std::path::Path;
+
+use yaml_rust2::Yaml;
+
+use crate::{runner, yaml};
+
+const MAX_PAYLOAD_BYTES: usize = 128 * 1024;
+const MAX_COPIES: usize = 20;
+const MAX_DEDUCTIONS: usize = 9;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ComponentScore {
     pub score: u64,
@@ -148,5 +158,161 @@ mod tests {
 }
 
 pub(crate) fn parse_resilience_payload(_payload: &str) -> Result<ResilienceData, String> {
-    Ok(ResilienceData::default())
+    let value = yaml::load_json(_payload)
+        .ok_or_else(|| "A resposta da pontuação não contém JSON válido.".to_owned())?;
+    if value["schema"].as_i64() != Some(1) {
+        return Err("A versão da resposta da pontuação não é compatível.".to_owned());
+    }
+
+    let topology = component(&value["topology"], "topology", 30)?;
+    let backup_evidence = component(&value["backup_evidence"], "backup_evidence", 20)?;
+    let restore_evidence = component(&value["restore_evidence"], "restore_evidence", 50)?;
+    let score = integer(&value, "score", 100)?;
+    if score != topology.score + backup_evidence.score + restore_evidence.score {
+        return Err("A pontuação não corresponde aos totais dos componentes.".to_owned());
+    }
+
+    let copies = value["copies"]
+        .as_vec()
+        .ok_or_else(|| "A resposta não contém uma lista de cópias.".to_owned())?;
+    if copies.len() > MAX_COPIES {
+        return Err("A resposta contém cópias demais.".to_owned());
+    }
+    let copies = copies.iter().map(copy_evidence).collect::<Result<Vec<_>, _>>()?;
+
+    let independent_copy_count = integer(&value, "independent_copy_count", MAX_COPIES as u64)?;
+    if independent_copy_count > copies.len() as u64 {
+        return Err("A contagem de domínios independentes é inválida.".to_owned());
+    }
+    let topology_config_errors = value["topology_config_errors"]
+        .as_vec()
+        .ok_or_else(|| "A resposta não contém a lista de erros de topologia.".to_owned())?
+        .iter()
+        .map(topology_error)
+        .collect::<Result<Vec<_>, _>>()?;
+    let deductions = value["deductions"]
+        .as_vec()
+        .ok_or_else(|| "A resposta não contém a lista de deduções.".to_owned())?;
+    if deductions.len() > MAX_DEDUCTIONS {
+        return Err("A resposta contém deduções demais.".to_owned());
+    }
+    let deductions = deductions
+        .iter()
+        .map(score_deduction)
+        .collect::<Result<Vec<_>, _>>()?;
+    let advisory_note = required_text(&value, "advisory_note", 256)?;
+
+    Ok(ResilienceData {
+        score,
+        topology,
+        backup_evidence,
+        restore_evidence,
+        independent_copy_count,
+        copies,
+        topology_config_errors,
+        deductions,
+        advisory_note,
+    })
+}
+
+pub(crate) fn read_resilience(
+    program: &Path,
+    root: &Path,
+) -> Result<ResilienceData, String> {
+    let output = runner::run_capture(program, root, "dashboard-resilience", &[])
+        .map_err(|_| "Não foi possível consultar a pontuação de resiliência.".to_owned())?;
+    if !output.status.success() {
+        return Err("Não foi possível consultar a pontuação de resiliência.".to_owned());
+    }
+    if output.stdout.len() > MAX_PAYLOAD_BYTES {
+        return Err("A resposta da pontuação ultrapassa o limite permitido.".to_owned());
+    }
+    let payload = String::from_utf8(output.stdout)
+        .map_err(|_| "A resposta da pontuação não está em UTF-8 válido.".to_owned())?;
+    parse_resilience_payload(&payload)
+}
+
+fn component(value: &Yaml, name: &str, expected_max: u64) -> Result<ComponentScore, String> {
+    let max_score = integer(value, "max_score", expected_max)?;
+    if max_score != expected_max {
+        return Err(format!("O limite do componente {name} é inválido."));
+    }
+    Ok(ComponentScore {
+        score: integer(value, "score", max_score)?,
+        max_score,
+    })
+}
+
+fn integer(value: &Yaml, field: &str, max: u64) -> Result<u64, String> {
+    value[field]
+        .as_i64()
+        .filter(|number| *number >= 0 && (*number as u64) <= max)
+        .map(|number| number as u64)
+        .ok_or_else(|| format!("O campo {field} da pontuação é inválido."))
+}
+
+fn required_text(value: &Yaml, field: &str, max: usize) -> Result<String, String> {
+    value[field]
+        .as_str()
+        .filter(|text| !text.is_empty() && text.chars().count() <= max)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("O campo {field} da pontuação é inválido."))
+}
+
+fn optional_text(value: &Yaml, field: &str, max: usize) -> Result<Option<String>, String> {
+    match &value[field] {
+        Yaml::BadValue | Yaml::Null => Ok(None),
+        Yaml::String(text) if text.chars().count() <= max => Ok(Some(text.clone())),
+        _ => Err(format!("O campo {field} da cópia é inválido.")),
+    }
+}
+
+fn optional_bool(value: &Yaml, field: &str) -> Result<Option<bool>, String> {
+    match &value[field] {
+        Yaml::BadValue | Yaml::Null => Ok(None),
+        Yaml::Boolean(enabled) => Ok(Some(*enabled)),
+        _ => Err(format!("O campo {field} da cópia é inválido.")),
+    }
+}
+
+fn copy_evidence(value: &Yaml) -> Result<CopyEvidence, String> {
+    if value.as_hash().is_none() {
+        return Err("A resposta contém uma cópia inválida.".to_owned());
+    }
+    Ok(CopyEvidence {
+        copy_id: required_text(value, "copy_id", 64)?,
+        failure_domain: optional_text(value, "failure_domain", 128)?,
+        media_type: optional_text(value, "media_type", 64)?,
+        off_device: optional_bool(value, "off_device")?,
+        off_site: optional_bool(value, "off_site")?,
+        evidence_source: required_text(value, "evidence_source", 32)?,
+        freshness_status: required_text(value, "freshness_status", 32)?,
+        freshness_timestamp: optional_text(value, "freshness_timestamp", 64)?,
+        reachability_status: required_text(value, "reachability_status", 32)?,
+        verification_status: required_text(value, "verification_status", 32)?,
+        verification_timestamp: optional_text(value, "verification_timestamp", 64)?,
+    })
+}
+
+fn topology_error(value: &Yaml) -> Result<TopologyError, String> {
+    if value.as_hash().is_none() {
+        return Err("A resposta contém um erro de topologia inválido.".to_owned());
+    }
+    Ok(TopologyError {
+        message: required_text(value, "message", 512)?,
+        action: required_text(value, "action", 256)?,
+    })
+}
+
+fn score_deduction(value: &Yaml) -> Result<ScoreDeduction, String> {
+    if value.as_hash().is_none() {
+        return Err("A resposta contém uma dedução inválida.".to_owned());
+    }
+    Ok(ScoreDeduction {
+        factor: required_text(value, "factor", 64)?,
+        component: required_text(value, "component", 64)?,
+        points: integer(value, "points", 100)?,
+        reason: required_text(value, "reason", 512)?,
+        action: required_text(value, "action", 512)?,
+    })
 }
