@@ -6391,6 +6391,7 @@ pub(super) mod tests {
                 allow_lan: false,
                 tls_certfile: String::new(),
                 tls_keyfile: String::new(),
+                null_text_fields: Default::default(),
                 gmail_api_enabled: true,
                 gmail_credentials_file: "C:/synthetic-vault/config/google_oauth_client_secret.json"
                     .to_owned(),

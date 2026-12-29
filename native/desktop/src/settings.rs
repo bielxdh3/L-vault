@@ -47,6 +47,15 @@ pub struct Task {
     pub days: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NullTextFields {
+    pub host: bool,
+    pub tls_certfile: bool,
+    pub tls_keyfile: bool,
+    pub gmail_credentials_file: bool,
+    pub gmail_token_file: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskDraft {
     pub key: String,
@@ -89,6 +98,7 @@ pub struct ConfigData {
     pub allow_lan: bool,
     pub tls_certfile: String,
     pub tls_keyfile: String,
+    pub null_text_fields: NullTextFields,
     pub gmail_api_enabled: bool,
     pub gmail_credentials_file: String,
     pub gmail_token_file: String,
@@ -130,17 +140,39 @@ pub struct SettingsDraft {
 }
 
 impl SettingsDraft {
-    pub fn from_config(config: &ConfigData) -> Self {
+    pub fn from_config(config: &ConfigData, root: &Path) -> Self {
+        let default_credentials = display(&root.join("config/google_oauth_client_secret.json"));
+        let default_token = display(&root.join("config/gmail_token.json"));
         Self {
-            host: config.host.clone(),
+            host: if config.null_text_fields.host {
+                "127.0.0.1".to_owned()
+            } else {
+                config.host.clone()
+            },
             port: config.port.to_string(),
             tls_enabled: config.tls_enabled,
             allow_lan: config.allow_lan,
-            tls_certfile: config.tls_certfile.clone(),
-            tls_keyfile: config.tls_keyfile.clone(),
+            tls_certfile: if config.null_text_fields.tls_certfile {
+                String::new()
+            } else {
+                config.tls_certfile.clone()
+            },
+            tls_keyfile: if config.null_text_fields.tls_keyfile {
+                String::new()
+            } else {
+                config.tls_keyfile.clone()
+            },
             gmail_api_enabled: config.gmail_api_enabled,
-            gmail_credentials_file: config.gmail_credentials_file.clone(),
-            gmail_token_file: config.gmail_token_file.clone(),
+            gmail_credentials_file: if config.null_text_fields.gmail_credentials_file {
+                default_credentials
+            } else {
+                config.gmail_credentials_file.clone()
+            },
+            gmail_token_file: if config.null_text_fields.gmail_token_file {
+                default_token
+            } else {
+                config.gmail_token_file.clone()
+            },
             source_sync_enabled: config.source_sync_enabled,
             sources: config
                 .sources
@@ -436,11 +468,8 @@ fn shown_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> 
     Some(value(mapping, key)?.map_or_else(|| default.to_owned(), shown))
 }
 
-fn shown_or_non_null(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> {
-    match value(mapping, key)? {
-        None | Some(Yaml::Null) => Some(default.to_owned()),
-        Some(value) => Some(shown(value)),
-    }
+fn is_null(mapping: Option<&Yaml>, key: &str) -> Option<bool> {
+    Some(matches!(value(mapping, key)?, Some(Yaml::Null)))
 }
 
 fn flag_or(mapping: Option<&Yaml>, key: &str, default: bool) -> Option<bool> {
@@ -535,15 +564,22 @@ fn parse_config(text: &str, home: Option<&Path>, root: &Path) -> Option<ConfigDa
     let default_token = display(&root.join("config/gmail_token.json"));
 
     Some(ConfigData {
-        host: shown_or_non_null(viewer, "host", "127.0.0.1")?,
+        host: shown_or(viewer, "host", "127.0.0.1")?,
         port: port_or(viewer, 8787)?,
         tls_enabled: flag_or(viewer, "tls_enabled", false)?,
         allow_lan: flag_or(viewer, "allow_lan", false)?,
-        tls_certfile: shown_or_non_null(viewer, "tls_certfile", "")?,
-        tls_keyfile: shown_or_non_null(viewer, "tls_keyfile", "")?,
+        tls_certfile: shown_or(viewer, "tls_certfile", "")?,
+        tls_keyfile: shown_or(viewer, "tls_keyfile", "")?,
+        null_text_fields: NullTextFields {
+            host: is_null(viewer, "host")?,
+            tls_certfile: is_null(viewer, "tls_certfile")?,
+            tls_keyfile: is_null(viewer, "tls_keyfile")?,
+            gmail_credentials_file: is_null(gmail, "credentials_file")?,
+            gmail_token_file: is_null(gmail, "token_file")?,
+        },
         gmail_api_enabled: flag_or(gmail, "api_enabled", false)?,
-        gmail_credentials_file: shown_or_non_null(gmail, "credentials_file", &default_credentials)?,
-        gmail_token_file: shown_or_non_null(gmail, "token_file", &default_token)?,
+        gmail_credentials_file: shown_or(gmail, "credentials_file", &default_credentials)?,
+        gmail_token_file: shown_or(gmail, "token_file", &default_token)?,
         source_sync_enabled: flag_or(source_sync, "enabled", true)?,
         more_sources,
         sources: sources
@@ -1064,19 +1100,36 @@ mod tests {
         )
         .expect("parse settings with empty YAML scalar values");
 
-        assert_eq!(config.host, "127.0.0.1");
-        assert!(config.tls_certfile.is_empty());
-        assert!(config.tls_keyfile.is_empty());
+        assert_eq!(config.host, "None");
+        assert_eq!(config.tls_certfile, "None");
+        assert_eq!(config.tls_keyfile, "None");
+        assert_eq!(config.gmail_credentials_file, "None");
+        assert_eq!(config.gmail_token_file, "None");
         assert_eq!(
-            config.gmail_credentials_file,
+            config.null_text_fields,
+            NullTextFields {
+                host: true,
+                tls_certfile: true,
+                tls_keyfile: true,
+                gmail_credentials_file: true,
+                gmail_token_file: true,
+            }
+        );
+
+        let draft = SettingsDraft::from_config(&config, &root);
+        assert_eq!(draft.host, "127.0.0.1");
+        assert!(draft.tls_certfile.is_empty());
+        assert!(draft.tls_keyfile.is_empty());
+        assert_eq!(
+            draft.gmail_credentials_file,
             display(&root.join("config/google_oauth_client_secret.json"))
         );
         assert_eq!(
-            config.gmail_token_file,
+            draft.gmail_token_file,
             display(&root.join("config/gmail_token.json"))
         );
 
-        let json = SettingsDraft::from_config(&config)
+        let json = draft
             .to_json()
             .expect("serialize settings without turning empty values into paths");
         assert!(json.contains(r#""host":"127.0.0.1""#));

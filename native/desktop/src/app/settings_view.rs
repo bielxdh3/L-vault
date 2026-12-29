@@ -118,7 +118,7 @@ impl SettingsView {
         });
         if open_editor {
             if let Some(config) = settings.config.as_ref() {
-                self.draft = Some(SettingsDraft::from_config(config));
+                self.draft = Some(SettingsDraft::from_config(config, root));
                 self.notice = None;
             }
         }
