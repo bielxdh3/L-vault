@@ -90,10 +90,8 @@ mod tests {
         let view = ResilienceView {
             data: Some(fixture()),
         };
-        let mut harness = Harness::new_ui_state(
-            |ui, view: &mut ResilienceView| view.show(ui),
-            view,
-        );
+        let mut harness =
+            Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
 
         let heading = harness.get_by_label("Resiliência · 33/100");
         heading.click();
@@ -107,9 +105,8 @@ mod tests {
         harness.get_by_label("archive · cloud-account · object-storage");
         harness.get_by_label("Problema: Entrada inválida em backup_topology.copies[2].");
         harness.get_by_label("Ação: Revise a configuração das cópias.");
-        harness.get_by_label(
-            "−25 pontos: O status do exercício de restauração não foi registrado.",
-        );
+        harness
+            .get_by_label("−25 pontos: O status do exercício de restauração não foi registrado.");
         harness.get_by_label("Pontuação indicativa; não garante recuperação.");
 
         harness.key_press(egui::Key::Enter);
@@ -141,10 +138,8 @@ mod tests {
                 ..ResilienceData::default()
             }),
         };
-        let mut harness = Harness::new_ui_state(
-            |ui, view: &mut ResilienceView| view.show(ui),
-            view,
-        );
+        let mut harness =
+            Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
 
         harness.get_by_label("Resiliência · 0/100").click();
         harness.step();

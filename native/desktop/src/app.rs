@@ -831,15 +831,13 @@ impl DesktopApp {
                 );
                 None
             }
-            DashboardState::Loaded(data) => {
-                render_dashboard_data(
-                    ui,
-                    data,
-                    has_vault,
-                    item_actions_enabled,
-                    &mut self.resilience,
-                )
-            }
+            DashboardState::Loaded(data) => render_dashboard_data(
+                ui,
+                data,
+                has_vault,
+                item_actions_enabled,
+                &mut self.resilience,
+            ),
         };
         match action {
             Some(DashboardAction::OpenMedia(source)) => self.open_dashboard_media(ui, source),
@@ -3227,7 +3225,9 @@ pub(super) mod tests {
             harness.get_by_label("Resiliência · 33/100").click();
             harness.step();
 
-            let image = harness.render().expect("render the dashboard resilience score");
+            let image = harness
+                .render()
+                .expect("render the dashboard resilience score");
             assert_eq!(image.dimensions(), (width as u32, height as u32));
             if let Some(path) =
                 evidence_path(&format!("dashboard-resilience-dark-{width}x{height}.png"))
