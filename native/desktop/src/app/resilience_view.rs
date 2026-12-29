@@ -246,6 +246,7 @@ mod tests {
     fn dashboard_resilience_exposes_score_topology_errors_and_deductions() {
         let view = ResilienceView {
             data: Some(fixture()),
+            ..ResilienceView::default()
         };
         let mut harness =
             Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
@@ -298,6 +299,7 @@ mod tests {
                 advisory_note: "Pontuação indicativa; não garante recuperação.".to_owned(),
                 ..ResilienceData::default()
             }),
+            ..ResilienceView::default()
         };
         let mut harness =
             Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
