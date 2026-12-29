@@ -49,7 +49,13 @@ fn a_vault_without_configuration_shows_the_defaults() {
     let tasks: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
     assert_eq!(
         tasks,
-        ["Daily Backup", "Weekly Takeout Import", "Verify Weekly"]
+        [
+            "Daily Backup",
+            "Weekly Takeout Import",
+            "Verify Weekly",
+            "Weekly Restore Drill",
+            "Legacy Bootable Disk Clone"
+        ]
     );
 }
 
@@ -97,8 +103,11 @@ fn configured_values_replace_the_defaults() {
     assert_eq!(
         tasks,
         [
+            "Daily Backup daily 02:00",
             "Weekly Takeout Import weekly 03:00",
             "Verify Weekly weekly 06:30",
+            "Weekly Restore Drill weekly 05:00",
+            "Legacy Bootable Disk Clone daily 03:00",
             "extra daily 03:00"
         ]
     );
@@ -241,14 +250,28 @@ fn config_of(text: &str) -> lvault_desktop::settings::ConfigData {
 }
 
 #[test]
-fn a_disabled_task_is_ignored_whatever_its_other_fields_hold() {
+fn disabled_tasks_remain_available_for_editing_even_with_non_text_fields() {
     let config = config_of(
         "automation:\n  tasks:\n    daily_backup: {enabled: false, name: [a], time: {b: 1}}\n    \
          off: {enabled: no, frequency: []}\n",
     );
 
     let names: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
-    assert_eq!(names, ["Weekly Takeout Import", "Verify Weekly"]);
+    assert_eq!(
+        names,
+        [
+            "(valor não textual)",
+            "Weekly Takeout Import",
+            "Verify Weekly",
+            "Weekly Restore Drill",
+            "Legacy Bootable Disk Clone",
+            "False",
+        ]
+    );
+    assert!(!config.tasks[0].enabled);
+    assert_eq!(config.tasks[0].time, "(valor não textual)");
+    assert!(!config.tasks[5].enabled);
+    assert_eq!(config.tasks[5].frequency, "(valor não textual)");
 }
 
 #[test]
@@ -284,9 +307,9 @@ fn a_file_full_of_tasks_is_read_in_one_pass() {
 
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     assert_eq!(config.tasks.len(), TASK_LIMIT);
-    // Three defaults are enabled besides the configured ones.
-    assert_eq!(config.more_tasks, count + 3 - TASK_LIMIT);
-    assert_eq!(config.tasks[3].name, "t0");
+    // All five defaults remain available for editing alongside configured tasks.
+    assert_eq!(config.more_tasks, count + 5 - TASK_LIMIT);
+    assert_eq!(config.tasks[5].name, "t0");
 }
 
 #[test]

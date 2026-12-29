@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -173,6 +174,203 @@ def load_config(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     if not config_file.exists():
         return default_config(root)
     return _deep_merge(default_config(root), yaml.safe_load(config_file.read_text(encoding="utf-8")) or {})
+
+
+def write_desktop_settings(root: Path, payload: Any) -> None:
+    """Update the desktop's allowlisted settings without replacing unrelated configuration."""
+    if type(payload) is not dict or set(payload) != {
+        "viewer",
+        "gmail",
+        "source_sync",
+        "automation",
+    }:
+        raise ValueError("Invalid desktop settings.")
+
+    viewer = payload["viewer"]
+    gmail = payload["gmail"]
+    source_sync = payload["source_sync"]
+    automation = payload["automation"]
+    if type(viewer) is not dict or set(viewer) != {
+        "host",
+        "port",
+        "tls_enabled",
+        "allow_lan",
+        "tls_certfile",
+        "tls_keyfile",
+    }:
+        raise ValueError("Invalid desktop settings.")
+    if type(gmail) is not dict or set(gmail) != {
+        "api_enabled",
+        "credentials_file",
+        "token_file",
+    }:
+        raise ValueError("Invalid desktop settings.")
+    if type(source_sync) is not dict or set(source_sync) != {"enabled", "google_takeout_sources"}:
+        raise ValueError("Invalid desktop settings.")
+    if type(automation) is not dict or set(automation) != {"tasks"}:
+        raise ValueError("Invalid desktop settings.")
+
+    def text(value: Any, name: str, *, allow_empty: bool = False) -> str:
+        if type(value) is not str or len(value) > 4096 or (
+            not allow_empty and not value.strip()
+        ):
+            raise ValueError(f"Invalid {name}.")
+        return value
+
+    host = text(viewer["host"], "viewer host")
+    port = viewer["port"]
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid viewer port.")
+    for flag in (viewer["tls_enabled"], viewer["allow_lan"], gmail["api_enabled"], source_sync["enabled"]):
+        if type(flag) is not bool:
+            raise ValueError("Invalid desktop setting.")
+    tls_certfile = text(viewer["tls_certfile"], "TLS certificate path", allow_empty=True)
+    tls_keyfile = text(viewer["tls_keyfile"], "TLS key path", allow_empty=True)
+    credentials_file = text(gmail["credentials_file"], "Gmail credentials path", allow_empty=True)
+    token_file = text(gmail["token_file"], "Gmail token path", allow_empty=True)
+
+    sources = source_sync["google_takeout_sources"]
+    if type(sources) is not list or len(sources) > 20:
+        raise ValueError("Invalid Takeout source list.")
+    sources = [text(source, "Takeout source path") for source in sources]
+
+    task_updates = automation["tasks"]
+    if type(task_updates) is not list or len(task_updates) > 8:
+        raise ValueError("Invalid scheduled task list.")
+    checked_tasks: list[dict[str, Any]] = []
+    seen_task_keys: set[str] = set()
+    for task in task_updates:
+        if type(task) is not dict or not {
+            "key",
+            "enabled",
+            "name",
+            "frequency",
+            "time",
+        } <= set(task):
+            raise ValueError("Invalid scheduled task.")
+        if set(task) - {"key", "enabled", "name", "frequency", "time", "days"}:
+            raise ValueError("Invalid scheduled task.")
+        key = text(task["key"], "scheduled task key")
+        if key in seen_task_keys:
+            raise ValueError("Duplicate scheduled task key.")
+        seen_task_keys.add(key)
+        if type(task["enabled"]) is not bool:
+            raise ValueError("Invalid scheduled task state.")
+        name = text(task["name"], "scheduled task name")
+        frequency = task["frequency"]
+        if type(frequency) is not str or frequency not in {"daily", "weekly"}:
+            raise ValueError("Invalid scheduled task frequency.")
+        time = task["time"]
+        if (
+            type(time) is not str
+            or len(time) != 5
+            or time[2] != ":"
+            or not (
+                time[:2].isdigit()
+                and time[3:].isdigit()
+                and 0 <= int(time[:2]) <= 23
+                and 0 <= int(time[3:]) <= 59
+            )
+        ):
+            raise ValueError("Invalid scheduled task time.")
+        update: dict[str, Any] = {
+            "key": key,
+            "enabled": task["enabled"],
+            "name": name,
+            "frequency": frequency,
+            "time": time,
+        }
+        if "days" in task:
+            days = task["days"]
+            if type(days) is not list or any(
+                type(day) is not str
+                or day not in {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
+                for day in days
+            ):
+                raise ValueError("Invalid scheduled task days.")
+            update["days"] = days
+        checked_tasks.append(update)
+
+    root = Path(root).expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError("Vault root is not a directory.")
+    config_path = paths(root).config / "config.yaml"
+    config_dir = config_path.parent
+    if config_dir.is_symlink() or (config_dir.exists() and not config_dir.is_dir()):
+        raise ValueError("Configuration folder is not a regular folder.")
+    if config_path.is_symlink() or (config_path.exists() and not config_path.is_file()):
+        raise ValueError("Configuration file is not a regular file.")
+
+    if config_path.exists():
+        try:
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            raise ValueError("Existing configuration cannot be read safely.") from exc
+        if config is None:
+            config = {}
+        if type(config) is not dict:
+            raise ValueError("Existing configuration cannot be edited safely.")
+    else:
+        config = {}
+    for section in ("viewer", "gmail", "source_sync", "automation"):
+        if section not in config:
+            config[section] = {}
+        elif type(config[section]) is not dict:
+            raise ValueError("Existing configuration cannot be edited safely.")
+
+    configured_sources = config["source_sync"].get(
+        "google_takeout_sources", default_config(root)["source_sync"]["google_takeout_sources"]
+    )
+    if type(configured_sources) is not list:
+        raise ValueError("Existing Takeout sources cannot be edited safely.")
+    if len(configured_sources) > 20 and len(sources) != 20:
+        raise ValueError("The extra Takeout sources must be preserved.")
+    config["viewer"].update(
+        host=host,
+        port=port,
+        tls_enabled=viewer["tls_enabled"],
+        allow_lan=viewer["allow_lan"],
+        tls_certfile=tls_certfile,
+        tls_keyfile=tls_keyfile,
+    )
+    config["gmail"].update(
+        api_enabled=gmail["api_enabled"],
+        credentials_file=credentials_file,
+        token_file=token_file,
+    )
+    config["source_sync"].update(enabled=source_sync["enabled"])
+    config["source_sync"]["google_takeout_sources"] = (
+        sources + configured_sources[20:] if len(configured_sources) > 20 else sources
+    )
+    if "tasks" not in config["automation"]:
+        config["automation"]["tasks"] = deepcopy(DEFAULT_CONFIG["automation"]["tasks"])
+    configured_tasks = config["automation"].get("tasks")
+    if type(configured_tasks) is not dict:
+        raise ValueError("Existing scheduled tasks cannot be edited safely.")
+    for key, default_task in DEFAULT_CONFIG["automation"]["tasks"].items():
+        configured_tasks.setdefault(key, deepcopy(default_task))
+    for update in checked_tasks:
+        configured = configured_tasks.get(update["key"])
+        if type(configured) is not dict:
+            raise ValueError("A scheduled task no longer exists.")
+        for key in ("enabled", "name", "frequency", "time", "days"):
+            if key in update:
+                configured[key] = update[key]
+
+    config_dir.mkdir(parents=True, exist_ok=True)
+    rendered = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=".localvault_config_", suffix=".part", dir=config_dir
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(rendered)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, config_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

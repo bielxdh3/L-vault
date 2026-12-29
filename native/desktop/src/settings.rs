@@ -14,7 +14,7 @@ use crate::dashboard::DashboardError;
 use crate::yaml;
 
 const FILE_LIMIT: u64 = 1_048_576;
-/// As the web page, which lists the first enabled tasks only.
+/// Only the first configured tasks are shown and editable in the desktop screen.
 pub const TASK_LIMIT: usize = 8;
 /// Only the first sources are looked up: each one costs filesystem calls and a row on screen.
 pub const SOURCE_LIMIT: usize = 20;
@@ -39,9 +39,55 @@ pub struct Folder {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Task {
+    pub key: String,
+    pub enabled: bool,
     pub name: String,
     pub frequency: String,
     pub time: String,
+    pub days: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NullTextFields {
+    pub host: bool,
+    pub tls_certfile: bool,
+    pub tls_keyfile: bool,
+    pub gmail_credentials_file: bool,
+    pub gmail_token_file: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskDraft {
+    pub key: String,
+    pub enabled: bool,
+    pub name: String,
+    pub frequency: String,
+    pub time: String,
+    pub days_text: String,
+}
+
+impl From<&Task> for TaskDraft {
+    fn from(task: &Task) -> Self {
+        Self {
+            key: task.key.clone(),
+            enabled: task.enabled,
+            name: task.name.clone(),
+            frequency: task.frequency.clone(),
+            time: task.time.clone(),
+            days_text: task.days.join(", "),
+        }
+    }
+}
+
+impl TaskDraft {
+    fn days(&self) -> Vec<String> {
+        self.days_text
+            .split(',')
+            .map(str::trim)
+            .filter(|day| !day.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,7 +96,13 @@ pub struct ConfigData {
     pub port: i64,
     pub tls_enabled: bool,
     pub allow_lan: bool,
+    pub tls_certfile: String,
+    pub tls_keyfile: String,
+    pub null_text_fields: NullTextFields,
     pub gmail_api_enabled: bool,
+    pub gmail_credentials_file: String,
+    pub gmail_token_file: String,
+    pub source_sync_enabled: bool,
     pub sources: Vec<Folder>,
     /// Configured sources beyond `SOURCE_LIMIT`.
     pub more_sources: usize,
@@ -67,6 +119,214 @@ pub struct SettingsData {
     /// `None` when `config.yaml` exists and cannot be understood.
     pub config: Option<ConfigData>,
     pub inbox: Folder,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsDraft {
+    pub host: String,
+    pub port: String,
+    pub tls_enabled: bool,
+    pub allow_lan: bool,
+    pub tls_certfile: String,
+    pub tls_keyfile: String,
+    pub gmail_api_enabled: bool,
+    pub gmail_credentials_file: String,
+    pub gmail_token_file: String,
+    pub source_sync_enabled: bool,
+    pub sources: Vec<String>,
+    pub more_sources: usize,
+    pub tasks: Vec<TaskDraft>,
+    pub more_tasks: usize,
+}
+
+impl SettingsDraft {
+    pub fn from_config(config: &ConfigData, root: &Path) -> Self {
+        let default_credentials = display(&root.join("config/google_oauth_client_secret.json"));
+        let default_token = display(&root.join("config/gmail_token.json"));
+        Self {
+            host: if config.null_text_fields.host {
+                "127.0.0.1".to_owned()
+            } else {
+                config.host.clone()
+            },
+            port: config.port.to_string(),
+            tls_enabled: config.tls_enabled,
+            allow_lan: config.allow_lan,
+            tls_certfile: if config.null_text_fields.tls_certfile {
+                String::new()
+            } else {
+                config.tls_certfile.clone()
+            },
+            tls_keyfile: if config.null_text_fields.tls_keyfile {
+                String::new()
+            } else {
+                config.tls_keyfile.clone()
+            },
+            gmail_api_enabled: config.gmail_api_enabled,
+            gmail_credentials_file: if config.null_text_fields.gmail_credentials_file {
+                default_credentials
+            } else {
+                config.gmail_credentials_file.clone()
+            },
+            gmail_token_file: if config.null_text_fields.gmail_token_file {
+                default_token
+            } else {
+                config.gmail_token_file.clone()
+            },
+            source_sync_enabled: config.source_sync_enabled,
+            sources: config
+                .sources
+                .iter()
+                .map(|source| source.path.clone())
+                .collect(),
+            more_sources: config.more_sources,
+            tasks: config.tasks.iter().map(TaskDraft::from).collect(),
+            more_tasks: config.more_tasks,
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String, &'static str> {
+        let port = self
+            .port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or("A porta deve ser um nÃºmero entre 1 e 65535.")?;
+        if self.host.trim().is_empty() || self.host.chars().count() > TEXT_LIMIT {
+            return Err("Informe um endereÃ§o de painel vÃ¡lido.");
+        }
+        if self.tls_certfile.chars().count() > TEXT_LIMIT
+            || self.tls_keyfile.chars().count() > TEXT_LIMIT
+            || self.gmail_credentials_file.chars().count() > TEXT_LIMIT
+            || self.gmail_token_file.chars().count() > TEXT_LIMIT
+        {
+            return Err("O caminho de credencial Ã© longo demais.");
+        }
+        if self.sources.len() > SOURCE_LIMIT
+            || (self.more_sources > 0 && self.sources.len() != SOURCE_LIMIT)
+            || self
+                .sources
+                .iter()
+                .any(|path| path.trim().is_empty() || path.chars().count() > TEXT_LIMIT)
+        {
+            return Err("Revise as fontes do Takeout antes de salvar.");
+        }
+        if self.tasks.len() > TASK_LIMIT {
+            return Err("HÃ¡ tarefas demais para editar nesta tela.");
+        }
+        for task in &self.tasks {
+            let days = task.days();
+            if task.key.is_empty()
+                || task.key.chars().count() > TEXT_LIMIT
+                || task.name.trim().is_empty()
+                || task.name.chars().count() > TEXT_LIMIT
+                || !matches!(task.frequency.as_str(), "daily" | "weekly")
+                || !valid_time(&task.time)
+                || (task.frequency == "weekly" && days.is_empty())
+                || days.iter().any(|day| {
+                    !matches!(
+                        day.as_str(),
+                        "Sunday"
+                            | "Monday"
+                            | "Tuesday"
+                            | "Wednesday"
+                            | "Thursday"
+                            | "Friday"
+                            | "Saturday"
+                    )
+                })
+            {
+                return Err("Revise o nome, frequÃªncia, horÃ¡rio e dias da tarefa.");
+            }
+        }
+
+        let mut output = String::from("{\"viewer\":{\"host\":");
+        json_string(&mut output, &self.host);
+        output.push_str(&format!(
+            ",\"port\":{port},\"tls_enabled\":{},\"allow_lan\":{},\"tls_certfile\":",
+            self.tls_enabled, self.allow_lan
+        ));
+        json_string(&mut output, &self.tls_certfile);
+        output.push_str(",\"tls_keyfile\":");
+        json_string(&mut output, &self.tls_keyfile);
+        output.push_str(&format!(
+            "}},\"gmail\":{{\"api_enabled\":{},\"credentials_file\":",
+            self.gmail_api_enabled
+        ));
+        json_string(&mut output, &self.gmail_credentials_file);
+        output.push_str(",\"token_file\":");
+        json_string(&mut output, &self.gmail_token_file);
+        output.push_str(&format!(
+            "}},\"source_sync\":{{\"enabled\":{},\"google_takeout_sources\":[",
+            self.source_sync_enabled
+        ));
+        for (index, source) in self.sources.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            json_string(&mut output, source);
+        }
+        output.push_str("]},\"automation\":{\"tasks\":[");
+        for (index, task) in self.tasks.iter().enumerate() {
+            if index > 0 {
+                output.push(',');
+            }
+            let days = task.days();
+            output.push_str("{\"key\":");
+            json_string(&mut output, &task.key);
+            output.push_str(&format!(",\"enabled\":{},\"name\":", task.enabled));
+            json_string(&mut output, &task.name);
+            output.push_str(",\"frequency\":");
+            json_string(&mut output, &task.frequency);
+            output.push_str(",\"time\":");
+            json_string(&mut output, &task.time);
+            output.push_str(",\"days\":[");
+            for (day_index, day) in days.iter().enumerate() {
+                if day_index > 0 {
+                    output.push(',');
+                }
+                json_string(&mut output, day);
+            }
+            output.push_str("]}");
+        }
+        output.push_str("]}}");
+        if output.len() > 256 * 1024 {
+            return Err("O formulario de configuracao e grande demais para salvar.");
+        }
+        Ok(output)
+    }
+}
+
+fn json_string(output: &mut String, value: &str) {
+    use std::fmt::Write as _;
+
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\u{08}' => output.push_str("\\b"),
+            '\u{0c}' => output.push_str("\\f"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            character if character <= '\u{1f}' => {
+                let _ = write!(output, "\\u{:04x}", u32::from(character));
+            }
+            character => output.push(character),
+        }
+    }
+    output.push('"');
+}
+
+fn valid_time(value: &str) -> bool {
+    let Some((hour, minute)) = value.split_once(':') else {
+        return false;
+    };
+    hour.len() == 2
+        && minute.len() == 2
+        && hour.parse::<u8>().is_ok_and(|hour| hour <= 23)
+        && minute.parse::<u8>().is_ok_and(|minute| minute <= 59)
 }
 
 pub fn read_settings(root: &Path) -> Result<SettingsData, DashboardError> {
@@ -86,9 +346,9 @@ fn read_settings_with(root: &Path, home: Option<&Path>) -> Result<SettingsData, 
         VaultFile::Refused => None,
     };
     let config = match vault_text(&root, &["config", "config.yaml"]) {
-        VaultFile::Text(text) => parse_config(&text, home),
+        VaultFile::Text(text) => parse_config(&text, home, &root),
         // No file means every default.
-        VaultFile::Absent => parse_config("", home),
+        VaultFile::Absent => parse_config("", home, &root),
         VaultFile::Refused => None,
     };
     let inbox = root.join("inbox").join("google_takeout");
@@ -208,6 +468,10 @@ fn shown_or(mapping: Option<&Yaml>, key: &str, default: &str) -> Option<String> 
     Some(value(mapping, key)?.map_or_else(|| default.to_owned(), shown))
 }
 
+fn is_null(mapping: Option<&Yaml>, key: &str) -> Option<bool> {
+    Some(matches!(value(mapping, key)?, Some(Yaml::Null)))
+}
+
 fn flag_or(mapping: Option<&Yaml>, key: &str, default: bool) -> Option<bool> {
     Some(value(mapping, key)?.map_or(default, truthy))
 }
@@ -265,7 +529,7 @@ fn python_int(text: &str) -> Option<i64> {
     })
 }
 
-fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
+fn parse_config(text: &str, home: Option<&Path>, root: &Path) -> Option<ConfigData> {
     let document = yaml::load_config(text.trim_start_matches('\u{feff}'))?;
     // `config.py` takes any empty value for an empty configuration.
     let config = match &document {
@@ -274,6 +538,8 @@ fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
         _ => return None,
     };
     let viewer = value(config, "viewer")?;
+    let gmail = value(config, "gmail")?;
+    let source_sync = value(config, "source_sync")?;
     // Only the sources that are shown are converted and looked up.
     let (sources, more_sources) =
         match value(value(config, "source_sync")?, "google_takeout_sources")? {
@@ -294,13 +560,27 @@ fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
             Some(_) => return None,
         };
     let (tasks, more_tasks) = parse_tasks(value(value(config, "automation")?, "tasks")?)?;
+    let default_credentials = display(&root.join("config/google_oauth_client_secret.json"));
+    let default_token = display(&root.join("config/gmail_token.json"));
 
     Some(ConfigData {
         host: shown_or(viewer, "host", "127.0.0.1")?,
         port: port_or(viewer, 8787)?,
         tls_enabled: flag_or(viewer, "tls_enabled", false)?,
         allow_lan: flag_or(viewer, "allow_lan", false)?,
-        gmail_api_enabled: flag_or(value(config, "gmail")?, "api_enabled", false)?,
+        tls_certfile: shown_or(viewer, "tls_certfile", "")?,
+        tls_keyfile: shown_or(viewer, "tls_keyfile", "")?,
+        null_text_fields: NullTextFields {
+            host: is_null(viewer, "host")?,
+            tls_certfile: is_null(viewer, "tls_certfile")?,
+            tls_keyfile: is_null(viewer, "tls_keyfile")?,
+            gmail_credentials_file: is_null(gmail, "credentials_file")?,
+            gmail_token_file: is_null(gmail, "token_file")?,
+        },
+        gmail_api_enabled: flag_or(gmail, "api_enabled", false)?,
+        gmail_credentials_file: shown_or(gmail, "credentials_file", &default_credentials)?,
+        gmail_token_file: shown_or(gmail, "token_file", &default_token)?,
+        source_sync_enabled: flag_or(source_sync, "enabled", true)?,
         more_sources,
         sources: sources
             .into_iter()
@@ -319,23 +599,32 @@ fn parse_config(text: &str, home: Option<&Path>) -> Option<ConfigData> {
     })
 }
 
-// The defaults of `config.py`: key, enabled, name, frequency and time.
-const DEFAULT_TASKS: [(&str, bool, &str, &str, &str); 5] = [
-    ("daily_backup", true, "Daily Backup", "daily", "02:00"),
+// The defaults of `config.py`: key, enabled, name, frequency, time and days.
+const DEFAULT_TASKS: [(&str, bool, &str, &str, &str, &[&str]); 5] = [
+    ("daily_backup", true, "Daily Backup", "daily", "02:00", &[]),
     (
         "weekly_takeout",
         true,
         "Weekly Takeout Import",
         "weekly",
         "03:00",
+        &["Sunday"],
     ),
-    ("verify_weekly", true, "Verify Weekly", "weekly", "04:00"),
+    (
+        "verify_weekly",
+        true,
+        "Verify Weekly",
+        "weekly",
+        "04:00",
+        &["Sunday"],
+    ),
     (
         "restore_drill",
         false,
         "Weekly Restore Drill",
         "weekly",
         "05:00",
+        &["Sunday"],
     ),
     (
         "disk_clone",
@@ -343,6 +632,7 @@ const DEFAULT_TASKS: [(&str, bool, &str, &str, &str); 5] = [
         "Legacy Bootable Disk Clone",
         "daily",
         "03:00",
+        &[],
     ),
 ];
 
@@ -353,26 +643,36 @@ struct Tasks {
 }
 
 impl Tasks {
-    // As the web page, only an enabled task has its other fields read, and only a shown one.
     fn add(
         &mut self,
+        key: &str,
         changes: Option<&Yaml>,
         enabled: bool,
         [name, frequency, time]: [&str; 3],
+        days: &[&str],
     ) -> Option<()> {
-        if !flag_or(changes, "enabled", enabled)? {
-            return Some(());
-        }
+        let enabled = flag_or(changes, "enabled", enabled)?;
         if self.shown.len() == TASK_LIMIT {
             self.more += 1;
             return Some(());
         }
         self.shown.push(Task {
+            key: key.to_owned(),
+            enabled,
             name: shown_or(changes, "name", name)?,
             frequency: shown_or(changes, "frequency", frequency)?,
             time: shown_or(changes, "time", time)?,
+            days: days_or(changes, days)?,
         });
         Some(())
+    }
+}
+
+fn days_or(mapping: Option<&Yaml>, default: &[&str]) -> Option<Vec<String>> {
+    match value(mapping, "days")? {
+        None => Some(default.iter().map(|day| (*day).to_owned()).collect()),
+        Some(Yaml::Array(days)) => days.iter().map(python_str).collect(),
+        Some(_) => None,
     }
 }
 
@@ -384,14 +684,20 @@ fn parse_tasks(configured: Option<&Yaml>) -> Option<(Vec<Task>, usize)> {
         None => None,
     };
     let mut tasks = Tasks::default();
-    for (key, enabled, name, frequency, time) in DEFAULT_TASKS {
+    for (key, enabled, name, frequency, time, days) in DEFAULT_TASKS {
         let changes = configured.and_then(|all| all.get(&Yaml::String(key.to_owned())));
-        tasks.add(changes, enabled, [name, frequency, time])?;
+        tasks.add(key, changes, enabled, [name, frequency, time], days)?;
     }
     for (key, changes) in configured.into_iter().flatten() {
         let default = |name: &str| DEFAULT_TASKS.iter().any(|task| task.0 == name);
         if !key.as_str().is_some_and(default) {
-            tasks.add(Some(changes), true, [&shown(key), "daily", "03:00"])?;
+            tasks.add(
+                &shown(key),
+                Some(changes),
+                true,
+                [&shown(key), "daily", "03:00"],
+                &[],
+            )?;
         }
     }
     Some((tasks.shown, tasks.more))
@@ -560,7 +866,7 @@ mod tests {
         let home = fs::canonicalize(home).expect("canonical home");
 
         let tilde = source_state("~/Downloads", Some(&home));
-        let defaults = parse_config("", Some(&home)).expect("defaults");
+        let defaults = parse_config("", Some(&home), &home).expect("defaults");
         let _ = fs::remove_dir_all(&home);
 
         assert_eq!(tilde, FolderState::Found);
@@ -782,5 +1088,120 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn null_config_values_keep_their_editor_defaults_instead_of_becoming_none() {
+        let root = PathBuf::from("synthetic-vault");
+        let config = parse_config(
+            "viewer:\n  host:\n  tls_certfile:\n  tls_keyfile:\ngmail:\n  credentials_file:\n  token_file:\n",
+            None,
+            &root,
+        )
+        .expect("parse settings with empty YAML scalar values");
+
+        assert_eq!(config.host, "None");
+        assert_eq!(config.tls_certfile, "None");
+        assert_eq!(config.tls_keyfile, "None");
+        assert_eq!(config.gmail_credentials_file, "None");
+        assert_eq!(config.gmail_token_file, "None");
+        assert_eq!(
+            config.null_text_fields,
+            NullTextFields {
+                host: true,
+                tls_certfile: true,
+                tls_keyfile: true,
+                gmail_credentials_file: true,
+                gmail_token_file: true,
+            }
+        );
+
+        let draft = SettingsDraft::from_config(&config, &root);
+        assert_eq!(draft.host, "127.0.0.1");
+        assert!(draft.tls_certfile.is_empty());
+        assert!(draft.tls_keyfile.is_empty());
+        assert_eq!(
+            draft.gmail_credentials_file,
+            display(&root.join("config/google_oauth_client_secret.json"))
+        );
+        assert_eq!(
+            draft.gmail_token_file,
+            display(&root.join("config/gmail_token.json"))
+        );
+
+        let json = draft
+            .to_json()
+            .expect("serialize settings without turning empty values into paths");
+        assert!(json.contains(r#""host":"127.0.0.1""#));
+        assert!(json.contains(r#""tls_certfile":"""#));
+        assert!(json.contains(r#""tls_keyfile":"""#));
+        assert!(!json.contains(r#""credentials_file":"None""#));
+        assert!(!json.contains(r#""token_file":"None""#));
+    }
+
+    #[test]
+    fn disabled_default_tasks_are_loaded_for_the_configuration_editor() {
+        let root = std::env::temp_dir().join(format!(
+            "lvault-settings-editor-tasks-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create synthetic vault");
+
+        let config = read_settings(&root)
+            .expect("read synthetic settings")
+            .config
+            .expect("read defaults");
+        let tasks: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
+
+        assert_eq!(
+            tasks,
+            [
+                "Daily Backup",
+                "Weekly Takeout Import",
+                "Verify Weekly",
+                "Weekly Restore Drill",
+                "Legacy Bootable Disk Clone"
+            ]
+        );
+        fs::remove_dir_all(root).expect("remove synthetic vault");
+    }
+
+    #[test]
+    fn settings_draft_json_escapes_paths_and_requires_a_weekly_day() {
+        let mut draft = SettingsDraft {
+            host: "localhost".to_owned(),
+            port: "9001".to_owned(),
+            tls_enabled: true,
+            allow_lan: false,
+            tls_certfile: r#"C:\tls\cert".pem"#.to_owned(),
+            tls_keyfile: "C:\\tls\\key.pem".to_owned(),
+            gmail_api_enabled: true,
+            gmail_credentials_file: "C:\\vault\\credentials.json".to_owned(),
+            gmail_token_file: "C:\\vault\\token.json".to_owned(),
+            source_sync_enabled: true,
+            sources: vec!["C:\\Takeout".to_owned()],
+            more_sources: 0,
+            tasks: vec![TaskDraft {
+                key: "weekly_takeout".to_owned(),
+                enabled: true,
+                name: "Weekly Takeout".to_owned(),
+                frequency: "weekly".to_owned(),
+                time: "03:00".to_owned(),
+                days_text: "Sunday".to_owned(),
+            }],
+            more_tasks: 0,
+        };
+
+        let json = draft.to_json().expect("serialize valid settings");
+        assert!(json.contains(r#""tls_certfile":"C:\\tls\\cert\".pem""#));
+        assert!(json.contains(r#""google_takeout_sources":["C:\\Takeout"]"#));
+        draft.tasks[0].days_text = "Sunday, Monday".to_owned();
+        let json = draft.to_json().expect("serialize multiple weekly days");
+        assert!(json.contains(r#""days":["Sunday","Monday"]"#));
+        assert!(json.ends_with("]}}"));
+
+        draft.tasks[0].days_text.clear();
+        assert!(draft.to_json().is_err());
     }
 }
