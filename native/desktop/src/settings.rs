@@ -14,7 +14,7 @@ use crate::dashboard::DashboardError;
 use crate::yaml;
 
 const FILE_LIMIT: u64 = 1_048_576;
-/// As the web page, which lists the first enabled tasks only.
+/// Only the first configured tasks are shown and editable in the desktop screen.
 pub const TASK_LIMIT: usize = 8;
 /// Only the first sources are looked up: each one costs filesystem calls and a row on screen.
 pub const SOURCE_LIMIT: usize = 20;
