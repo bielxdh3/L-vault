@@ -1415,7 +1415,7 @@ class FirstPartyDataCloneProvider:
         launch_state: dict[str, Any] | None,
         protected_state: dict[str, Any] | None,
     ) -> bool:
-        if not launch_state or launch_state.get("state") not in ACTIVE_STATES or not launch_state.get("launcher_pid"):
+        if not launch_state or not launch_state.get("launcher_pid"):
             return False
         if protected_state is None:
             return True

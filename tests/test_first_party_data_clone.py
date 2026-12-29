@@ -1054,20 +1054,22 @@ def test_monitor_does_not_report_cancelling_without_a_local_cancel_marker_direct
 
 
 @pytest.mark.parametrize(
-    ("launch_created_at", "protected_created_at", "expected"),
+    ("launch_state_name", "launch_created_at", "protected_created_at", "expected"),
     [
-        ("2026-12-29T06:00:00+00:00", "2026-12-29T06:05:00+00:00", False),
-        ("2026-12-29T06:10:00+00:00", "2026-12-29T06:05:00+00:00", True),
+        ("starting", "2026-12-29T06:00:00+00:00", "2026-12-29T06:05:00+00:00", False),
+        ("starting", "2026-12-29T06:10:00+00:00", "2026-12-29T06:05:00+00:00", True),
+        ("cancelled", "2026-12-29T06:10:00+00:00", "2026-12-29T06:05:00+00:00", True),
+        ("blocked", "2026-12-29T06:10:00+00:00", "2026-12-29T06:05:00+00:00", True),
     ],
 )
-def test_active_launch_record_preempts_protected_terminal_state_only_when_newer(
-    launch_created_at, protected_created_at, expected
+def test_newer_launch_record_preempts_protected_terminal_state(
+    launch_state_name, launch_created_at, protected_created_at, expected
 ):
     from localvault.first_party_data_clone import FirstPartyDataCloneProvider
 
     launch_state = {
         "job_id": "0123456789abcdef0123456789abcdef",
-        "state": "starting",
+        "state": launch_state_name,
         "launcher_pid": 123,
         "created_at": launch_created_at,
     }
