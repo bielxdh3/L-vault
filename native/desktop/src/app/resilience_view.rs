@@ -31,12 +31,7 @@ impl Default for ResilienceView {
 }
 
 impl ResilienceView {
-    pub(super) fn load(
-        &mut self,
-        watch: &Watch,
-        root: PathBuf,
-        program: fn() -> Option<PathBuf>,
-    ) {
+    pub(super) fn load(&mut self, watch: &Watch, root: PathBuf, program: fn() -> Option<PathBuf>) {
         if self.read.pending() {
             return;
         }
@@ -81,7 +76,10 @@ impl ResilienceView {
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
         let title = match &self.data {
             Some(data) if self.failed => {
-                format!("Resiliência indicativa · {}/100 · leitura anterior", data.score)
+                format!(
+                    "Resiliência indicativa · {}/100 · leitura anterior",
+                    data.score
+                )
             }
             Some(data) if self.read.pending() => {
                 format!("Resiliência indicativa · {}/100 · atualizando", data.score)
@@ -419,7 +417,9 @@ mod tests {
         view.read.start(move || {
             wait.recv().expect("release the in-flight resilience read");
             let data = fixture();
-            completed.send(()).expect("report the completed fixture read");
+            completed
+                .send(())
+                .expect("report the completed fixture read");
             Ok(data)
         });
         assert!(view.read.pending());
@@ -427,7 +427,9 @@ mod tests {
         view.load(&Watch::default(), PathBuf::from("synthetic-vault"), || None);
 
         assert!(view.read.queued.is_none());
-        release.send(()).expect("complete the in-flight resilience read");
+        release
+            .send(())
+            .expect("complete the in-flight resilience read");
         done.recv_timeout(Duration::from_secs(2))
             .expect("the in-flight resilience read completes");
     }

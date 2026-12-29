@@ -1330,7 +1330,8 @@ impl DesktopApp {
             .dashboard_stamp
             .before(&self.watch, &root, read_dashboard);
         self.dashboard_read.start(dashboard);
-        self.resilience.load(&self.watch, root.clone(), self.program);
+        self.resilience
+            .load(&self.watch, root.clone(), self.program);
         self.dashboard = if self.dashboard_read.pending() {
             DashboardState::Loading
         } else {
