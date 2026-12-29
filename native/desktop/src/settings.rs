@@ -783,4 +783,32 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    #[test]
+    fn disabled_default_tasks_are_loaded_for_the_configuration_editor() {
+        let root = std::env::temp_dir().join(format!(
+            "lvault-settings-editor-tasks-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create synthetic vault");
+
+        let config = read_settings(&root)
+            .expect("read synthetic settings")
+            .config
+            .expect("read defaults");
+        let tasks: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
+
+        assert_eq!(
+            tasks,
+            [
+                "Daily Backup",
+                "Weekly Takeout Import",
+                "Verify Weekly",
+                "Weekly Restore Drill",
+                "Legacy Bootable Disk Clone"
+            ]
+        );
+        fs::remove_dir_all(root).expect("remove synthetic vault");
+    }
 }
