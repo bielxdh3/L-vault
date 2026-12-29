@@ -6550,8 +6550,9 @@ pub(super) mod tests {
             press(&mut harness, "Editar configuração");
 
             let right_edge = width - 8.0;
-            let file_buttons =
-                harness.get_all_by_role_and_label(Role::Button, "Selecionar arquivo");
+            let file_buttons: Vec<_> = harness
+                .get_all_by_role_and_label(Role::Button, "Selecionar arquivo")
+                .collect();
             assert_eq!(file_buttons.len(), 2);
             for button in file_buttons {
                 assert!(
@@ -6561,7 +6562,9 @@ pub(super) mod tests {
                 );
             }
             for label in ["Selecionar pasta", "Remover"] {
-                let buttons = harness.get_all_by_role_and_label(Role::Button, label);
+                let buttons: Vec<_> = harness
+                    .get_all_by_role_and_label(Role::Button, label)
+                    .collect();
                 assert_eq!(buttons.len(), 1, "expected one {label} button");
                 for button in buttons {
                     assert!(
