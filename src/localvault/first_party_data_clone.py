@@ -390,9 +390,25 @@ class CloneJobStore:
             raise DataCloneError("O registro local de clonagem está inválido; não inicie outra operação.", "blocked_audit") from exc
         return value if isinstance(value, dict) else None
 
-    def _cancel_request_path(self, job_id: str) -> Path:
+    def _cancel_request_path(self, job_id: str, *, allow_missing: bool = False) -> Path | None:
         if self.protected or not re.fullmatch(r"[a-f0-9]{32}", job_id):
             raise DataCloneError("A solicitação de cancelamento não é segura.", "blocked_cancel_gate")
+        try:
+            self.job_root.lstat()
+        except FileNotFoundError:
+            if allow_missing:
+                try:
+                    self.job_root.parent.lstat()
+                except FileNotFoundError:
+                    return None
+                except OSError as exc:
+                    raise DataCloneError("Clone startup state is not safe.", "blocked_audit") from exc
+                if _is_reparse_path(self.job_root.parent) or not self.job_root.parent.is_dir():
+                    raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
+                return None
+            raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
+        except OSError as exc:
+            raise DataCloneError("Clone startup state is not safe.", "blocked_audit") from exc
         if _is_reparse_path(self.job_root) or not self.job_root.is_dir():
             raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
         return self.job_root / f"cancel-{job_id}.request"
@@ -411,7 +427,9 @@ class CloneJobStore:
             raise DataCloneError("Clone cancellation could not be protected.", "blocked_cancel_gate") from exc
 
     def cancel_requested(self, job_id: str) -> bool:
-        marker = self._cancel_request_path(job_id)
+        marker = self._cancel_request_path(job_id, allow_missing=True)
+        if marker is None:
+            return False
         try:
             marker.lstat()
         except FileNotFoundError:
@@ -1397,17 +1415,20 @@ class FirstPartyDataCloneProvider:
         launch_state: dict[str, Any] | None,
         protected_state: dict[str, Any] | None,
     ) -> bool:
-        return bool(
-            launch_state
-            and launch_state.get("launcher_pid")
-            and (
-                protected_state is None
-                or (
-                    launch_state.get("job_id") != protected_state.get("job_id")
-                    and protected_state.get("state") not in ACTIVE_STATES
-                )
-            )
-        )
+        if not launch_state or launch_state.get("state") not in ACTIVE_STATES or not launch_state.get("launcher_pid"):
+            return False
+        if protected_state is None:
+            return True
+        if launch_state.get("job_id") == protected_state.get("job_id") or protected_state.get("state") in ACTIVE_STATES:
+            return False
+        try:
+            launch_created = datetime.fromisoformat(launch_state["created_at"])
+            protected_created = datetime.fromisoformat(protected_state["created_at"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if launch_created.utcoffset() is None or protected_created.utcoffset() is None:
+            return False
+        return launch_created > protected_created
 
     def _cancel_requested(self) -> bool:
         return self._cancel_pending or bool(

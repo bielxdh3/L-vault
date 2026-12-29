@@ -1024,6 +1024,58 @@ def test_local_clone_cancel_marker_survives_launch_state_rewrites(tmp_path: Path
     assert store.cancel_requested(job_id)
 
 
+def test_monitor_does_not_report_cancelling_without_a_local_cancel_marker_directory(monkeypatch, tmp_path: Path):
+    from localvault import first_party_data_clone as clone
+
+    program_data = tmp_path / "program-data"
+    monkeypatch.setattr(clone, "_known_program_data", lambda: program_data)
+    provider = clone.FirstPartyDataCloneProvider(tmp_path / "vault")
+    provider.store.job_root.mkdir(parents=True)
+    provider.store.new_job(
+        {
+            "job_id": "0123456789abcdef0123456789abcdef",
+            "state": "copy",
+            "phase": "COPY",
+            "created_at": "2026-12-29T06:00:00+00:00",
+            "updated_at": "2026-12-29T06:00:01+00:00",
+            "target_destroyed": False,
+            "progress": {"files": 1, "bytes": 32},
+            "result": None,
+            "error": "",
+        }
+    )
+
+    assert not provider.launch_store.job_root.exists()
+    assert provider.monitor()["state"] == "copy"
+
+
+@pytest.mark.parametrize(
+    ("launch_created_at", "protected_created_at", "expected"),
+    [
+        ("2026-12-29T06:00:00+00:00", "2026-12-29T06:05:00+00:00", False),
+        ("2026-12-29T06:10:00+00:00", "2026-12-29T06:05:00+00:00", True),
+    ],
+)
+def test_active_launch_record_preempts_protected_terminal_state_only_when_newer(
+    launch_created_at, protected_created_at, expected
+):
+    from localvault.first_party_data_clone import FirstPartyDataCloneProvider
+
+    launch_state = {
+        "job_id": "0123456789abcdef0123456789abcdef",
+        "state": "starting",
+        "launcher_pid": 123,
+        "created_at": launch_created_at,
+    }
+    protected_state = {
+        "job_id": "fedcba9876543210fedcba9876543210",
+        "state": "complete",
+        "created_at": protected_created_at,
+    }
+
+    assert FirstPartyDataCloneProvider._launch_record_preempts_protected(launch_state, protected_state) is expected
+
+
 def test_snapshot_reads_use_validated_stable_vss_device_path_only():
     from localvault.first_party_clone_worker import _snapshot_root
 
