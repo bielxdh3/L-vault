@@ -80,7 +80,10 @@ impl ResilienceView {
 
 fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("Topologia: {}/{}", data.topology.score, data.topology.max_score));
+        ui.label(format!(
+            "Topologia: {}/{}",
+            data.topology.score, data.topology.max_score
+        ));
         ui.label(format!(
             "Backup: {}/{}",
             data.backup_evidence.score, data.backup_evidence.max_score
@@ -90,12 +93,17 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
             data.restore_evidence.score, data.restore_evidence.max_score
         ));
     });
-    ui.label(format!("Cópias independentes: {}", data.independent_copy_count));
+    ui.label(format!(
+        "Cópias independentes: {}",
+        data.independent_copy_count
+    ));
     for copy in &data.copies {
         ui.label(format!(
             "Cópia: {} · domínio de falha: {} · mídia: {}",
             copy.copy_id,
-            copy.failure_domain.as_deref().unwrap_or("domínio não informado"),
+            copy.failure_domain
+                .as_deref()
+                .unwrap_or("domínio não informado"),
             copy.media_type.as_deref().unwrap_or("mídia não informada")
         ));
         ui.label(format!(
@@ -122,7 +130,10 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
         ui.label(format!("Ação: {}", error.action));
     }
     for deduction in &data.deductions {
-        ui.label(format!("−{} pontos: {}", deduction.points, deduction.reason));
+        ui.label(format!(
+            "−{} pontos: {}",
+            deduction.points, deduction.reason
+        ));
         ui.label(format!("Ação: {}", deduction.action));
     }
     ui.label(&data.advisory_note);
@@ -291,7 +302,9 @@ mod tests {
         let mut harness =
             Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
 
-        harness.get_by_label("Resiliência indicativa · 0/100").click();
+        harness
+            .get_by_label("Resiliência indicativa · 0/100")
+            .click();
         harness.step();
         harness.get_by_role_and_label(Role::Label, "Topologia: 0/30");
         harness.get_by_role_and_label(Role::Label, "Backup: 0/20");

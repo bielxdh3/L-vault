@@ -3234,9 +3234,9 @@ pub(super) mod tests {
                     .render()
                     .expect("render the dashboard resilience score");
                 assert_eq!(image.dimensions(), (width as u32, height as u32));
-                if let Some(path) =
-                    evidence_path(&format!("dashboard-resilience-{shade}-{width}x{height}.png"))
-                {
+                if let Some(path) = evidence_path(&format!(
+                    "dashboard-resilience-{shade}-{width}x{height}.png"
+                )) {
                     image
                         .save(path)
                         .expect("save dashboard resilience screenshot evidence");
