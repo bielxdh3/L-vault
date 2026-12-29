@@ -3287,7 +3287,11 @@ pub(super) mod tests {
             Some(String::new())
         }
         let queries = || QUERIES.load(std::sync::atomic::Ordering::SeqCst);
-        let settled = |app: &DesktopApp| app.health.is_some() && !app.health_read.pending();
+        let settled = |app: &DesktopApp| {
+            app.health.is_some()
+                && !app.health_read.pending()
+                && matches!(&app.dashboard, DashboardState::Loaded(_))
+        };
 
         let (mut app, _, _) = vault_app(Screen::Dashboard, "task-queries");
         let root = app.dashboard_root.clone().expect("synthetic root");
@@ -5306,15 +5310,21 @@ pub(super) mod tests {
 
     // Steps with the next look always due.
     fn follow_until(harness: &mut Harness<'_, DesktopApp>, done: impl Fn(&DesktopApp) -> bool) {
+        let mut dashboard_was_loaded =
+            matches!(&harness.state().dashboard, DashboardState::Loaded(_));
         for _ in 0..500 {
             harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
             harness.step();
-            assert!(
-                harness
-                    .query_by_label("Carregando dados do cofre…")
-                    .is_none(),
-                "bringing a screen up to date must not blank it"
-            );
+            dashboard_was_loaded |=
+                matches!(&harness.state().dashboard, DashboardState::Loaded(_));
+            if dashboard_was_loaded {
+                assert!(
+                    harness
+                        .query_by_label("Carregando dados do cofre…")
+                        .is_none(),
+                    "bringing a screen up to date must not blank it"
+                );
+            }
             if done(harness.state()) {
                 return;
             }

@@ -390,6 +390,36 @@ class CloneJobStore:
             raise DataCloneError("O registro local de clonagem está inválido; não inicie outra operação.", "blocked_audit") from exc
         return value if isinstance(value, dict) else None
 
+    def _cancel_request_path(self, job_id: str) -> Path:
+        if self.protected or not re.fullmatch(r"[a-f0-9]{32}", job_id):
+            raise DataCloneError("A solicitação de cancelamento não é segura.", "blocked_cancel_gate")
+        if _is_reparse_path(self.job_root) or not self.job_root.is_dir():
+            raise DataCloneError("Clone startup state is not safe.", "blocked_audit")
+        return self.job_root / f"cancel-{job_id}.request"
+
+    def request_cancel(self, job_id: str) -> None:
+        marker = self._cancel_request_path(job_id)
+        try:
+            descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            return
+        except OSError as exc:
+            raise DataCloneError("Clone cancellation could not be protected.", "blocked_cancel_gate") from exc
+        try:
+            os.close(descriptor)
+        except OSError as exc:
+            raise DataCloneError("Clone cancellation could not be protected.", "blocked_cancel_gate") from exc
+
+    def cancel_requested(self, job_id: str) -> bool:
+        marker = self._cancel_request_path(job_id)
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise DataCloneError("Clone cancellation state could not be read safely.", "blocked_cancel_gate") from exc
+        return True
+
     def update(self, job_id: str, **fields: Any) -> dict[str, Any]:
         state = self.load()
         if not state or state.get("job_id") != job_id:
@@ -1272,6 +1302,11 @@ class FirstPartyDataCloneProvider:
                     raise DiskCloneBlocked("The source, target, or protected disk identity changed while L-vault prepared the clone.", "blocked_identity")
                 if (_layout_digest(fresh[0]), _layout_digest(fresh[2])) != initial_layouts:
                     raise DiskCloneBlocked("The Kingston or protected HGST layout changed while L-vault prepared the clone.", "blocked_identity")
+                if self._cancel_requested():
+                    state.update(state="cancelled", cancel_requested=True, error="Cancelled before the target was changed.")
+                    self._pending_state = state
+                    self.launch_store.new_job(state)
+                    return self.monitor()
                 self._pending_state = state
                 self.launch_store.new_job(state)
                 runtime_security = self.runtime_security_verifier()
@@ -1335,24 +1370,60 @@ class FirstPartyDataCloneProvider:
             raise DiskCloneBlocked(failure_reason, failure_state) from exc
         return self.monitor()
 
-    def _cancel_requested(self) -> bool:
-        if self._cancel_pending:
+    def _launch_cancel_requested(self, state: dict[str, Any]) -> bool:
+        if state.get("cancel_requested") is True:
+            return True
+        job_id = state.get("job_id")
+        if not isinstance(job_id, str):
+            return False
+        try:
+            marker_exists = self.launch_store.cancel_requested(job_id)
+        except DataCloneError:
+            return True
+        if marker_exists:
             return True
         try:
-            state = self.launch_store.load()
+            launch_state = self.launch_store.load()
         except DataCloneError:
             return False
         return bool(
-            state
-            and state.get("job_id") == (self._pending_state or {}).get("job_id")
-            and state.get("cancel_requested") is True
+            launch_state
+            and launch_state.get("job_id") == job_id
+            and launch_state.get("cancel_requested") is True
+        )
+
+    @staticmethod
+    def _launch_record_preempts_protected(
+        launch_state: dict[str, Any] | None,
+        protected_state: dict[str, Any] | None,
+    ) -> bool:
+        return bool(
+            launch_state
+            and launch_state.get("launcher_pid")
+            and (
+                protected_state is None
+                or (
+                    launch_state.get("job_id") != protected_state.get("job_id")
+                    and protected_state.get("state") not in ACTIVE_STATES
+                )
+            )
+        )
+
+    def _cancel_requested(self) -> bool:
+        return self._cancel_pending or bool(
+            self._pending_state and self._launch_cancel_requested(self._pending_state)
         )
 
     def monitor(self) -> dict[str, Any]:
-        state = self.store.load()
+        protected_state = self.store.load()
+        launch_state = self.launch_store.load()
+        state = protected_state
         state_store = self.store
-        if state is None:
-            state = self.launch_store.load()
+        if self._launch_record_preempts_protected(launch_state, protected_state):
+            state = launch_state
+            state_store = self.launch_store
+        elif state is None:
+            state = launch_state
             state_store = self.launch_store
         if state is None and self._pending_state is not None:
             state = dict(self._pending_state)
@@ -1361,7 +1432,7 @@ class FirstPartyDataCloneProvider:
                 running = _process_is_running(state.get("launcher_pid"))
                 if running is False and state.get("state") in ACTIVE_STATES:
                     state = dict(state)
-                    was_cancelled = state.get("cancel_requested") is True or state.get("state") == "cancelling"
+                    was_cancelled = self._launch_cancel_requested(state) or state.get("state") == "cancelling"
                     state.update(
                         state="cancelled" if was_cancelled else "failed",
                         error="The clone launch process ended before worker startup was recorded.",
@@ -1382,15 +1453,9 @@ class FirstPartyDataCloneProvider:
                         error="O trabalhador terminou inesperadamente; revise a operação e os temporários locais.",
                         updated_at=_utc_now(),
                     )
-            if state_store is self.store and state.get("state") in ACTIVE_STATES:
-                launch_state = self.launch_store.load()
-                if (
-                    launch_state
-                    and launch_state.get("job_id") == state.get("job_id")
-                    and launch_state.get("cancel_requested") is True
-                ):
-                    state = dict(state)
-                    state["state"] = "cancelling"
+            if state.get("state") in ACTIVE_STATES and self._launch_cancel_requested(state):
+                state = dict(state)
+                state["state"] = "cancelling"
             if self._cancel_pending and self._pending_state and state.get("job_id") == self._pending_state.get("job_id") and state.get("state") in ACTIVE_STATES:
                 state = dict(state)
                 state["state"] = "cancelling"
@@ -1443,9 +1508,13 @@ class FirstPartyDataCloneProvider:
         return self.monitor()
 
     def cancel(self) -> dict[str, Any]:
-        state = self.store.load()
-        if state is None:
-            state = self.launch_store.load()
+        protected_state = self.store.load()
+        launch_state = self.launch_store.load()
+        state = protected_state
+        if self._launch_record_preempts_protected(launch_state, protected_state):
+            state = launch_state
+        elif state is None:
+            state = launch_state
         if state is None and self._pending_state and self._pending_state.get("state") in ACTIVE_STATES:
             if self._pending_state.get("target_destroyed") or self._pending_state.get("phase") in {"TARGET_PREPARE", "CLEANUP"}:
                 raise DiskCloneBlocked("Target preparation has started, so cancellation is no longer available safely.", "blocked_cancel_too_late")
@@ -1458,6 +1527,7 @@ class FirstPartyDataCloneProvider:
             if _process_is_running(state.get("launcher_pid")) is False:
                 return self.monitor()
             job_id = str(state["job_id"])
+            self.launch_store.request_cancel(job_id)
             self.launch_store.update(job_id, state="cancelling", cancel_requested=True)
             if self._pending_state and self._pending_state.get("job_id") == job_id:
                 self._cancel_pending = True

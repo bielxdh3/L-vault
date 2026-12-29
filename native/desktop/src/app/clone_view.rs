@@ -243,7 +243,6 @@ impl DataCloneView {
             .iter()
             .any(|pending| pending.operation == Operation::Start);
         if !has_status_pending
-            && self.status_error_root.is_none()
             && (start_pending || self.status.as_ref().is_some_and(Status::active))
             && self.last_poll.elapsed() >= STATUS_INTERVAL
             && let (Some(root), Some(program)) = (self.status_root.clone(), self.program)
@@ -1009,6 +1008,61 @@ mod tests {
         let mut verified = status("complete", "COMPLETE");
         verified.verified = Some(true);
         assert!(verified.can_start());
+    }
+
+    #[test]
+    fn transient_status_error_does_not_stop_polling_an_active_clone() {
+        let (mut app, calls) = app();
+        app.data_clone.status = Some(status("copy", "COPY"));
+        app.data_clone.last_poll = Instant::now() - STATUS_INTERVAL;
+        let seen = calls.clone();
+        let fail_first_status = Arc::new(Mutex::new(true));
+        let first = fail_first_status.clone();
+        app.data_clone.runner = Arc::new(move |_, _, operation, _| {
+            seen.lock().expect("calls").push(operation);
+            if operation == Operation::Status {
+                let mut first = first.lock().expect("first status");
+                if *first {
+                    *first = false;
+                    return Err("temporary status read failure".to_owned());
+                }
+            }
+            Ok(Answer::Status(status("copy", "COPY")))
+        });
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+
+        for _ in 0..500 {
+            harness.step();
+            if harness.state().data_clone.pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(calls.lock().expect("calls").as_slice(), &[Operation::Status]);
+        assert!(harness.state().data_clone.error.is_some());
+
+        harness.state_mut().data_clone.last_poll = Instant::now() - STATUS_INTERVAL;
+        harness.step();
+        for _ in 0..500 {
+            harness.step();
+            if harness.state().data_clone.pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            &[Operation::Status, Operation::Status]
+        );
+        assert!(harness
+            .state()
+            .data_clone
+            .status
+            .as_ref()
+            .is_some_and(Status::active));
+        assert!(harness.state().data_clone.error.is_none());
     }
 
     #[test]

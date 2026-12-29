@@ -686,6 +686,10 @@ def test_clone_provider_automatically_installs_runtime_after_identity_preflight(
             return None
         def new_job(self, value):
             calls["launch_state"] = dict(value)
+        def request_cancel(self, job_id):
+            calls["cancel_job"] = job_id
+        def cancel_requested(self, job_id):
+            return calls.get("cancel_job") == job_id
         def cancel_gate(self, job_id, *, create, owner_sid_override=None):
             calls["gate"].append((job_id, create, owner_sid_override))
             return Gate()
@@ -726,7 +730,7 @@ def test_clone_provider_automatically_installs_runtime_after_identity_preflight(
     assert calls["worker"] == []
 
 
-def test_clone_provider_cancels_during_runtime_preparation_before_uac(monkeypatch, tmp_path: Path):
+def test_clone_provider_keeps_cancel_during_role_revalidation_before_uac(monkeypatch, tmp_path: Path):
     if os.name != "nt":
         pytest.skip("The normal clone provider requires Windows")
     from contextlib import nullcontext
@@ -737,16 +741,28 @@ def test_clone_provider_cancels_during_runtime_preparation_before_uac(monkeypatc
     disks = _known_disks()
     report = SimpleNamespace(ready=False, installable=True, evidence={"caller_sid": owner})
     calls = {"installer": 0, "gate": []}
-    state = {"value": None, "cancelled": False}
+    state = {
+        "value": None,
+        "protected": {
+            "job_id": "00000000000000000000000000000002",
+            "state": "cancelled",
+            "phase": "PRECHECK",
+            "target_destroyed": False,
+            "progress": {},
+            "result": None,
+            "error": "Cancelled before the target was changed.",
+        },
+        "cancel_job": None,
+        "cancelled": False,
+    }
 
     class Store:
         def __init__(self, *_args, protected=False, **_kwargs):
             self.protected = protected
 
         def load(self):
-            if self.protected or state["value"] is None:
-                return None
-            return dict(state["value"])
+            value = state["protected"] if self.protected else state["value"]
+            return dict(value) if value else None
 
         def new_job(self, value):
             assert not self.protected
@@ -757,6 +773,13 @@ def test_clone_provider_cancels_during_runtime_preparation_before_uac(monkeypatc
             assert state["value"]["job_id"] == job_id
             state["value"].update(fields)
             return dict(state["value"])
+
+        def request_cancel(self, job_id):
+            assert not self.protected
+            state["cancel_job"] = job_id
+
+        def cancel_requested(self, job_id):
+            return not self.protected and state["cancel_job"] == job_id
 
         def cancel_gate(self, job_id, *, create, owner_sid_override=None):
             calls["gate"].append((job_id, create, owner_sid_override))
@@ -796,14 +819,18 @@ def test_clone_provider_cancels_during_runtime_preparation_before_uac(monkeypatc
         )
 
     provider = make_provider()
-    monkeypatch.setattr(provider, "_roles", lambda: (disks[0], disks[1], disks[2], disks))
+    role_reads = 0
 
-    def cancel_during_build(_root):
-        cancel_provider = make_provider()
-        monkeypatch.setattr(cancel_provider, "_roles", lambda: (disks[0], disks[1], disks[2], disks))
-        assert cancel_provider.cancel()["state"] == "cancelling"
+    def recheck_roles():
+        nonlocal role_reads
+        role_reads += 1
+        if role_reads == 2:
+            cancel_provider = make_provider()
+            assert cancel_provider.cancel()["state"] == "cancelling"
+        return disks[0], disks[1], disks[2], disks
 
-    provider.runtime_stage_preparer = cancel_during_build
+    monkeypatch.setattr(provider, "_roles", recheck_roles)
+    provider.runtime_stage_preparer = lambda _root: None
     result = provider.launch(confirmation="CLONE")
     assert result["state"] == "cancelled"
     assert calls["installer"] == 0
@@ -822,7 +849,20 @@ def test_clone_provider_signals_cross_process_cancel_during_worker_start(monkeyp
     disks = _known_disks()
     report = SimpleNamespace(ready=False, installable=True, evidence={"caller_sid": owner})
     calls = {"installer": 0, "gate": []}
-    state = {"launch": None, "protected": None, "cancelled": False}
+    state = {
+        "launch": None,
+        "protected": {
+            "job_id": "00000000000000000000000000000001",
+            "state": "cancelled",
+            "phase": "PRECHECK",
+            "target_destroyed": False,
+            "progress": {},
+            "result": None,
+            "error": "Cancelled before the target was changed.",
+        },
+        "cancel_job": None,
+        "cancelled": False,
+    }
 
     class Store:
         def __init__(self, *_args, protected=False, **_kwargs):
@@ -841,6 +881,13 @@ def test_clone_provider_signals_cross_process_cancel_during_worker_start(monkeyp
             assert state[key]["job_id"] == job_id
             state[key].update(fields)
             return dict(state[key])
+
+        def request_cancel(self, job_id):
+            assert not self.protected
+            state["cancel_job"] = job_id
+
+        def cancel_requested(self, job_id):
+            return not self.protected and state["cancel_job"] == job_id
 
         def cancel_gate(self, job_id, *, create, owner_sid_override=None):
             calls["gate"].append((job_id, create, owner_sid_override))
@@ -885,6 +932,7 @@ def test_clone_provider_signals_cross_process_cancel_during_worker_start(monkeyp
     def installer_launcher(_root, job_id, _owner_sid):
         calls["installer"] += 1
         cancel_provider = make_provider()
+        assert cancel_provider.monitor()["state"] == "starting"
         assert cancel_provider.cancel()["state"] == "cancelling"
         state["protected"] = {
             "job_id": job_id,
@@ -962,6 +1010,18 @@ def test_local_clone_launch_state_is_created_only_when_a_clone_starts(tmp_path: 
     store.new_job({"job_id": "0123456789abcdef0123456789abcdef", "state": "starting"})
 
     assert store.load() == {"job_id": "0123456789abcdef0123456789abcdef", "state": "starting"}
+
+
+def test_local_clone_cancel_marker_survives_launch_state_rewrites(tmp_path: Path):
+    from localvault.first_party_data_clone import CloneJobStore
+
+    job_id = "0123456789abcdef0123456789abcdef"
+    store = CloneJobStore(tmp_path)
+    store.new_job({"job_id": job_id, "state": "starting"})
+    store.request_cancel(job_id)
+    store.new_job({"job_id": job_id, "state": "starting", "phase": "PRECHECK"})
+
+    assert store.cancel_requested(job_id)
 
 
 def test_snapshot_reads_use_validated_stable_vss_device_path_only():
