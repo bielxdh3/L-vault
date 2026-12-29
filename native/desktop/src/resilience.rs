@@ -82,6 +82,18 @@ mod tests {
                 "reachability_status": "yes",
                 "verification_status": "current",
                 "verification_timestamp": "2026-12-29T12:00:00+00:00"
+            }, {
+                "copy_id": "archive",
+                "failure_domain": "cloud-account",
+                "media_type": "object-storage",
+                "off_device": true,
+                "off_site": true,
+                "evidence_source": "unknown",
+                "freshness_status": "unknown",
+                "freshness_timestamp": null,
+                "reachability_status": "unknown",
+                "verification_status": "unknown",
+                "verification_timestamp": null
             }],
             "topology_config_errors": [],
             "deductions": [{
@@ -102,13 +114,14 @@ mod tests {
         assert_eq!(result.backup_evidence.score, 7);
         assert_eq!(result.restore_evidence.max_score, 50);
         assert_eq!(result.independent_copy_count, 2);
-        assert_eq!(result.copies.len(), 1);
+        assert_eq!(result.copies.len(), 2);
         assert_eq!(result.copies[0].copy_id, "vault");
         assert_eq!(
             result.copies[0].failure_domain.as_deref(),
             Some("workstation-disk")
         );
         assert_eq!(result.copies[0].off_site, Some(false));
+        assert_eq!(result.copies[1].copy_id, "archive");
         assert_eq!(result.deductions[0].factor, "restore_status");
     }
 
