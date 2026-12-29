@@ -61,7 +61,8 @@ impl Status {
     fn active(&self) -> bool {
         matches!(
             self.state.as_str(),
-            "precheck"
+            "starting"
+                | "precheck"
                 | "snapshot"
                 | "target_prepare"
                 | "copy"
@@ -112,9 +113,10 @@ struct Pending {
 
 pub(super) struct DataCloneView {
     status_root: Option<PathBuf>,
+    status_error_root: Option<PathBuf>,
     status: Option<Status>,
     preflight: Option<Preflight>,
-    pending: Option<Pending>,
+    pending: Vec<Pending>,
     error: Option<String>,
     confirm: bool,
     confirm_focus_done: bool,
@@ -128,9 +130,10 @@ impl Default for DataCloneView {
     fn default() -> Self {
         Self {
             status_root: None,
+            status_error_root: None,
             status: None,
             preflight: None,
-            pending: None,
+            pending: Vec::new(),
             error: None,
             confirm: false,
             confirm_focus_done: false,
@@ -144,7 +147,7 @@ impl Default for DataCloneView {
 
 impl DataCloneView {
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some() || self.status.as_ref().is_some_and(Status::active)
+        !self.pending.is_empty() || self.status.as_ref().is_some_and(Status::active)
     }
 
     pub(super) fn forget_question(&mut self) {
@@ -165,55 +168,83 @@ impl DataCloneView {
                 return;
             }
             self.status_root = Some(root.to_owned());
+            self.status_error_root = None;
             self.status = None;
             self.preflight = None;
             self.error = None;
             self.forget_question();
         }
-        if self.status.is_none() && self.pending.is_none() {
+        if self.status.is_none()
+            && self.pending.is_empty()
+            && self.status_error_root.as_deref() != Some(root)
+        {
             self.start(root.to_owned(), Operation::Status, String::new(), context);
         }
     }
 
     pub(super) fn poll(&mut self, context: &egui::Context) {
-        let completed =
-            self.pending
-                .as_ref()
-                .and_then(|pending| match pending.receiver.try_recv() {
-                    Ok(result) => Some((pending.root.clone(), pending.operation, result)),
-                    Err(TryRecvError::Disconnected) => Some((
-                        pending.root.clone(),
-                        pending.operation,
-                        Err("A tarefa de clonagem terminou sem resposta.".to_owned()),
-                    )),
-                    Err(TryRecvError::Empty) => None,
-                });
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut remaining = Vec::with_capacity(pending.len());
+        let mut completed_any = false;
+        for item in pending.drain(..) {
+            let result = match item.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(
+                    "A tarefa de clonagem terminou sem resposta.".to_owned(),
+                )),
+                Err(TryRecvError::Empty) => None,
+            };
+            let Some(result) = result else {
+                remaining.push(item);
+                continue;
+            };
 
-        if let Some((root, operation, result)) = completed {
-            self.pending = None;
-            self.last_poll = Instant::now();
+            completed_any = true;
             self.error = None;
+            if item.operation == Operation::Status {
+                self.last_poll = Instant::now();
+            }
             match result {
                 Ok(Answer::Status(status)) => {
-                    self.status_root = Some(root);
+                    self.status_root = Some(item.root);
                     self.status = Some(status);
-                    if operation != Operation::Status {
+                    if item.operation == Operation::Status {
+                        self.status_error_root = None;
+                    } else {
                         self.preflight = None;
                     }
                 }
                 Ok(Answer::Preflight(preflight)) => {
-                    self.status_root = Some(root);
+                    self.status_root = Some(item.root);
                     self.preflight = Some(preflight);
                 }
-                Err(error) => self.error = Some(error),
+                Err(error) => {
+                    if item.operation == Operation::Status {
+                        self.status_error_root = Some(item.root);
+                    }
+                    self.error = Some(error);
+                }
             }
+        }
+        self.pending = remaining;
+
+        if completed_any {
             context.request_repaint();
-        } else if self.pending.is_some() {
+        } else if !self.pending.is_empty() {
             context.request_repaint_after(Duration::from_millis(100));
         }
 
-        if self.pending.is_none()
-            && self.status.as_ref().is_some_and(Status::active)
+        let has_status_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Status);
+        let start_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Start);
+        if !has_status_pending
+            && self.status_error_root.is_none()
+            && (start_pending || self.status.as_ref().is_some_and(Status::active))
             && self.last_poll.elapsed() >= STATUS_INTERVAL
             && let (Some(root), Some(program)) = (self.status_root.clone(), self.program)
         {
@@ -229,11 +260,45 @@ impl DataCloneView {
         confirmation: String,
         context: &egui::Context,
     ) {
-        if self.pending.is_some() {
+        let has_start_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Start);
+        let has_status_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Status);
+        let has_cancel_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Cancel);
+        let can_overlap = match operation {
+            Operation::Status => {
+                !has_status_pending
+                    && self.pending.iter().all(|pending| {
+                        matches!(pending.operation, Operation::Start | Operation::Cancel)
+                    })
+            }
+            Operation::Cancel => {
+                !has_cancel_pending
+                    && (self.pending.is_empty()
+                        || has_start_pending
+                        || (has_status_pending
+                            && self.status.as_ref().is_some_and(Status::active)))
+            }
+            _ => self.pending.is_empty(),
+        };
+        if !can_overlap {
             return;
+        }
+        if operation == Operation::Status {
+            self.status_error_root = None;
         }
         let Some(program) = self.program else {
             self.error = Some(NO_PROGRAM.to_owned());
+            if operation == Operation::Status {
+                self.status_error_root = Some(root);
+            }
             return;
         };
         let runner = self.runner.clone();
@@ -254,18 +319,31 @@ impl DataCloneView {
             });
         match worker {
             Ok(_) => {
-                self.pending = Some(Pending {
+                self.pending.push(Pending {
                     root: root.clone(),
                     operation,
                     receiver,
                 });
-                self.status_root = Some(root);
-                self.last_poll = Instant::now();
+                self.status_root = Some(root.clone());
+                if operation == Operation::Status {
+                    self.last_poll = Instant::now();
+                }
                 self.error = None;
             }
             Err(_) => {
                 self.error = Some("Não foi possível iniciar a tarefa de clonagem.".to_owned())
             }
+        }
+        if operation == Operation::Status
+            && !self
+                .pending
+                .iter()
+                .any(|pending| pending.operation == Operation::Status)
+        {
+            self.status_error_root = Some(root.clone());
+        }
+        if operation == Operation::Start {
+            self.start(root, Operation::Status, String::new(), context);
         }
     }
 
@@ -276,10 +354,20 @@ impl DataCloneView {
         let mut recover = false;
         let mut ask_start = false;
         let mut start = false;
+        let start_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Start);
+        let status_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Status);
+        let cancel_pending = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation == Operation::Cancel);
 
-        if let Some(pending) = &self.pending
-            && pending.root != root
-        {
+        if self.pending.iter().any(|pending| pending.root != root) {
             announced(
                 ui,
                 "Há uma operação de clonagem em andamento. Acompanhe-a antes de trocar de cofre.",
@@ -299,7 +387,13 @@ impl DataCloneView {
         if let Some(error) = &self.error {
             announced(ui, error);
         }
-        if let Some(status) = &self.status {
+        if start_pending {
+            announced(ui, "Iniciando clonagem…");
+            ui.label("O preparo pode demorar na primeira execução.");
+            if cancel_pending {
+                announced(ui, "Solicitando cancelamento…");
+            }
+        } else if let Some(status) = &self.status {
             let message = state_label(&status.state);
             announced(ui, &message);
             ui.label(format!("Etapa: {}", phase_label(&status.phase)));
@@ -343,7 +437,7 @@ impl DataCloneView {
             {
                 ui.label(format!("Itens excluídos pela política: {count}"));
             }
-        } else if self.pending.is_some() {
+        } else if status_pending {
             announced(ui, "Lendo o estado da clonagem…");
         }
 
@@ -365,9 +459,13 @@ impl DataCloneView {
             }
         }
 
-        let waiting = self.pending.is_some() || self.confirm;
+        let waiting = self
+            .pending
+            .iter()
+            .any(|pending| pending.operation != Operation::Status)
+            || self.confirm;
         if ui
-            .add_enabled(!waiting, egui::Button::new("Atualizar estado"))
+            .add_enabled(!waiting && !status_pending, egui::Button::new("Atualizar estado"))
             .clicked()
         {
             refresh = true;
@@ -392,15 +490,18 @@ impl DataCloneView {
                 ask_start = true;
             }
         }
+        let safe_to_cancel = start_pending
+            || self.status.as_ref().is_some_and(|status| {
+                status.cancellable() && !status.vss_recovery_required
+            });
+        if safe_to_cancel
+            && (!waiting || start_pending)
+            && !cancel_pending
+            && ui.button("Cancelar clonagem").clicked()
+        {
+            cancel = true;
+        }
         if let Some(status) = &self.status {
-            if status.cancellable()
-                && !status.vss_recovery_required
-                && ui
-                    .add_enabled(!waiting, egui::Button::new("Cancelar clonagem"))
-                    .clicked()
-            {
-                cancel = true;
-            }
             if status.vss_recovery_required
                 && ui
                     .add_enabled(!waiting, egui::Button::new("Recuperar limpeza VSS"))
@@ -529,6 +630,7 @@ fn role_line(ui: &mut egui::Ui, label: &str, role: Option<&DiskRole>) {
 
 fn state_label(state: &str) -> String {
     match state {
+        "starting" => "Iniciando clonagem…".to_owned(),
         "ready" => "A clonagem não foi iniciada.".to_owned(),
         "precheck" => "Verificando identidades dos discos…".to_owned(),
         "snapshot" => "Preparando uma visão consistente da origem…".to_owned(),
@@ -649,11 +751,23 @@ fn parse_status(value: Yaml) -> Result<Status, String> {
             expected_bytes: integer(progress, "expected_bytes"),
             eta_seconds: integer(progress, "eta_seconds"),
         },
-        verified: result["verified"].as_bool(),
+        verified: {
+            let terminal = matches!(
+                value["state"].as_str(),
+                Some("complete" | "failed" | "blocked" | "cancelled" | "partial")
+            );
+            let has_result = result["file_count"].as_i64().is_some()
+                || result["logical_bytes"].as_i64().is_some()
+                || result["verified"].as_bool() == Some(true);
+            terminal
+                .then(|| result["verified"].as_bool())
+                .flatten()
+                .filter(|_| has_result)
+        },
         file_count: optional_integer(result, "file_count"),
         logical_bytes: optional_integer(result, "logical_bytes"),
         exclusion_count: optional_integer(result, "exclusion_count"),
-        target_damaged: value["target_damaged"].as_bool().unwrap_or(false),
+        target_damaged: value["target_destroyed"].as_bool().unwrap_or(false),
         vss_recovery_required: value["vss_recovery_required"].as_bool().unwrap_or(false),
     })
 }
@@ -779,7 +893,7 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, label).click();
         for _ in 0..500 {
             harness.step();
-            if harness.state().data_clone.pending.is_none() {
+            if harness.state().data_clone.pending.is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -835,7 +949,9 @@ mod tests {
         harness.step();
         click(&mut harness, "Iniciar clonagem");
 
-        assert_eq!(calls.lock().expect("calls").as_slice(), &[Operation::Start]);
+        let calls = calls.lock().expect("calls");
+        assert!(calls.contains(&Operation::Start));
+        assert!(calls.contains(&Operation::Status));
     }
 
     #[test]
@@ -890,6 +1006,156 @@ mod tests {
         let mut verified = status("complete", "COMPLETE");
         verified.verified = Some(true);
         assert!(verified.can_start());
+    }
+
+    #[test]
+    fn failed_initial_status_read_waits_for_an_explicit_refresh() {
+        let (mut app, calls) = app();
+        app.data_clone.status = None;
+        app.data_clone.preflight = None;
+        let seen = calls.clone();
+        app.data_clone.runner = Arc::new(move |_, _, operation, _| {
+            seen.lock().expect("calls").push(operation);
+            Err("status unavailable".to_owned())
+        });
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+
+        for _ in 0..500 {
+            harness.step();
+            if harness.state().data_clone.pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for _ in 0..20 {
+            harness.step();
+        }
+        assert_eq!(calls.lock().expect("calls").as_slice(), &[Operation::Status]);
+
+        click(&mut harness, "Atualizar estado");
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            &[Operation::Status, Operation::Status]
+        );
+    }
+
+    #[test]
+    fn starting_clone_stays_announced_and_can_be_cancelled_while_start_is_pending() {
+        let (mut app, calls) = app();
+        let seen = calls.clone();
+        let (started, started_receiver) = mpsc::channel();
+        let (release, release_receiver) = mpsc::channel();
+        app.data_clone.runner = Arc::new(move |_, _, operation, _| {
+            seen.lock().expect("calls").push(operation);
+            match operation {
+                Operation::Start => {
+                    let _ = started.send(());
+                    let _ = release_receiver.recv_timeout(Duration::from_secs(2));
+                    Ok(Answer::Status(status("starting", "PRECHECK")))
+                }
+                Operation::Status => Ok(Answer::Status(status("starting", "PRECHECK"))),
+                Operation::Cancel => Ok(Answer::Status(status("cancelling", "PRECHECK"))),
+                _ => Ok(Answer::Status(status("ready", "PRECHECK"))),
+            }
+        });
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+        harness
+            .get_by_role_and_label(Role::Button, "Preparar clonagem…")
+            .click();
+        harness.step();
+        harness.state_mut().data_clone.confirmation = "CLONE".to_owned();
+        harness.step();
+        harness
+            .get_by_role_and_label(Role::Button, "Iniciar clonagem")
+            .click();
+        harness.step();
+        started_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("start operation began");
+
+        for _ in 0..500 {
+            harness.step();
+            if harness
+                .state()
+                .data_clone
+                .status
+                .as_ref()
+                .is_some_and(|value| value.state == "starting")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        harness.get_by_label("Iniciando clonagem…");
+        assert!(
+            !harness
+                .get_by_role_and_label(Role::Button, "Cancelar clonagem")
+                .accesskit_node()
+                .is_disabled()
+        );
+        harness
+            .get_by_role_and_label(Role::Button, "Cancelar clonagem")
+            .click();
+        for _ in 0..500 {
+            harness.step();
+            if calls.lock().expect("calls").contains(&Operation::Cancel)
+                && !harness
+                    .state()
+                    .data_clone
+                    .pending
+                    .iter()
+                    .any(|pending| pending.operation == Operation::Cancel)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(calls.lock().expect("calls").contains(&Operation::Cancel));
+        let _ = release.send(());
+        for _ in 0..500 {
+            harness.step();
+            if harness.state().data_clone.pending.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(harness.state().data_clone.pending.is_empty());
+    }
+
+    #[test]
+    fn status_only_reports_verification_for_a_terminal_result() {
+        let ready = parse_status(
+            yaml::load_json(
+                r#"{"state":"ready","phase":"PRECHECK","source":null,"target":null,"protected":null,"progress":{},"result":{"verified":false,"file_count":null,"logical_bytes":null,"exclusion_count":0},"target_destroyed":false,"vss_recovery_required":false}"#,
+            )
+            .expect("real ready-status JSON"),
+        )
+        .expect("ready status");
+        assert_eq!(ready.verified, None);
+
+        let complete = parse_status(
+            yaml::load_json(
+                r#"{"state":"complete","phase":"COMPLETE","progress":{},"result":{"verified":true,"file_count":4,"logical_bytes":1024,"exclusion_count":0}}"#,
+            )
+            .expect("terminal status JSON"),
+        )
+        .expect("complete status");
+        assert_eq!(complete.verified, Some(true));
+    }
+
+    #[test]
+    fn cancelled_status_with_destroyed_target_cannot_be_restarted() {
+        let cancelled = parse_status(
+            yaml::load_json(
+                r#"{"state":"cancelled","phase":"COPY","progress":{},"result":{"verified":false,"file_count":1,"logical_bytes":100,"exclusion_count":0},"target_destroyed":true,"vss_recovery_required":false}"#,
+            )
+            .expect("cancelled status JSON"),
+        )
+        .expect("cancelled status");
+        assert!(cancelled.target_damaged);
+        assert!(!cancelled.can_start());
     }
 
     #[test]

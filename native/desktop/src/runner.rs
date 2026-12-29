@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -180,6 +180,23 @@ pub(crate) fn launch_command(
 ) -> io::Result<(Receiver<Option<i32>>, PathBuf)> {
     let vault = plain_command(program, root, name);
     start(vault, root, name, options, spawn_monitor)
+}
+
+/// Captures a short read-only command without leaving a per-poll log in the vault.
+pub(crate) fn run_capture(
+    program: &Path,
+    root: &Path,
+    name: &str,
+    options: &[OsString],
+) -> io::Result<Output> {
+    if !is_inside(root, "db/localvault.sqlite") {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "o índice do cofre não foi encontrado dentro dele",
+        ));
+    }
+    let mut command = plain_command(program, root, name);
+    command.args(options).output()
 }
 
 /// As `launch_command`, for the few commands that take no `--root`.

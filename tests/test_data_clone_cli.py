@@ -115,3 +115,18 @@ def test_data_clone_start_without_confirmation_never_calls_the_provider(monkeypa
     assert result.exit_code != 0
     assert "confirmation" in result.output.casefold()
     assert launched == []
+
+
+def test_data_clone_errors_are_localized_for_the_portuguese_interface():
+    from localvault.viewer import _safe_clone_error
+
+    class CloneError(Exception):
+        def __init__(self, state):
+            self.state = state
+
+    assert _safe_clone_error(CloneError("blocked_confirmation")) == (
+        "Digite CLONE para autorizar o apagamento do disco Seagate."
+    )
+    assert _safe_clone_error(CloneError("blocked_cancel_too_late")) == (
+        "A preparação do destino já começou; o cancelamento não é mais seguro."
+    )

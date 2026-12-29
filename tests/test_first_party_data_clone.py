@@ -726,21 +726,52 @@ def test_clone_provider_automatically_installs_runtime_after_identity_preflight(
 def test_clone_provider_cancels_during_runtime_preparation_before_uac(monkeypatch, tmp_path: Path):
     if os.name != "nt":
         pytest.skip("The normal clone provider requires Windows")
+    from contextlib import nullcontext
     from types import SimpleNamespace
     from localvault import first_party_data_clone as clone
 
     owner = "S-1-5-21-111111111-222222222-333333333-1001"
     disks = _known_disks()
     report = SimpleNamespace(ready=False, installable=True, evidence={"caller_sid": owner})
-    calls = {"installer": 0}
+    calls = {"installer": 0, "gate": []}
+    state = {"value": None, "cancelled": False}
 
     class Store:
-        def __init__(self, *_args, **_kwargs):
-            pass
+        def __init__(self, *_args, protected=False, **_kwargs):
+            self.protected = protected
+
         def load(self):
-            return None
-        def cancel_gate(self, *_args, **_kwargs):
-            raise AssertionError("cancel before setup must not create the gate")
+            if self.protected or state["value"] is None:
+                return None
+            return dict(state["value"])
+
+        def new_job(self, value):
+            assert not self.protected
+            state["value"] = dict(value)
+
+        def update(self, job_id, **fields):
+            assert not self.protected
+            assert state["value"]["job_id"] == job_id
+            state["value"].update(fields)
+            return dict(state["value"])
+
+        def cancel_gate(self, job_id, *, create, owner_sid_override=None):
+            calls["gate"].append((job_id, create, owner_sid_override))
+
+            class Gate:
+                def close(self):
+                    pass
+
+                def locked(self):
+                    return nullcontext()
+
+                def signal_cancel(self):
+                    state["cancelled"] = True
+
+                def is_cancelled(self):
+                    return state["cancelled"]
+
+            return Gate()
 
     installer = tmp_path / "tools" / "install_clone_worker.ps1"
     installer.parent.mkdir()
@@ -753,21 +784,123 @@ def test_clone_provider_cancels_during_runtime_preparation_before_uac(monkeypatc
     monkeypatch.setattr(clone, "windows_powershell_path", lambda: Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"))
     monkeypatch.setattr(clone, "windows_system_directory", lambda: Path(r"C:\Windows\System32"))
 
-    provider = clone.FirstPartyDataCloneProvider(
-        tmp_path,
-        worker_launcher=lambda *_args: None,
-        installer_launcher=lambda *_args: calls.__setitem__("installer", calls["installer"] + 1),
-        runtime_security_verifier=lambda: report,
-    )
+    def make_provider():
+        return clone.FirstPartyDataCloneProvider(
+            tmp_path,
+            worker_launcher=lambda *_args: None,
+            installer_launcher=lambda *_args: calls.__setitem__("installer", calls["installer"] + 1),
+            runtime_security_verifier=lambda: report,
+        )
+
+    provider = make_provider()
     monkeypatch.setattr(provider, "_roles", lambda: (disks[0], disks[1], disks[2], disks))
 
     def cancel_during_build(_root):
-        assert provider.cancel()["state"] == "cancelling"
+        cancel_provider = make_provider()
+        monkeypatch.setattr(cancel_provider, "_roles", lambda: (disks[0], disks[1], disks[2], disks))
+        assert cancel_provider.cancel()["state"] == "cancelling"
 
     provider.runtime_stage_preparer = cancel_during_build
     result = provider.launch(confirmation="CLONE")
     assert result["state"] == "cancelled"
     assert calls["installer"] == 0
+    assert calls["gate"] == []
+    assert state["value"]["cancel_requested"] is True
+
+
+def test_clone_provider_signals_cross_process_cancel_during_worker_start(monkeypatch, tmp_path: Path):
+    if os.name != "nt":
+        pytest.skip("The normal clone provider requires Windows")
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from localvault import first_party_data_clone as clone
+
+    owner = "S-1-5-21-111111111-222222222-333333333-1001"
+    disks = _known_disks()
+    report = SimpleNamespace(ready=False, installable=True, evidence={"caller_sid": owner})
+    calls = {"installer": 0, "gate": []}
+    state = {"launch": None, "protected": None, "cancelled": False}
+
+    class Store:
+        def __init__(self, *_args, protected=False, **_kwargs):
+            self.protected = protected
+
+        def load(self):
+            key = "protected" if self.protected else "launch"
+            value = state[key]
+            return dict(value) if value else None
+
+        def new_job(self, value):
+            state["protected" if self.protected else "launch"] = dict(value)
+
+        def update(self, job_id, **fields):
+            key = "protected" if self.protected else "launch"
+            assert state[key]["job_id"] == job_id
+            state[key].update(fields)
+            return dict(state[key])
+
+        def cancel_gate(self, job_id, *, create, owner_sid_override=None):
+            calls["gate"].append((job_id, create, owner_sid_override))
+
+            class Gate:
+                def close(self):
+                    pass
+
+                def locked(self):
+                    return nullcontext()
+
+                def signal_cancel(self):
+                    state["cancelled"] = True
+
+                def is_cancelled(self):
+                    return state["cancelled"]
+
+            return Gate()
+
+    installer = tmp_path / "tools" / "install_clone_worker.ps1"
+    installer.parent.mkdir()
+    installer.write_text("installer placeholder", encoding="utf-8")
+    bundle = tmp_path / ".build" / "bundle"
+    monkeypatch.setattr(clone, "CloneJobStore", Store)
+    monkeypatch.setattr(clone, "_clone_runtime_paths", lambda _root: (installer, bundle, bundle / "m.json", bundle / "w.exe", bundle / "h.exe"))
+    monkeypatch.setattr(clone, "_is_reparse_path", lambda _path: False)
+    monkeypatch.setattr(clone, "_protected_worker_path", lambda: None)
+    monkeypatch.setattr(clone, "windows_powershell_path", lambda: Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"))
+    monkeypatch.setattr(clone, "windows_system_directory", lambda: Path(r"C:\Windows\System32"))
+
+    def make_provider():
+        provider = clone.FirstPartyDataCloneProvider(
+            tmp_path,
+            worker_launcher=lambda *_args: None,
+            installer_launcher=installer_launcher,
+            runtime_stage_preparer=lambda _root: None,
+            runtime_security_verifier=lambda: report,
+        )
+        monkeypatch.setattr(provider, "_roles", lambda: (disks[0], disks[1], disks[2], disks))
+        return provider
+
+    def installer_launcher(_root, job_id, _owner_sid):
+        calls["installer"] += 1
+        cancel_provider = make_provider()
+        assert cancel_provider.cancel()["state"] == "cancelling"
+        state["protected"] = {
+            "job_id": job_id,
+            "state": "cancelled",
+            "phase": "PRECHECK",
+            "target_destroyed": False,
+            "progress": {},
+            "result": None,
+            "error": "Cancelled before the target was changed.",
+        }
+
+    provider = make_provider()
+    result = provider.launch(confirmation="CLONE")
+
+    assert result["state"] == "cancelled"
+    assert calls["installer"] == 1
+    assert calls["gate"][0][1:] == (True, owner)
+    assert calls["gate"][1] == (calls["gate"][0][0], False, owner)
+    assert state["cancelled"] is True
 
 
 def test_cancel_gate_uses_random_job_scoped_name_and_owner_only_acl():
@@ -795,6 +928,37 @@ def test_cancel_gate_uses_random_job_scoped_name_and_owner_only_acl():
             pass
         gate.signal_cancel()
         assert gate.is_cancelled()
+
+
+def test_cancel_gate_can_use_the_verified_owner_sid_before_first_install_binding(monkeypatch, tmp_path: Path):
+    from localvault import first_party_data_clone as clone
+
+    owner = "S-1-5-21-111111111-222222222-333333333-1001"
+    job_id = "0123456789abcdef0123456789abcdef"
+    opened = []
+    monkeypatch.setattr(clone, "_known_program_data", lambda: tmp_path)
+
+    def open_gate(found_job_id, found_owner, *, create):
+        opened.append((found_job_id, found_owner, create))
+        return object()
+
+    monkeypatch.setattr(clone, "CloneCancelGate", open_gate)
+    store = clone.CloneJobStore(tmp_path, protected=True)
+
+    store.cancel_gate(job_id, create=False, owner_sid_override=owner)
+
+    assert opened == [(job_id, owner, False)]
+
+
+def test_local_clone_launch_state_is_created_only_when_a_clone_starts(tmp_path: Path):
+    from localvault.first_party_data_clone import CloneJobStore
+
+    store = CloneJobStore(tmp_path)
+    assert not (tmp_path / "logs").exists()
+
+    store.new_job({"job_id": "0123456789abcdef0123456789abcdef", "state": "starting"})
+
+    assert store.load() == {"job_id": "0123456789abcdef0123456789abcdef", "state": "starting"}
 
 
 def test_snapshot_reads_use_validated_stable_vss_device_path_only():
