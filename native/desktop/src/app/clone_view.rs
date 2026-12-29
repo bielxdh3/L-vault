@@ -189,9 +189,9 @@ impl DataCloneView {
         for item in pending.drain(..) {
             let result = match item.receiver.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => Some(Err(
-                    "A tarefa de clonagem terminou sem resposta.".to_owned(),
-                )),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("A tarefa de clonagem terminou sem resposta.".to_owned()))
+                }
                 Err(TryRecvError::Empty) => None,
             };
             let Some(result) = result else {
@@ -283,8 +283,7 @@ impl DataCloneView {
                 !has_cancel_pending
                     && (self.pending.is_empty()
                         || has_start_pending
-                        || (has_status_pending
-                            && self.status.as_ref().is_some_and(Status::active)))
+                        || (has_status_pending && self.status.as_ref().is_some_and(Status::active)))
             }
             _ => self.pending.is_empty(),
         };
@@ -465,7 +464,10 @@ impl DataCloneView {
             .any(|pending| pending.operation != Operation::Status)
             || self.confirm;
         if ui
-            .add_enabled(!waiting && !status_pending, egui::Button::new("Atualizar estado"))
+            .add_enabled(
+                !waiting && !status_pending,
+                egui::Button::new("Atualizar estado"),
+            )
             .clicked()
         {
             refresh = true;
@@ -491,9 +493,10 @@ impl DataCloneView {
             }
         }
         let safe_to_cancel = start_pending
-            || self.status.as_ref().is_some_and(|status| {
-                status.cancellable() && !status.vss_recovery_required
-            });
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|status| status.cancellable() && !status.vss_recovery_required);
         if safe_to_cancel
             && (!waiting || start_pending)
             && !cancel_pending
@@ -1031,7 +1034,10 @@ mod tests {
         for _ in 0..20 {
             harness.step();
         }
-        assert_eq!(calls.lock().expect("calls").as_slice(), &[Operation::Status]);
+        assert_eq!(
+            calls.lock().expect("calls").as_slice(),
+            &[Operation::Status]
+        );
 
         click(&mut harness, "Atualizar estado");
         assert_eq!(
