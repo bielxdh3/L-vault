@@ -49,7 +49,13 @@ fn a_vault_without_configuration_shows_the_defaults() {
     let tasks: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
     assert_eq!(
         tasks,
-        ["Daily Backup", "Weekly Takeout Import", "Verify Weekly"]
+        [
+            "Daily Backup",
+            "Weekly Takeout Import",
+            "Verify Weekly",
+            "Weekly Restore Drill",
+            "Legacy Bootable Disk Clone"
+        ]
     );
 }
 
@@ -97,8 +103,11 @@ fn configured_values_replace_the_defaults() {
     assert_eq!(
         tasks,
         [
+            "Daily Backup daily 02:00",
             "Weekly Takeout Import weekly 03:00",
             "Verify Weekly weekly 06:30",
+            "Weekly Restore Drill weekly 05:00",
+            "Legacy Bootable Disk Clone daily 03:00",
             "extra daily 03:00"
         ]
     );
