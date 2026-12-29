@@ -2086,14 +2086,22 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
         ui,
         "certificado TLS",
         "Certificado TLS",
-        &config.tls_certfile,
+        if config.tls_certfile.is_empty() {
+            "Não configurado"
+        } else {
+            &config.tls_certfile
+        },
         "O arquivo não é lido nesta tela.",
     );
     setting_row(
         ui,
         "chave TLS",
         "Chave TLS",
-        &config.tls_keyfile,
+        if config.tls_keyfile.is_empty() {
+            "Não configurado"
+        } else {
+            &config.tls_keyfile
+        },
         "O arquivo não é lido nesta tela.",
     );
 
@@ -6450,6 +6458,8 @@ pub(super) mod tests {
         for row in [
             "Senha: Configurado. A senha nunca é exibida.",
             "Rede: 127.0.0.1:8787. Loopback local em HTTP por padrão.",
+            "Certificado TLS: Não configurado. O arquivo não é lido nesta tela.",
+            "Chave TLS: Não configurado. O arquivo não é lido nesta tela.",
             "Fonte 1: C:/synthetic/Downloads. Encontrada",
             "Daily Backup: daily às 02:00. ",
             INBOX_ROW,
@@ -6484,6 +6494,84 @@ pub(super) mod tests {
         press(&mut harness, "Alterar senha");
         harness.get_by_role_and_label(Role::PasswordInput, "Nova senha");
         harness.get_by_role_and_label(Role::PasswordInput, "Confirmar senha");
+    }
+
+    #[test]
+    fn settings_editor_keeps_weekly_days_text_while_typing() {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| app.ui(ui),
+                settings_app(synthetic_editor_settings()),
+            );
+
+        press(&mut harness, "Editar configuração");
+        let label = "Dias da semana: Weekly Takeout Import";
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .focus();
+        harness.step();
+        harness.key_press(egui::Key::End);
+        harness.step();
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .type_text(",");
+        harness.step();
+        harness.step();
+        assert_eq!(
+            harness
+                .get_by_role_and_label(Role::TextInput, label)
+                .value(),
+            Some("Sunday,".to_owned())
+        );
+
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .type_text(" Monday");
+        harness.step();
+        harness.step();
+        assert_eq!(
+            harness
+                .get_by_role_and_label(Role::TextInput, label)
+                .value(),
+            Some("Sunday, Monday".to_owned())
+        );
+    }
+
+    #[test]
+    fn settings_editor_path_buttons_fit_at_supported_widths() {
+        for width in [900.0_f32, 1280.0] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(width, 1400.0))
+                .build_ui_state(
+                    |ui, app: &mut DesktopApp| app.ui(ui),
+                    settings_app(synthetic_editor_settings()),
+                );
+            press(&mut harness, "Editar configuração");
+
+            let right_edge = width - 8.0;
+            let file_buttons =
+                harness.get_all_by_role_and_label(Role::Button, "Selecionar arquivo");
+            assert_eq!(file_buttons.len(), 2);
+            for button in file_buttons {
+                assert!(
+                    button.rect().right() <= right_edge,
+                    "file button exceeds the {width}px window: {:?}",
+                    button.rect()
+                );
+            }
+            for label in ["Selecionar pasta", "Remover"] {
+                let buttons = harness.get_all_by_role_and_label(Role::Button, label);
+                assert_eq!(buttons.len(), 1, "expected one {label} button");
+                for button in buttons {
+                    assert!(
+                        button.rect().right() <= right_edge,
+                        "{label} exceeds the {width}px window: {:?}",
+                        button.rect()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -6584,7 +6672,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn settings_editor_has_dark_and_light_renders_at_both_supported_sizes() {
+    fn settings_editor_has_a_1280_pixel_render_in_dark_and_light_at_both_supported_sizes() {
         for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
             for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
                 let mut harness = Harness::builder()

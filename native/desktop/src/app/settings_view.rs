@@ -317,20 +317,21 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
     for index in 0..draft.sources.len() {
         ui.horizontal(|ui| {
             let label = ui.label(format!("Fonte {}", index + 1));
-            let width = (ui.available_width() - 150.0).max(100.0);
-            ui.add_sized(
-                [width, ui.spacing().interact_size.y],
-                egui::TextEdit::singleline(&mut draft.sources[index]),
-            )
-            .labelled_by(label.id);
-            if ui.button("Selecionar pasta").clicked()
-                && let Some(path) = rfd::FileDialog::new().set_directory(root).pick_folder()
-            {
-                draft.sources[index] = path.display().to_string();
-            }
-            if can_change_source_count && ui.button("Remover").clicked() {
-                remove_source = Some(index);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if can_change_source_count && ui.button("Remover").clicked() {
+                    remove_source = Some(index);
+                }
+                if ui.button("Selecionar pasta").clicked()
+                    && let Some(path) = rfd::FileDialog::new().set_directory(root).pick_folder()
+                {
+                    draft.sources[index] = path.display().to_string();
+                }
+                ui.add_sized(
+                    [ui.available_width(), ui.spacing().interact_size.y],
+                    egui::TextEdit::singleline(&mut draft.sources[index]),
+                )
+                .labelled_by(label.id);
+            });
         });
         if remove_source.is_some() {
             break;
@@ -371,20 +372,12 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
                 false,
             );
             if task.frequency == "weekly" {
-                let mut days = task.days.join(", ");
-                if text_field(
+                text_field(
                     ui,
                     &format!("Dias da semana: {}", task.name),
-                    &mut days,
+                    &mut task.days_text,
                     false,
-                ) {
-                    task.days = days
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|day| !day.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                }
+                );
                 ui.label("Use Sunday, Monday, Tuesday, Wednesday, Thursday, Friday ou Saturday.");
             }
         });
@@ -427,20 +420,21 @@ fn file_path_field(
 ) {
     ui.horizontal(|ui| {
         let label = ui.label(label);
-        let width = (ui.available_width() - 90.0).max(100.0);
-        ui.add_sized(
-            [width, ui.spacing().interact_size.y],
-            egui::TextEdit::singleline(value),
-        )
-        .labelled_by(label.id);
-        if ui.button("Selecionar arquivo").clicked() {
-            let dialog = filters.iter().fold(
-                rfd::FileDialog::new().set_directory(root),
-                |dialog, filter| dialog.add_filter(*filter, &[*filter]),
-            );
-            if let Some(path) = dialog.pick_file() {
-                *value = path.display().to_string();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Selecionar arquivo").clicked() {
+                let dialog = filters.iter().fold(
+                    rfd::FileDialog::new().set_directory(root),
+                    |dialog, filter| dialog.add_filter(*filter, &[*filter]),
+                );
+                if let Some(path) = dialog.pick_file() {
+                    *value = path.display().to_string();
+                }
             }
-        }
+            ui.add_sized(
+                [ui.available_width(), ui.spacing().interact_size.y],
+                egui::TextEdit::singleline(value),
+            )
+            .labelled_by(label.id);
+        });
     });
 }
