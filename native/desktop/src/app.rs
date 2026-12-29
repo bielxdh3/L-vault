@@ -6721,4 +6721,11 @@ pub(super) mod tests {
                 );
         }
     }
+
+    #[test]
+    fn data_clone_is_reachable_from_navigation() {
+        let mut harness = harness_for(DesktopApp::default());
+
+        harness.get_by_role_and_label(Role::Button, "Clone de dados");
+    }
 }
