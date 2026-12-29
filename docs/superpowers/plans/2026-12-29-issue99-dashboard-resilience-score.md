@@ -43,7 +43,7 @@
 - [x] Extend `test_dashboard_scores_explicit_copy_domains_and_shows_their_evidence` to assert CLI score `33`, topology `26/30`, backup evidence `7/20`, restore evidence `0/50`, both declared copies, a restore deduction, and no password/auth-path leakage.
 - [x] Commit and push this test-first checkpoint; hosted CI run 576 confirmed the expected missing-command failure with 897 passed and 6 skipped.
 - [x] Add the read-only command and JSON serialization without duplicating the scorer.
-- [ ] Push the command checkpoint and confirm the new CLI test passes in hosted CI.
+- [x] Push the command checkpoint and confirm the new CLI test passes in hosted CI: run 577 Windows Python 3.12 finished with 898 passed, 6 skipped, and 1 warning.
 
 ### Task 2: Load and parse the score in the native desktop
 
@@ -56,8 +56,9 @@
 - Produces `read_resilience(program: &Path, root: &Path) -> Result<ResilienceData, String>` and validates the schema, score components, copy rows, configuration errors, and deduction fields.
 - Uses the existing short read-only command capture path and does not log output in the vault.
 
-- [ ] Add `parse_resilience_payload_preserves_component_and_copy_values` plus `rejects_incomplete_resilience_payload` for valid, absent-topology, malformed JSON, unexpected schema, and missing required fields.
-- [ ] Add a minimal parser that compiles but rejects the valid score fixture; confirm a behavioral failure in hosted CI.
+- [x] Add `parse_resilience_payload_preserves_component_and_copy_values`, `parse_resilience_payload_preserves_empty_topology`, and `rejects_incomplete_resilience_payload` for valid, empty, malformed, unexpected-schema, and missing-field payloads.
+- [x] Add a compiling default parser stub so hosted CI reports behavior assertion failures rather than compile errors.
+- [ ] Push the parser test-first checkpoint and confirm the named behavior failures in hosted CI.
 - [ ] Implement bounded JSON parsing and preserve the score/evidence values without interpreting paths or secrets.
 - [ ] Push the parser checkpoint and confirm the Rust contract tests pass.
 
