@@ -178,7 +178,10 @@ pub(crate) fn parse_resilience_payload(_payload: &str) -> Result<ResilienceData,
     if copies.len() > MAX_COPIES {
         return Err("A resposta contém cópias demais.".to_owned());
     }
-    let copies = copies.iter().map(copy_evidence).collect::<Result<Vec<_>, _>>()?;
+    let copies = copies
+        .iter()
+        .map(copy_evidence)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let independent_copy_count = integer(&value, "independent_copy_count", MAX_COPIES as u64)?;
     if independent_copy_count > copies.len() as u64 {
@@ -215,10 +218,7 @@ pub(crate) fn parse_resilience_payload(_payload: &str) -> Result<ResilienceData,
     })
 }
 
-pub(crate) fn read_resilience(
-    program: &Path,
-    root: &Path,
-) -> Result<ResilienceData, String> {
+pub(crate) fn read_resilience(program: &Path, root: &Path) -> Result<ResilienceData, String> {
     let output = runner::run_capture(program, root, "dashboard-resilience", &[])
         .map_err(|_| "Não foi possível consultar a pontuação de resiliência.".to_owned())?;
     if !output.status.success() {
