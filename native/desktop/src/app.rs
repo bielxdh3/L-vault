@@ -1519,10 +1519,7 @@ impl DesktopApp {
         ui.set_min_size(egui::vec2(NAVIGATION_WIDTH, height));
         ui.add_space(18.0);
         ui.label(egui::RichText::new("L-Vault").size(24.0).strong());
-        ui.label("Cofre local");
         ui.add_space(26.0);
-        ui.label(egui::RichText::new("ÁREAS").small().strong());
-        ui.add_space(8.0);
 
         if ui
             .add_sized(
@@ -3231,6 +3228,8 @@ pub(super) mod tests {
                         app,
                     );
                 harness.run();
+                assert!(harness.query_by_label("Cofre local").is_none());
+                assert!(harness.query_by_label("ÁREAS").is_none());
                 harness
                     .get_by_label("Resiliência indicativa · 33/100")
                     .click();

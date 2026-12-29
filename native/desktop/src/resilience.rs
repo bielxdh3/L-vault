@@ -30,21 +30,6 @@ pub(crate) struct CopyEvidence {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct TopologyError {
-    pub message: String,
-    pub action: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ScoreDeduction {
-    pub factor: String,
-    pub component: String,
-    pub points: u64,
-    pub reason: String,
-    pub action: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ResilienceData {
     pub score: u64,
     pub topology: ComponentScore,
@@ -52,9 +37,8 @@ pub(crate) struct ResilienceData {
     pub restore_evidence: ComponentScore,
     pub independent_copy_count: u64,
     pub copies: Vec<CopyEvidence>,
-    pub topology_config_errors: Vec<TopologyError>,
-    pub deductions: Vec<ScoreDeduction>,
-    pub advisory_note: String,
+    pub topology_error_count: usize,
+    pub deduction_points: u64,
 }
 
 #[cfg(test)]
@@ -95,15 +79,17 @@ mod tests {
                 "verification_status": "unknown",
                 "verification_timestamp": null
             }],
-            "topology_config_errors": [],
+            "topology_config_errors": [{
+                "message": "Invalid backup topology entry.",
+                "action": "Review the backup topology."
+            }],
             "deductions": [{
                 "factor": "restore_status",
                 "component": "restore_evidence",
                 "points": 25,
                 "reason": "Restore-drill status is missing or unknown.",
                 "action": "Run and record a restore drill with an explicit passed or failed result."
-            }],
-            "advisory_note": "Advisory score only; it does not guarantee recoverability."
+            }]
         }"#;
 
         let result = parse_resilience_payload(payload).expect("valid resilience payload");
@@ -122,7 +108,8 @@ mod tests {
         );
         assert_eq!(result.copies[0].off_site, Some(false));
         assert_eq!(result.copies[1].copy_id, "archive");
-        assert_eq!(result.deductions[0].factor, "restore_status");
+        assert_eq!(result.topology_error_count, 1);
+        assert_eq!(result.deduction_points, 25);
     }
 
     #[test]
@@ -136,8 +123,7 @@ mod tests {
             "independent_copy_count": 0,
             "copies": [],
             "topology_config_errors": [],
-            "deductions": [],
-            "advisory_note": "Advisory score only; it does not guarantee recoverability."
+            "deductions": []
         }"#;
 
         let result = parse_resilience_payload(payload).expect("valid empty topology payload");
@@ -148,11 +134,8 @@ mod tests {
         assert_eq!(result.restore_evidence.max_score, 50);
         assert_eq!(result.independent_copy_count, 0);
         assert!(result.copies.is_empty());
-        assert!(result.deductions.is_empty());
-        assert_eq!(
-            result.advisory_note,
-            "Advisory score only; it does not guarantee recoverability."
-        );
+        assert_eq!(result.topology_error_count, 0);
+        assert_eq!(result.deduction_points, 0);
     }
 
     #[test]
@@ -200,23 +183,25 @@ pub(crate) fn parse_resilience_payload(_payload: &str) -> Result<ResilienceData,
     if independent_copy_count > copies.len() as u64 {
         return Err("A contagem de domínios independentes é inválida.".to_owned());
     }
-    let topology_config_errors = value["topology_config_errors"]
+    let topology_error_count = value["topology_config_errors"]
         .as_vec()
         .ok_or_else(|| "A resposta não contém a lista de erros de topologia.".to_owned())?
         .iter()
         .map(topology_error)
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .len();
     let deductions = value["deductions"]
         .as_vec()
         .ok_or_else(|| "A resposta não contém a lista de deduções.".to_owned())?;
     if deductions.len() > MAX_DEDUCTIONS {
         return Err("A resposta contém deduções demais.".to_owned());
     }
-    let deductions = deductions
+    let deduction_points = deductions
         .iter()
         .map(score_deduction)
-        .collect::<Result<Vec<_>, _>>()?;
-    let advisory_note = required_text(&value, "advisory_note", 256)?;
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .sum::<u64>();
 
     Ok(ResilienceData {
         score,
@@ -225,9 +210,8 @@ pub(crate) fn parse_resilience_payload(_payload: &str) -> Result<ResilienceData,
         restore_evidence,
         independent_copy_count,
         copies,
-        topology_config_errors,
-        deductions,
-        advisory_note,
+        topology_error_count,
+        deduction_points,
     })
 }
 
@@ -307,25 +291,23 @@ fn copy_evidence(value: &Yaml) -> Result<CopyEvidence, String> {
     })
 }
 
-fn topology_error(value: &Yaml) -> Result<TopologyError, String> {
+fn topology_error(value: &Yaml) -> Result<(), String> {
     if value.as_hash().is_none() {
         return Err("A resposta contém um erro de topologia inválido.".to_owned());
     }
-    Ok(TopologyError {
-        message: required_text(value, "message", 512)?,
-        action: required_text(value, "action", 256)?,
-    })
+    required_text(value, "message", 512)?;
+    required_text(value, "action", 256)?;
+    Ok(())
 }
 
-fn score_deduction(value: &Yaml) -> Result<ScoreDeduction, String> {
+fn score_deduction(value: &Yaml) -> Result<u64, String> {
     if value.as_hash().is_none() {
         return Err("A resposta contém uma dedução inválida.".to_owned());
     }
-    Ok(ScoreDeduction {
-        factor: required_text(value, "factor", 64)?,
-        component: required_text(value, "component", 64)?,
-        points: integer(value, "points", 100)?,
-        reason: required_text(value, "reason", 512)?,
-        action: required_text(value, "action", 512)?,
-    })
+    required_text(value, "factor", 64)?;
+    required_text(value, "component", 64)?;
+    let points = integer(value, "points", 100)?;
+    required_text(value, "reason", 512)?;
+    required_text(value, "action", 512)?;
+    Ok(points)
 }

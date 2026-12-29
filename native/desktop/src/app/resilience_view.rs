@@ -128,77 +128,159 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
         "Cópias independentes: {}",
         data.independent_copy_count
     ));
+    if data.topology_error_count > 0 || data.deduction_points > 0 {
+        ui.horizontal_wrapped(|ui| {
+            if data.topology_error_count > 0 {
+                ui.label(format!("Erros: {}", data.topology_error_count));
+            }
+            if data.deduction_points > 0 {
+                ui.label(format!("−{} pts", data.deduction_points));
+            }
+        });
+    }
     if !data.copies.is_empty() {
-        section_heading(ui, "Cópias");
-        for (index, copy) in data.copies.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(6.0);
-            }
-            ui.label(format!(
-                "Cópia: {} · domínio de falha: {} · mídia: {}",
-                copy.copy_id,
-                copy.failure_domain
-                    .as_deref()
-                    .unwrap_or("domínio não informado"),
-                copy.media_type.as_deref().unwrap_or("mídia não informada")
-            ));
-            ui.label(format!(
-                "Fora do dispositivo: {} · fora do local: {} · fonte: {}",
-                bool_label(copy.off_device),
-                bool_label(copy.off_site),
-                source_label(&copy.evidence_source)
-            ));
-            ui.label(format!(
-                "Backup: {} · alcance: {} · verificação: {}",
-                state_label(&copy.freshness_status),
-                state_label(&copy.reachability_status),
-                state_label(&copy.verification_status)
-            ));
-            if let Some(timestamp) = &copy.freshness_timestamp {
-                ui.label(format!("Backup em: {timestamp}"));
-            }
-            if let Some(timestamp) = &copy.verification_timestamp {
-                ui.label(format!("Verificação em: {timestamp}"));
-            }
-        }
+        egui::Grid::new("resilience-copies")
+            .num_columns(6)
+            .spacing([12.0, 6.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for header in [
+                    "Cópia",
+                    "Domínio / mídia",
+                    "Dispositivo / local",
+                    "Fonte",
+                    "Backup",
+                    "Alcance / verificação",
+                ] {
+                    ui.label(egui::RichText::new(header).strong());
+                }
+                ui.end_row();
+
+                for copy in &data.copies {
+                    ui.add(egui::Label::new(&copy.copy_id).wrap());
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} · {}",
+                            copy.failure_domain.as_deref().unwrap_or("—"),
+                            copy.media_type.as_deref().unwrap_or("—")
+                        ))
+                        .wrap(),
+                    );
+                    ui.label(format!(
+                        "{} · {}",
+                        bool_label(copy.off_device),
+                        bool_label(copy.off_site)
+                    ));
+                    ui.label(source_label(&copy.evidence_source));
+                    ui.add(
+                        egui::Label::new(status_with_timestamp(
+                            &copy.freshness_status,
+                            copy.freshness_timestamp.as_deref(),
+                        ))
+                        .wrap(),
+                    );
+                    let verification = format!(
+                        "{} · {}",
+                        state_label(&copy.reachability_status),
+                        state_label(&copy.verification_status)
+                    );
+                    ui.add(
+                        egui::Label::new(append_timestamp(
+                            &verification,
+                            copy.verification_timestamp.as_deref(),
+                        ))
+                        .wrap(),
+                    );
+                    ui.end_row();
+                }
+            });
     }
-    if !data.topology_config_errors.is_empty() {
-        section_heading(ui, "Problemas na topologia");
-        for (index, error) in data.topology_config_errors.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(6.0);
-            }
-            ui.label(format!("Problema: {}", error.message));
-            ui.label(format!("Ação: {}", error.action));
-        }
-    }
-    if !data.deductions.is_empty() {
-        section_heading(ui, "Deduções");
-        for (index, deduction) in data.deductions.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(6.0);
-            }
-            ui.label(format!(
-                "−{} pontos: {}",
-                deduction.points, deduction.reason
-            ));
-            ui.label(format!("Ação: {}", deduction.action));
-        }
-    }
-    ui.add_space(8.0);
-    ui.label(&data.advisory_note);
 }
 
-fn section_heading(ui: &mut egui::Ui, label: &str) {
-    ui.add_space(8.0);
-    ui.label(egui::RichText::new(label).strong());
+fn status_with_timestamp(status: &str, timestamp: Option<&str>) -> String {
+    append_timestamp(state_label(status), timestamp)
+}
+
+fn append_timestamp(status: &str, timestamp: Option<&str>) -> String {
+    match timestamp.and_then(readable_timestamp) {
+        Some(timestamp) => format!("{status} · {timestamp}"),
+        None => status.to_owned(),
+    }
+}
+
+fn readable_timestamp(timestamp: &str) -> Option<String> {
+    let (date, time_with_zone) = timestamp.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year = date_parts.next()?.parse::<u32>().ok()?;
+    let month = date_parts.next()?.parse::<u32>().ok()?;
+    let day = date_parts.next()?.parse::<u32>().ok()?;
+    if date_parts.next().is_some() || year == 0 || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+
+    let (clock, zone) = if let Some(clock) = time_with_zone.strip_suffix('Z') {
+        (clock, "UTC".to_owned())
+    } else {
+        let offset_start = time_with_zone.find(['+', '-'])?;
+        let (clock, offset) = time_with_zone.split_at(offset_start);
+        (clock, utc_offset_label(offset)?)
+    };
+    let clock = clock.split('.').next()?;
+    let mut clock_parts = clock.split(':');
+    let hour = clock_parts.next()?.parse::<u32>().ok()?;
+    let minute = clock_parts.next()?.parse::<u32>().ok()?;
+    let second = clock_parts.next()?.parse::<u32>().ok()?;
+    if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(format!(
+        "{day:02}/{month:02}/{year:04} {hour:02}:{minute:02} {zone}"
+    ))
+}
+
+fn utc_offset_label(offset: &str) -> Option<String> {
+    let (sign, digits) = match offset.as_bytes().first()? {
+        b'+' => ('+', &offset[1..]),
+        b'-' => ('-', &offset[1..]),
+        _ => return None,
+    };
+    if !digits.is_ascii() {
+        return None;
+    }
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((hours, minutes)) if hours.len() == 2 && minutes.len() == 2 => {
+            (hours.parse::<u32>().ok()?, minutes.parse::<u32>().ok()?)
+        }
+        None if digits.len() == 4 => (
+            digits[..2].parse::<u32>().ok()?,
+            digits[2..].parse::<u32>().ok()?,
+        ),
+        _ => return None,
+    };
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    if hours == 0 && minutes == 0 {
+        return Some("UTC".to_owned());
+    }
+    Some(format!("UTC{sign}{hours:02}:{minutes:02}"))
 }
 
 fn bool_label(value: Option<bool>) -> &'static str {
     match value {
         Some(true) => "sim",
         Some(false) => "não",
-        None => "sem dado",
+        None => "—",
     }
 }
 
@@ -206,7 +288,7 @@ fn source_label(value: &str) -> &'static str {
     match value {
         "local_vault" => "cofre local",
         "replica" => "réplica",
-        _ => "desconhecida",
+        _ => "—",
     }
 }
 
@@ -225,7 +307,7 @@ fn state_label(value: &str) -> &'static str {
 
 #[cfg(test)]
 pub(super) fn fixture() -> ResilienceData {
-    use crate::resilience::{ComponentScore, CopyEvidence, ScoreDeduction, TopologyError};
+    use crate::resilience::{ComponentScore, CopyEvidence};
 
     ResilienceData {
         score: 33,
@@ -270,18 +352,8 @@ pub(super) fn fixture() -> ResilienceData {
                 verification_timestamp: None,
             },
         ],
-        topology_config_errors: vec![TopologyError {
-            message: "Entrada inválida em backup_topology.copies[2].".to_owned(),
-            action: "Revise a configuração das cópias.".to_owned(),
-        }],
-        deductions: vec![ScoreDeduction {
-            factor: "restore_status".to_owned(),
-            component: "restore_evidence".to_owned(),
-            points: 25,
-            reason: "O status do exercício de restauração não foi registrado.".to_owned(),
-            action: "Registre o resultado de um exercício de restauração.".to_owned(),
-        }],
-        advisory_note: "Pontuação indicativa; não garante recuperação.".to_owned(),
+        topology_error_count: 1,
+        deduction_points: 25,
     }
 }
 
@@ -298,7 +370,7 @@ mod tests {
     use super::{ResilienceView, fixture};
 
     #[test]
-    fn dashboard_resilience_exposes_score_topology_errors_and_deductions() {
+    fn dashboard_resilience_shows_compact_copy_rows_without_explanatory_sections() {
         let view = ResilienceView {
             data: Some(fixture()),
             ..ResilienceView::default()
@@ -316,20 +388,56 @@ mod tests {
         harness.get_by_role_and_label(Role::Label, "Backup: 7/20");
         harness.get_by_role_and_label(Role::Label, "Restauração: 0/50");
         harness.get_by_role_and_label(Role::Label, "Cópias independentes: 2");
-        harness.get_by_role_and_label(Role::Label, "Cópias");
-        harness.get_by_label(
-            "Cópia: vault · domínio de falha: workstation-disk · mídia: internal-disk",
+        harness.get_by_label("Cópia");
+        harness.get_by_label("Domínio / mídia");
+        harness.get_by_label("Dispositivo / local");
+        harness.get_by_label("Fonte");
+        harness.get_by_label("Backup");
+        harness.get_by_label("Alcance / verificação");
+        harness.get_by_label("vault");
+        harness.get_by_label("workstation-disk · internal-disk");
+        harness.get_by_label("não · não");
+        harness.get_by_label("cofre local");
+        harness.get_by_label("atual · 29/12/2026 12:00 UTC");
+        harness.get_by_label("sim · atual · 29/12/2026 12:00 UTC");
+        harness.get_by_label("archive");
+        harness.get_by_label("cloud-account · object-storage");
+        harness.get_by_label("sim · sim");
+        harness.get_by_label("—");
+        harness.get_by_label("desconhecido");
+        harness.get_by_label("desconhecido · desconhecido");
+        assert!(
+            harness
+                .query_by_label("Pontuação indicativa; não garante recuperação.")
+                .is_none()
         );
-        harness.get_by_label(
-            "Cópia: archive · domínio de falha: cloud-account · mídia: object-storage",
+        assert!(harness.query_by_label("Cópias").is_none());
+        assert!(harness.query_by_label("Problemas na topologia").is_none());
+        assert!(harness.query_by_label("Deduções").is_none());
+        harness.get_by_label("Erros: 1");
+        harness.get_by_label("−25 pts");
+        assert!(
+            harness
+                .query_by_label("Problema: Entrada inválida em backup_topology.copies[2].")
+                .is_none()
         );
-        harness.get_by_label("Problema: Entrada inválida em backup_topology.copies[2].");
-        harness.get_by_role_and_label(Role::Label, "Problemas na topologia");
-        harness.get_by_label("Ação: Revise a configuração das cópias.");
-        harness
-            .get_by_label("−25 pontos: O status do exercício de restauração não foi registrado.");
-        harness.get_by_role_and_label(Role::Label, "Deduções");
-        harness.get_by_label("Pontuação indicativa; não garante recuperação.");
+        assert!(
+            harness
+                .query_by_label("Ação: Revise a configuração das cópias.")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_label(
+                    "−25 pontos: O status do exercício de restauração não foi registrado."
+                )
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_label("Backup em: 2026-12-29T12:00:00+00:00")
+                .is_none()
+        );
 
         harness
             .get_by_label("Resiliência indicativa · 33/100")
@@ -364,7 +472,6 @@ mod tests {
                     score: 0,
                     max_score: 50,
                 },
-                advisory_note: "Pontuação indicativa; não garante recuperação.".to_owned(),
                 ..ResilienceData::default()
             }),
             ..ResilienceView::default()
@@ -380,6 +487,24 @@ mod tests {
         harness.get_by_role_and_label(Role::Label, "Backup: 0/20");
         harness.get_by_role_and_label(Role::Label, "Restauração: 0/50");
         harness.get_by_role_and_label(Role::Label, "Cópias independentes: 0");
+        assert!(
+            harness
+                .query_by_label("Pontuação indicativa; não garante recuperação.")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resilience_timestamp_uses_a_readable_date_and_time_zone() {
+        assert_eq!(
+            super::readable_timestamp("2026-12-29T12:00:00+00:00"),
+            Some("29/12/2026 12:00 UTC".to_owned())
+        );
+        assert_eq!(
+            super::readable_timestamp("2026-12-29T12:00:00-04:00"),
+            Some("29/12/2026 12:00 UTC-04:00".to_owned())
+        );
+        assert_eq!(super::readable_timestamp("2026-13-29T12:00:00Z"), None);
     }
 
     #[test]
