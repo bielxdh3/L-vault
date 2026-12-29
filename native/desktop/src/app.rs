@@ -6407,6 +6407,30 @@ pub(super) mod tests {
         }
     }
 
+    fn synthetic_editor_settings() -> SettingsData {
+        let mut settings = synthetic_settings();
+        let config = settings.config.as_mut().expect("synthetic config");
+        config.tasks.extend([
+            crate::settings::Task {
+                key: "weekly_takeout".to_owned(),
+                enabled: true,
+                name: "Weekly Takeout Import".to_owned(),
+                frequency: "weekly".to_owned(),
+                time: "03:00".to_owned(),
+                days: vec!["Sunday".to_owned()],
+            },
+            crate::settings::Task {
+                key: "disk_clone".to_owned(),
+                enabled: false,
+                name: "Legacy Bootable Disk Clone".to_owned(),
+                frequency: "daily".to_owned(),
+                time: "03:00".to_owned(),
+                days: Vec::new(),
+            },
+        ]);
+        settings
+    }
+
     fn settings_app(settings: SettingsData) -> DesktopApp {
         DesktopApp {
             screen: Screen::Settings,
@@ -6437,10 +6461,10 @@ pub(super) mod tests {
     #[test]
     fn settings_editor_exposes_named_configuration_and_password_fields() {
         let mut harness = Harness::builder()
-            .with_size(egui::vec2(1280.0, 2400.0))
+            .with_size(egui::vec2(1280.0, 1400.0))
             .build_ui_state(
                 |ui, app: &mut DesktopApp| app.ui(ui),
-                settings_app(synthetic_settings()),
+                settings_app(synthetic_editor_settings()),
             );
 
         press(&mut harness, "Editar configuração");
@@ -6570,7 +6594,7 @@ pub(super) mod tests {
                         |ui, app: &mut DesktopApp| {
                             egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
                         },
-                        settings_app(synthetic_settings()),
+                        settings_app(synthetic_editor_settings()),
                     );
                 press(&mut harness, "Editar configuração");
                 let image = harness.render().expect("render settings editor");
@@ -6618,7 +6642,8 @@ pub(super) mod tests {
                 },
                 app,
             );
-        harness.run();
+        // Initial background reads may need several frames before a static screen is ready.
+        harness.run_steps(9);
         for _ in 0..tabs {
             harness.key_press(egui::Key::Tab);
             harness.run();

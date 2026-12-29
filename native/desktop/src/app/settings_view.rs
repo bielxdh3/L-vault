@@ -143,6 +143,26 @@ impl SettingsView {
             }
         }
 
+        let mut save_password = false;
+        let mut cancel_password = false;
+        if self.password_open {
+            password_form(ui, &mut self.password, &mut self.password_confirmation);
+            ui.horizontal(|ui| {
+                save_password = ui
+                    .add_enabled(
+                        !self.password_save.pending() && !self.password.is_empty(),
+                        egui::Button::new("Salvar senha"),
+                    )
+                    .clicked();
+                cancel_password = ui
+                    .add_enabled(
+                        !self.password_save.pending(),
+                        egui::Button::new("Cancelar senha"),
+                    )
+                    .clicked();
+            });
+        }
+
         let mut save_draft = None;
         let mut cancel_draft = false;
         if let Some(draft) = self.draft.as_mut() {
@@ -178,32 +198,13 @@ impl SettingsView {
             self.notice = None;
         }
 
-        if self.password_open {
-            password_form(ui, &mut self.password, &mut self.password_confirmation);
-            let mut save_password = false;
-            let mut cancel_password = false;
-            ui.horizontal(|ui| {
-                save_password = ui
-                    .add_enabled(
-                        !self.password_save.pending() && !self.password.is_empty(),
-                        egui::Button::new("Salvar senha"),
-                    )
-                    .clicked();
-                cancel_password = ui
-                    .add_enabled(
-                        !self.password_save.pending(),
-                        egui::Button::new("Cancelar senha"),
-                    )
-                    .clicked();
-            });
-            if save_password {
-                self.start_password_save(root.to_path_buf(), program);
-            } else if cancel_password {
-                self.password.clear();
-                self.password_confirmation.clear();
-                self.password_open = false;
-                self.notice = None;
-            }
+        if save_password {
+            self.start_password_save(root.to_path_buf(), program);
+        } else if cancel_password {
+            self.password.clear();
+            self.password_confirmation.clear();
+            self.password_open = false;
+            self.notice = None;
         }
     }
 
