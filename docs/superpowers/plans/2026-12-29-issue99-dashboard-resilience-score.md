@@ -75,8 +75,8 @@
 
 - [x] Add `dashboard_resilience_exposes_score_topology_errors_and_deductions` for the score, component totals, empty topology, configuration errors, and deduction text.
 - [x] Add `dashboard_resilience_has_a_1280_pixel_render`, included by the current CI screenshot filter, for 1280x800 and 900x620.
-- [ ] Confirm the UI tests fail in hosted CI before implementation.
-- [ ] Implement the compact Portuguese presentation using existing focusable controls and no new visual style.
+- [x] Confirm the UI tests fail in hosted CI before implementation: run 583 passed 219 tests and reported the four expected new dashboard/UI contract failures.
+- [x] Implement the compact Portuguese presentation using existing focusable controls and no new visual style.
 - [ ] Push and confirm the full required CI and CodeQL checks pass on the candidate HEAD.
 
 ### Task 4: Publish and close the review gate

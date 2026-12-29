@@ -1,14 +1,160 @@
+use std::path::PathBuf;
+
 use eframe::egui;
 
-use crate::resilience::ResilienceData;
+use super::{Reader, announced};
+use crate::dashboard::DashboardError;
+use crate::resilience::{ResilienceData, read_resilience};
 
-#[derive(Default)]
 pub(super) struct ResilienceView {
     pub(super) data: Option<ResilienceData>,
+    read: Reader<ResilienceData>,
+    failed: bool,
+}
+
+impl Default for ResilienceView {
+    fn default() -> Self {
+        Self {
+            data: None,
+            read: Reader::new("lvault-resilience-read"),
+            failed: false,
+        }
+    }
 }
 
 impl ResilienceView {
-    pub(super) fn show(&mut self, _ui: &mut egui::Ui) {}
+    pub(super) fn load(&mut self, root: PathBuf, program: fn() -> Option<PathBuf>) {
+        self.failed = false;
+        let Some(program) = program() else {
+            self.read = Reader::new("lvault-resilience-read");
+            self.failed = true;
+            return;
+        };
+        self.read.start(move || {
+            read_resilience(&program, &root).map_err(|_| DashboardError::IndexUnreadable)
+        });
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.data = None;
+        self.read = Reader::new("lvault-resilience-read");
+        self.failed = false;
+    }
+
+    pub(super) fn poll(&mut self, context: &egui::Context) {
+        let Some(result) = self.read.poll(context) else {
+            return;
+        };
+        self.failed = result.is_err();
+        if let Ok(data) = result {
+            self.data = Some(data);
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) {
+        let title = match &self.data {
+            Some(data) => format!("Resiliência indicativa · {}/100", data.score),
+            None if self.read.pending() => "Resiliência · carregando".to_owned(),
+            None => "Resiliência · indisponível".to_owned(),
+        };
+        let details = egui::CollapsingHeader::new(title).show(ui, |ui| match &self.data {
+            Some(data) => {
+                if self.failed {
+                    announced(ui, "A atualização falhou; exibindo a leitura anterior.");
+                } else if self.read.pending() {
+                    announced(ui, "Atualizando a pontuação de resiliência…");
+                }
+                show_data(ui, data);
+            }
+            None if self.read.pending() => {
+                announced(ui, "Lendo a pontuação de resiliência…");
+                ui.spinner();
+            }
+            None => announced(ui, "Pontuação de resiliência indisponível."),
+        });
+        if details.header_response.gained_focus() {
+            details.header_response.scroll_to_me(None);
+        }
+    }
+}
+
+fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Topologia: {}/{}", data.topology.score, data.topology.max_score));
+        ui.label(format!(
+            "Backup: {}/{}",
+            data.backup_evidence.score, data.backup_evidence.max_score
+        ));
+        ui.label(format!(
+            "Restauração: {}/{}",
+            data.restore_evidence.score, data.restore_evidence.max_score
+        ));
+    });
+    ui.label(format!("Cópias independentes: {}", data.independent_copy_count));
+    for copy in &data.copies {
+        ui.label(format!(
+            "Cópia: {} · domínio de falha: {} · mídia: {}",
+            copy.copy_id,
+            copy.failure_domain.as_deref().unwrap_or("domínio não informado"),
+            copy.media_type.as_deref().unwrap_or("mídia não informada")
+        ));
+        ui.label(format!(
+            "Fora do dispositivo: {} · fora do local: {} · fonte: {}",
+            bool_label(copy.off_device),
+            bool_label(copy.off_site),
+            source_label(&copy.evidence_source)
+        ));
+        ui.label(format!(
+            "Backup: {} · alcance: {} · verificação: {}",
+            state_label(&copy.freshness_status),
+            state_label(&copy.reachability_status),
+            state_label(&copy.verification_status)
+        ));
+        if let Some(timestamp) = &copy.freshness_timestamp {
+            ui.label(format!("Backup em: {timestamp}"));
+        }
+        if let Some(timestamp) = &copy.verification_timestamp {
+            ui.label(format!("Verificação em: {timestamp}"));
+        }
+    }
+    for error in &data.topology_config_errors {
+        ui.label(format!("Problema: {}", error.message));
+        ui.label(format!("Ação: {}", error.action));
+    }
+    for deduction in &data.deductions {
+        ui.label(format!("−{} pontos: {}", deduction.points, deduction.reason));
+        ui.label(format!("Ação: {}", deduction.action));
+    }
+    ui.label(&data.advisory_note);
+}
+
+fn bool_label(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "sim",
+        Some(false) => "não",
+        None => "sem dado",
+    }
+}
+
+fn source_label(value: &str) -> &'static str {
+    match value {
+        "local_vault" => "cofre local",
+        "replica" => "réplica",
+        _ => "desconhecida",
+    }
+}
+
+fn state_label(value: &str) -> &'static str {
+    match value {
+        "current" => "atual",
+        "stale" => "antiga",
+        "verified" => "verificada",
+        "failed" => "falhou",
+        "mismatch" => "divergente",
+        "yes" => "sim",
+        "no" => "não",
+        _ => "desconhecido",
+    }
 }
 
 #[cfg(test)]
@@ -93,7 +239,7 @@ mod tests {
         let mut harness =
             Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
 
-        let heading = harness.get_by_label("Resiliência · 33/100");
+        let heading = harness.get_by_label("Resiliência indicativa · 33/100");
         heading.click();
         harness.step();
 
@@ -101,8 +247,12 @@ mod tests {
         harness.get_by_role_and_label(Role::Label, "Backup: 7/20");
         harness.get_by_role_and_label(Role::Label, "Restauração: 0/50");
         harness.get_by_role_and_label(Role::Label, "Cópias independentes: 2");
-        harness.get_by_label("vault · workstation-disk · internal-disk");
-        harness.get_by_label("archive · cloud-account · object-storage");
+        harness.get_by_label(
+            "Cópia: vault · domínio de falha: workstation-disk · mídia: internal-disk",
+        );
+        harness.get_by_label(
+            "Cópia: archive · domínio de falha: cloud-account · mídia: object-storage",
+        );
         harness.get_by_label("Problema: Entrada inválida em backup_topology.copies[2].");
         harness.get_by_label("Ação: Revise a configuração das cópias.");
         harness
@@ -141,7 +291,7 @@ mod tests {
         let mut harness =
             Harness::new_ui_state(|ui, view: &mut ResilienceView| view.show(ui), view);
 
-        harness.get_by_label("Resiliência · 0/100").click();
+        harness.get_by_label("Resiliência indicativa · 0/100").click();
         harness.step();
         harness.get_by_role_and_label(Role::Label, "Topologia: 0/30");
         harness.get_by_role_and_label(Role::Label, "Backup: 0/20");

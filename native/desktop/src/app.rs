@@ -410,8 +410,10 @@ impl DesktopApp {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 heading(ui, title);
-                ui.add_space(8.0);
-                ui.label(subtitle);
+                if !subtitle.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(subtitle);
+                }
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -801,11 +803,7 @@ impl DesktopApp {
     }
 
     fn dashboard_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Visão geral",
-            "Resumo local do cofre e das atividades recentes.",
-        );
+        self.header(ui, "Visão geral", "");
         self.backup_actions(ui, &BackupChoice::DASHBOARD);
         self.dashboard_removal_card(ui);
         let has_vault = self.dashboard_root.is_some();
@@ -1213,6 +1211,7 @@ impl DesktopApp {
             ));
         }
         self.dashboard_read = Reader::new(self.dashboard_read.name);
+        self.resilience.forget();
         self.health_read = Reader::new(self.health_read.name);
         self.settings_read = Reader::new(self.settings_read.name);
         self.settings_editor.forget();
@@ -1330,6 +1329,7 @@ impl DesktopApp {
             .dashboard_stamp
             .before(&self.watch, &root, read_dashboard);
         self.dashboard_read.start(dashboard);
+        self.resilience.load(root.clone(), self.program);
         self.dashboard = if self.dashboard_read.pending() {
             DashboardState::Loading
         } else {
@@ -1380,6 +1380,7 @@ impl DesktopApp {
                 Err(_) => self.dashboard = DashboardState::Unavailable,
             }
         }
+        self.resilience.poll(context);
         if let Some(result) = self.health_read.poll(context) {
             self.health_failed = result.is_err();
             // A partial read counts as failed, and so is tried again, a few times only.
@@ -1462,6 +1463,7 @@ impl DesktopApp {
                 .dashboard_stamp
                 .before(&self.watch, root, read_dashboard);
             self.dashboard_read.start(read);
+            self.resilience.load(root.to_path_buf(), self.program);
         }
         if self.health_stamp.outdated(version) && !self.health_read.pending() {
             let health = self.health_reader();
@@ -3207,34 +3209,38 @@ pub(super) mod tests {
 
     #[test]
     fn dashboard_resilience_has_a_1280_pixel_render() {
-        for (width, height) in [(1280, 800), (900, 620)] {
-            let mut app = DesktopApp::default();
-            app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
-            app.dashboard = DashboardState::Loaded(DashboardData::default());
-            app.resilience.data = Some(resilience_view::fixture());
-            let mut harness = Harness::builder()
-                .with_size(egui::vec2(width as f32, height as f32))
-                .with_theme(egui::Theme::Dark)
-                .build_ui_state(
-                    |ui, app: &mut DesktopApp| {
-                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
-                    },
-                    app,
-                );
-            harness.run();
-            harness.get_by_label("Resiliência · 33/100").click();
-            harness.step();
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280, 800), (900, 620)] {
+                let mut app = DesktopApp::default();
+                app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
+                app.dashboard = DashboardState::Loaded(DashboardData::default());
+                app.resilience.data = Some(resilience_view::fixture());
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(width as f32, height as f32))
+                    .with_theme(theme)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        app,
+                    );
+                harness.run();
+                harness
+                    .get_by_label("Resiliência indicativa · 33/100")
+                    .click();
+                harness.step();
 
-            let image = harness
-                .render()
-                .expect("render the dashboard resilience score");
-            assert_eq!(image.dimensions(), (width as u32, height as u32));
-            if let Some(path) =
-                evidence_path(&format!("dashboard-resilience-dark-{width}x{height}.png"))
-            {
-                image
-                    .save(path)
-                    .expect("save dashboard resilience screenshot evidence");
+                let image = harness
+                    .render()
+                    .expect("render the dashboard resilience score");
+                assert_eq!(image.dimensions(), (width as u32, height as u32));
+                if let Some(path) =
+                    evidence_path(&format!("dashboard-resilience-{shade}-{width}x{height}.png"))
+                {
+                    image
+                        .save(path)
+                        .expect("save dashboard resilience screenshot evidence");
+                }
             }
         }
     }
