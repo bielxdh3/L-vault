@@ -223,12 +223,12 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
             });
     }
     for error in &data.topology_config_errors {
-        ui.add(egui::Label::new(format!("{} → {}", error.message, error.action)).wrap());
+        ui.add(egui::Label::new(format!("{} — {}", error.message, error.action)).wrap());
     }
     for deduction in &data.deductions {
         ui.add(
             egui::Label::new(format!(
-                "−{} pts · {} → {}",
+                "−{} pts · {} — {}",
                 deduction.points, deduction.reason, deduction.action
             ))
             .wrap(),
@@ -451,10 +451,10 @@ mod tests {
         assert!(harness.query_by_label("Problemas na topologia").is_none());
         assert!(harness.query_by_label("Deduções").is_none());
         harness.get_by_label(
-            "Entrada inválida em backup_topology.copies[2]. → Revise a configuração das cópias.",
+            "Entrada inválida em backup_topology.copies[2]. — Revise a configuração das cópias.",
         );
         harness.get_by_label(
-            "−25 pts · O status do exercício de restauração não foi registrado. → Registre o resultado de um exercício de restauração.",
+            "−25 pts · O status do exercício de restauração não foi registrado. — Registre o resultado de um exercício de restauração.",
         );
         assert!(
             harness
