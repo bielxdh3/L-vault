@@ -3251,6 +3251,12 @@ pub(super) mod tests {
                         "{label} extends past the resilience table viewport at {width}x{height}: {shown:?}"
                     );
                 }
+                let first_row_last = harness.get_by_label("29/12/2026 13:00 UTC").rect();
+                let second_row_first = harness.get_by_label("archive").rect();
+                assert!(
+                    first_row_last.bottom() <= second_row_first.top(),
+                    "resilience rows overlap at {width}x{height}: {first_row_last:?} and {second_row_first:?}"
+                );
 
                 let image = harness
                     .render()

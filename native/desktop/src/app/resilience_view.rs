@@ -148,76 +148,61 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
                     ("Fora do dispositivo / do local", column_widths[2]),
                     ("Estados", column_widths[3]),
                 ] {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(header).strong()).wrap());
-                        },
-                    );
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.add(egui::Label::new(egui::RichText::new(header).strong()).wrap());
+                    });
                 }
                 ui.end_row();
 
                 for copy in &data.copies {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(column_widths[0], 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.label(&copy.copy_id);
-                            ui.label(source_label(&copy.evidence_source));
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(column_widths[1], 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(format!(
-                                    "{} · {}",
-                                    copy.failure_domain.as_deref().unwrap_or("—"),
-                                    copy.media_type.as_deref().unwrap_or("—")
-                                ))
-                                .wrap(),
-                            );
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(column_widths[2], 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.label(format!(
+                    ui.vertical(|ui| {
+                        ui.set_width(column_widths[0]);
+                        ui.label(&copy.copy_id);
+                        ui.label(source_label(&copy.evidence_source));
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(column_widths[1]);
+                        ui.add(
+                            egui::Label::new(format!(
                                 "{} · {}",
-                                bool_label(copy.off_device),
-                                bool_label(copy.off_site)
-                            ));
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(column_widths[3], 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.label(format!("Backup: {}", state_label(&copy.freshness_status)));
-                            if let Some(timestamp) = copy
-                                .freshness_timestamp
-                                .as_deref()
-                                .and_then(readable_timestamp)
-                            {
-                                ui.label(timestamp);
-                            }
-                            ui.label(format!(
-                                "Alcance: {} · verificação: {}",
-                                state_label(&copy.reachability_status),
-                                state_label(&copy.verification_status)
-                            ));
-                            if let Some(timestamp) = copy
-                                .verification_timestamp
-                                .as_deref()
-                                .and_then(readable_timestamp)
-                            {
-                                ui.label(timestamp);
-                            }
-                        },
-                    );
+                                copy.failure_domain.as_deref().unwrap_or("—"),
+                                copy.media_type.as_deref().unwrap_or("—")
+                            ))
+                            .wrap(),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(column_widths[2]);
+                        ui.label(format!(
+                            "{} · {}",
+                            bool_label(copy.off_device),
+                            bool_label(copy.off_site)
+                        ));
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(column_widths[3]);
+                        ui.label(format!("Backup: {}", state_label(&copy.freshness_status)));
+                        if let Some(timestamp) = copy
+                            .freshness_timestamp
+                            .as_deref()
+                            .and_then(readable_timestamp)
+                        {
+                            ui.label(timestamp);
+                        }
+                        ui.label(format!(
+                            "Alcance: {} · verificação: {}",
+                            state_label(&copy.reachability_status),
+                            state_label(&copy.verification_status)
+                        ));
+                        if let Some(timestamp) = copy
+                            .verification_timestamp
+                            .as_deref()
+                            .and_then(readable_timestamp)
+                        {
+                            ui.label(timestamp);
+                        }
+                    });
                     ui.end_row();
                 }
             });
