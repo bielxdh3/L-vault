@@ -139,6 +139,27 @@ def test_dashboard_scores_explicit_copy_domains_and_shows_their_evidence(tmp_pat
     assert "26 / 30 pontos" in response.text
     assert "7 / 20 pontos" in response.text
 
+    from typer.testing import CliRunner
+    from localvault.cli import app as cli_app
+
+    result = CliRunner().invoke(
+        cli_app,
+        ["dashboard-resilience", "--root", str(p.root)],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["schema"] == 1
+    assert payload["score"] == 33
+    assert payload["topology"] == {"score": 26, "max_score": 30}
+    assert payload["backup_evidence"] == {"score": 7, "max_score": 20}
+    assert payload["restore_evidence"] == {"score": 0, "max_score": 50}
+    assert payload["independent_copy_count"] == 2
+    assert [row["copy_id"] for row in payload["copies"]] == ["vault", "archive"]
+    assert any(item["factor"] == "restore_status" for item in payload["deductions"])
+    assert "synthetic-password" not in result.output
+    assert "auth.json" not in result.output
+
 
 def test_dashboard_reports_invalid_topology_configuration(tmp_path: Path):
     client, p = _client(tmp_path)

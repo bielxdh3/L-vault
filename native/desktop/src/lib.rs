@@ -7,6 +7,7 @@ pub mod history;
 pub mod maintenance;
 pub mod photos;
 pub mod protection;
+pub mod resilience;
 pub mod runner;
 pub mod settings;
 pub mod timeline;

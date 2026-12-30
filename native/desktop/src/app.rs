@@ -22,6 +22,7 @@ mod clone_view;
 mod item_view;
 mod maintenance_view;
 mod photos_view;
+mod resilience_view;
 mod settings_view;
 mod transfer_view;
 
@@ -29,6 +30,7 @@ use clone_view::DataCloneView;
 use item_view::{ItemActions, TemporaryCopies};
 use maintenance_view::Upkeep;
 use photos_view::Photos;
+use resilience_view::ResilienceView;
 use settings_view::SettingsView;
 use transfer_view::Transfers;
 
@@ -155,6 +157,7 @@ pub struct DesktopApp {
     screen: Screen,
     dashboard_root: Option<PathBuf>,
     dashboard: DashboardState,
+    resilience: ResilienceView,
     // `None` with no health read pending means the health data could not be read.
     health: Option<HealthData>,
     // Each read publishes on its own, so a slow one does not hold the other screen back.
@@ -266,6 +269,7 @@ impl Default for DesktopApp {
             screen: Screen::Dashboard,
             dashboard_root: None,
             dashboard: DashboardState::NotLoaded,
+            resilience: ResilienceView::default(),
             health: None,
             dashboard_read: Reader::new("lvault-dashboard-read"),
             health_read: Reader::new("lvault-health-read"),
@@ -406,8 +410,10 @@ impl DesktopApp {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 heading(ui, title);
-                ui.add_space(8.0);
-                ui.label(subtitle);
+                if !subtitle.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(subtitle);
+                }
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -444,7 +450,8 @@ impl DesktopApp {
     fn shows_an_old_read(&self) -> bool {
         match self.screen {
             Screen::Dashboard => {
-                self.dashboard_failed && matches!(self.dashboard, DashboardState::Loaded(_))
+                (self.dashboard_failed && matches!(self.dashboard, DashboardState::Loaded(_)))
+                    || (self.resilience.failed && self.resilience.data.is_some())
             }
             Screen::Health => self.health_failed && self.health.is_some(),
             Screen::Backups | Screen::Reports => self.history_failed && self.history.is_some(),
@@ -797,11 +804,7 @@ impl DesktopApp {
     }
 
     fn dashboard_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Visão geral",
-            "Resumo local do cofre e das atividades recentes.",
-        );
+        self.header(ui, "Visão geral", "");
         self.backup_actions(ui, &BackupChoice::DASHBOARD);
         self.dashboard_removal_card(ui);
         let has_vault = self.dashboard_root.is_some();
@@ -827,9 +830,13 @@ impl DesktopApp {
                 );
                 None
             }
-            DashboardState::Loaded(data) => {
-                render_dashboard_data(ui, data, has_vault, item_actions_enabled)
-            }
+            DashboardState::Loaded(data) => render_dashboard_data(
+                ui,
+                data,
+                has_vault,
+                item_actions_enabled,
+                &mut self.resilience,
+            ),
         };
         match action {
             Some(DashboardAction::OpenMedia(source)) => self.open_dashboard_media(ui, source),
@@ -1205,6 +1212,7 @@ impl DesktopApp {
             ));
         }
         self.dashboard_read = Reader::new(self.dashboard_read.name);
+        self.resilience.forget();
         self.health_read = Reader::new(self.health_read.name);
         self.settings_read = Reader::new(self.settings_read.name);
         self.settings_editor.forget();
@@ -1322,6 +1330,8 @@ impl DesktopApp {
             .dashboard_stamp
             .before(&self.watch, &root, read_dashboard);
         self.dashboard_read.start(dashboard);
+        self.resilience
+            .load(&self.watch, root.clone(), self.program);
         self.dashboard = if self.dashboard_read.pending() {
             DashboardState::Loading
         } else {
@@ -1372,6 +1382,7 @@ impl DesktopApp {
                 Err(_) => self.dashboard = DashboardState::Unavailable,
             }
         }
+        self.resilience.poll(context);
         if let Some(result) = self.health_read.poll(context) {
             self.health_failed = result.is_err();
             // A partial read counts as failed, and so is tried again, a few times only.
@@ -1455,6 +1466,10 @@ impl DesktopApp {
                 .before(&self.watch, root, read_dashboard);
             self.dashboard_read.start(read);
         }
+        if self.resilience.refresh_due(version) {
+            self.resilience
+                .load(&self.watch, root.to_path_buf(), self.program);
+        }
         if self.health_stamp.outdated(version) && !self.health_read.pending() {
             let health = self.health_reader();
             let read = self.health_stamp.before(&self.watch, root, health);
@@ -1504,10 +1519,7 @@ impl DesktopApp {
         ui.set_min_size(egui::vec2(NAVIGATION_WIDTH, height));
         ui.add_space(18.0);
         ui.label(egui::RichText::new("L-Vault").size(24.0).strong());
-        ui.label("Cofre local");
         ui.add_space(26.0);
-        ui.label(egui::RichText::new("ÁREAS").small().strong());
-        ui.add_space(8.0);
 
         if ui
             .add_sized(
@@ -1692,6 +1704,7 @@ fn render_dashboard_data(
     data: &DashboardData,
     actions_visible: bool,
     item_actions_enabled: bool,
+    resilience: &mut ResilienceView,
 ) -> Option<DashboardAction> {
     heading(ui, "Indicadores do cofre");
     ui.add_space(12.0);
@@ -1718,6 +1731,7 @@ fn render_dashboard_data(
         ui.add_space(8.0);
     }
 
+    resilience.show(ui);
     ui.add_space(24.0);
     heading(ui, "Arquivos recentes");
     ui.add_space(8.0);
@@ -2918,6 +2932,11 @@ pub(super) mod tests {
         harness.get_by_role_and_label(Role::Label, "synthetic-report.txt");
         harness.get_by_role_and_label(Role::Label, "1.00 GiB");
         harness.get_by_role_and_label(Role::Label, "1.50 MiB");
+        assert!(
+            harness
+                .query_by_label("Resumo local do cofre e das atividades recentes.")
+                .is_none()
+        );
     }
 
     #[test]
@@ -3115,8 +3134,9 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Twelve navigation buttons and the open action come before the 25 rows.
-        for _ in 0..38 {
+        // Twelve navigation buttons, the resilience disclosure, and the open action precede the
+        // 25 rows.
+        for _ in 0..39 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3187,6 +3207,69 @@ pub(super) mod tests {
 
         if let Some(path) = evidence_path("dashboard-dark-1280x800.png") {
             image.save(path).expect("save desktop screenshot evidence");
+        }
+    }
+
+    #[test]
+    fn dashboard_resilience_has_a_1280_pixel_render() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280, 800), (900, 620)] {
+                let mut app = DesktopApp::default();
+                app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
+                app.dashboard = DashboardState::Loaded(DashboardData::default());
+                app.resilience.data = Some(resilience_view::fixture());
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(width as f32, height as f32))
+                    .with_theme(theme)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        app,
+                    );
+                harness.run();
+                assert!(harness.query_by_label("Cofre local").is_none());
+                assert!(harness.query_by_label("ÁREAS").is_none());
+                harness
+                    .get_by_label("Resiliência indicativa · 33/100")
+                    .click();
+                harness.step();
+
+                for label in [
+                    "archive",
+                    "Backup: desconhecido",
+                    "29/12/2026 12:00 UTC",
+                    "29/12/2026 13:00 UTC",
+                ] {
+                    let shown = harness.get_by_label(label).rect();
+                    assert!(
+                        shown.height() < 24.0,
+                        "{label} wraps in the resilience table at {width}x{height}: {shown:?}"
+                    );
+                    assert!(
+                        shown.right() <= width as f32,
+                        "{label} extends past the resilience table viewport at {width}x{height}: {shown:?}"
+                    );
+                }
+                let first_row_last = harness.get_by_label("29/12/2026 13:00 UTC").rect();
+                let second_row_first = harness.get_by_label("archive").rect();
+                assert!(
+                    first_row_last.bottom() <= second_row_first.top(),
+                    "resilience rows overlap at {width}x{height}: {first_row_last:?} and {second_row_first:?}"
+                );
+
+                let image = harness
+                    .render()
+                    .expect("render the dashboard resilience score");
+                assert_eq!(image.dimensions(), (width as u32, height as u32));
+                if let Some(path) = evidence_path(&format!(
+                    "dashboard-resilience-{shade}-{width}x{height}.png"
+                )) {
+                    image
+                        .save(path)
+                        .expect("save dashboard resilience screenshot evidence");
+                }
+            }
         }
     }
 
@@ -6064,6 +6147,19 @@ pub(super) mod tests {
             assert!(!harness.state().shows_an_old_read());
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn dashboard_announces_when_it_shows_an_old_resilience_score() {
+        let (mut app, _, _) = vault_app(Screen::Dashboard, "resilience-old-read");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        app.resilience.data = Some(resilience_view::fixture());
+        app.resilience.failed = true;
+
+        let harness = harness_for(app);
+
+        harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

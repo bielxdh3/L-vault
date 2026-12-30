@@ -694,6 +694,46 @@ def health_check(root: Path = root_option(), as_json: bool = typer.Option(False,
         console.print(f"{marker} - {item['name']}: {item['detail']}")
 
 
+@app.command("dashboard-resilience")
+def dashboard_resilience(root: Path = root_option()):
+    """Emit the bounded read-only resilience evidence used by the desktop Dashboard."""
+    from .viewer import recovery_dashboard_data
+
+    data = recovery_dashboard_data(paths(root))
+    score = data["resilience_score"]
+    payload = {
+        "schema": 1,
+        "score": score.score,
+        "topology": {"score": score.topology.score, "max_score": score.topology.max_score},
+        "backup_evidence": {
+            "score": score.backup_evidence.score,
+            "max_score": score.backup_evidence.max_score,
+        },
+        "restore_evidence": {
+            "score": score.restore_evidence.score,
+            "max_score": score.restore_evidence.max_score,
+        },
+        "independent_copy_count": score.independent_copy_count,
+        "copies": [
+            {key: value for key, value in copy.items() if key != "prefix"}
+            for copy in data["topology_copies"]
+        ],
+        "topology_config_errors": data["topology_config_errors"],
+        "deductions": [
+            {
+                "factor": item.factor,
+                "component": item.component,
+                "points": item.points,
+                "reason": item.reason,
+                "action": item.action,
+            }
+            for item in score.deductions
+        ],
+        "advisory_note": score.advisory_note,
+    }
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+
 def _restore_destination_option() -> Path:
     return typer.Option(..., "--destination", help="Separate restore destination folder.")
 
