@@ -152,9 +152,7 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
                         egui::vec2(width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(header).strong()).wrap(),
-                            );
+                            ui.add(egui::Label::new(egui::RichText::new(header).strong()).wrap());
                         },
                     );
                 }
@@ -198,10 +196,7 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
                         egui::vec2(column_widths[3], 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.label(format!(
-                                "Backup: {}",
-                                state_label(&copy.freshness_status)
-                            ));
+                            ui.label(format!("Backup: {}", state_label(&copy.freshness_status)));
                             if let Some(timestamp) = copy
                                 .freshness_timestamp
                                 .as_deref()

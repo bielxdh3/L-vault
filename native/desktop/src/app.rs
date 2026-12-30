@@ -3235,11 +3235,7 @@ pub(super) mod tests {
                     .click();
                 harness.step();
 
-                for label in [
-                    "archive",
-                    "Backup: desconhecido",
-                    "29/12/2026 12:00 UTC",
-                ] {
+                for label in ["archive", "Backup: desconhecido", "29/12/2026 12:00 UTC"] {
                     let shown = harness.get_by_label(label).rect();
                     assert!(
                         shown.height() < 24.0,
