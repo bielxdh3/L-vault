@@ -3235,6 +3235,22 @@ pub(super) mod tests {
                     .click();
                 harness.step();
 
+                for label in [
+                    "archive",
+                    "Backup: desconhecido",
+                    "29/12/2026 12:00 UTC",
+                ] {
+                    let shown = harness.get_by_label(label).rect();
+                    assert!(
+                        shown.height() < 24.0,
+                        "{label} wraps in the resilience table at {width}x{height}: {shown:?}"
+                    );
+                    assert!(
+                        shown.right() <= width as f32,
+                        "{label} extends past the resilience table viewport at {width}x{height}: {shown:?}"
+                    );
+                }
+
                 let image = harness
                     .render()
                     .expect("render the dashboard resilience score");

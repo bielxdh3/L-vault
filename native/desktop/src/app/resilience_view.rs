@@ -128,83 +128,116 @@ fn show_data(ui: &mut egui::Ui, data: &ResilienceData) {
         "Cópias independentes: {}",
         data.independent_copy_count
     ));
-    if data.topology_error_count > 0 || data.deduction_points > 0 {
-        ui.horizontal_wrapped(|ui| {
-            if data.topology_error_count > 0 {
-                ui.label(format!("Erros: {}", data.topology_error_count));
-            }
-            if data.deduction_points > 0 {
-                ui.label(format!("−{} pts", data.deduction_points));
-            }
-        });
-    }
     if !data.copies.is_empty() {
+        let spacing = 8.0;
+        let table_width = (ui.available_width() - spacing * 3.0).max(0.0);
+        let column_widths = [
+            table_width * 0.17,
+            table_width * 0.25,
+            table_width * 0.23,
+            table_width * 0.35,
+        ];
         egui::Grid::new("resilience-copies")
-            .num_columns(6)
-            .spacing([12.0, 6.0])
+            .num_columns(4)
+            .spacing([spacing, 6.0])
             .striped(true)
             .show(ui, |ui| {
-                for header in [
-                    "Cópia",
-                    "Domínio / mídia",
-                    "Dispositivo / local",
-                    "Fonte",
-                    "Backup",
-                    "Alcance / verificação",
+                for (header, width) in [
+                    ("Cópia / origem", column_widths[0]),
+                    ("Domínio / mídia", column_widths[1]),
+                    ("Fora do dispositivo / do local", column_widths[2]),
+                    ("Estados", column_widths[3]),
                 ] {
-                    ui.label(egui::RichText::new(header).strong());
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(header).strong()).wrap(),
+                            );
+                        },
+                    );
                 }
                 ui.end_row();
 
                 for copy in &data.copies {
-                    ui.add(egui::Label::new(&copy.copy_id).wrap());
-                    ui.add(
-                        egui::Label::new(format!(
-                            "{} · {}",
-                            copy.failure_domain.as_deref().unwrap_or("—"),
-                            copy.media_type.as_deref().unwrap_or("—")
-                        ))
-                        .wrap(),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(column_widths[0], 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.label(&copy.copy_id);
+                            ui.label(source_label(&copy.evidence_source));
+                        },
                     );
-                    ui.label(format!(
-                        "{} · {}",
-                        bool_label(copy.off_device),
-                        bool_label(copy.off_site)
-                    ));
-                    ui.label(source_label(&copy.evidence_source));
-                    ui.add(
-                        egui::Label::new(status_with_timestamp(
-                            &copy.freshness_status,
-                            copy.freshness_timestamp.as_deref(),
-                        ))
-                        .wrap(),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(column_widths[1], 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{} · {}",
+                                    copy.failure_domain.as_deref().unwrap_or("—"),
+                                    copy.media_type.as_deref().unwrap_or("—")
+                                ))
+                                .wrap(),
+                            );
+                        },
                     );
-                    let verification = format!(
-                        "{} · {}",
-                        state_label(&copy.reachability_status),
-                        state_label(&copy.verification_status)
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(column_widths[2], 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.label(format!(
+                                "{} · {}",
+                                bool_label(copy.off_device),
+                                bool_label(copy.off_site)
+                            ));
+                        },
                     );
-                    ui.add(
-                        egui::Label::new(append_timestamp(
-                            &verification,
-                            copy.verification_timestamp.as_deref(),
-                        ))
-                        .wrap(),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(column_widths[3], 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.label(format!(
+                                "Backup: {}",
+                                state_label(&copy.freshness_status)
+                            ));
+                            if let Some(timestamp) = copy
+                                .freshness_timestamp
+                                .as_deref()
+                                .and_then(readable_timestamp)
+                            {
+                                ui.label(timestamp);
+                            }
+                            ui.label(format!(
+                                "Alcance: {} · verificação: {}",
+                                state_label(&copy.reachability_status),
+                                state_label(&copy.verification_status)
+                            ));
+                            if let Some(timestamp) = copy
+                                .verification_timestamp
+                                .as_deref()
+                                .and_then(readable_timestamp)
+                            {
+                                ui.label(timestamp);
+                            }
+                        },
                     );
                     ui.end_row();
                 }
             });
     }
-}
-
-fn status_with_timestamp(status: &str, timestamp: Option<&str>) -> String {
-    append_timestamp(state_label(status), timestamp)
-}
-
-fn append_timestamp(status: &str, timestamp: Option<&str>) -> String {
-    match timestamp.and_then(readable_timestamp) {
-        Some(timestamp) => format!("{status} · {timestamp}"),
-        None => status.to_owned(),
+    for error in &data.topology_config_errors {
+        ui.add(egui::Label::new(format!("{} → {}", error.message, error.action)).wrap());
+    }
+    for deduction in &data.deductions {
+        ui.add(
+            egui::Label::new(format!(
+                "−{} pts · {} → {}",
+                deduction.points, deduction.reason, deduction.action
+            ))
+            .wrap(),
+        );
     }
 }
 
@@ -307,7 +340,7 @@ fn state_label(value: &str) -> &'static str {
 
 #[cfg(test)]
 pub(super) fn fixture() -> ResilienceData {
-    use crate::resilience::{ComponentScore, CopyEvidence};
+    use crate::resilience::{ComponentScore, CopyEvidence, ScoreDeduction, TopologyError};
 
     ResilienceData {
         score: 33,
@@ -352,8 +385,17 @@ pub(super) fn fixture() -> ResilienceData {
                 verification_timestamp: None,
             },
         ],
-        topology_error_count: 1,
-        deduction_points: 25,
+        topology_config_errors: vec![TopologyError {
+            message: "Entrada inválida em backup_topology.copies[2].".to_owned(),
+            action: "Revise a configuração das cópias.".to_owned(),
+        }],
+        deductions: vec![ScoreDeduction {
+            factor: "restore_status".to_owned(),
+            component: "restore_evidence".to_owned(),
+            points: 25,
+            reason: "O status do exercício de restauração não foi registrado.".to_owned(),
+            action: "Registre o resultado de um exercício de restauração.".to_owned(),
+        }],
     }
 }
 
@@ -370,7 +412,7 @@ mod tests {
     use super::{ResilienceView, fixture};
 
     #[test]
-    fn dashboard_resilience_shows_compact_copy_rows_without_explanatory_sections() {
+    fn dashboard_resilience_preserves_diagnostic_details_in_compact_copy_rows() {
         let view = ResilienceView {
             data: Some(fixture()),
             ..ResilienceView::default()
@@ -388,24 +430,23 @@ mod tests {
         harness.get_by_role_and_label(Role::Label, "Backup: 7/20");
         harness.get_by_role_and_label(Role::Label, "Restauração: 0/50");
         harness.get_by_role_and_label(Role::Label, "Cópias independentes: 2");
-        harness.get_by_label("Cópia");
+        harness.get_by_label("Cópia / origem");
         harness.get_by_label("Domínio / mídia");
-        harness.get_by_label("Dispositivo / local");
-        harness.get_by_label("Fonte");
-        harness.get_by_label("Backup");
-        harness.get_by_label("Alcance / verificação");
+        harness.get_by_label("Fora do dispositivo / do local");
+        harness.get_by_label("Estados");
         harness.get_by_label("vault");
+        harness.get_by_label("cofre local");
         harness.get_by_label("workstation-disk · internal-disk");
         harness.get_by_label("não · não");
-        harness.get_by_label("cofre local");
-        harness.get_by_label("atual · 29/12/2026 12:00 UTC");
-        harness.get_by_label("sim · atual · 29/12/2026 12:00 UTC");
+        harness.get_by_label("Backup: atual");
+        harness.get_by_label("29/12/2026 12:00 UTC");
+        harness.get_by_label("Alcance: sim · verificação: atual");
         harness.get_by_label("archive");
+        harness.get_by_label("—");
         harness.get_by_label("cloud-account · object-storage");
         harness.get_by_label("sim · sim");
-        harness.get_by_label("—");
-        harness.get_by_label("desconhecido");
-        harness.get_by_label("desconhecido · desconhecido");
+        harness.get_by_label("Backup: desconhecido");
+        harness.get_by_label("Alcance: desconhecido · verificação: desconhecido");
         assert!(
             harness
                 .query_by_label("Pontuação indicativa; não garante recuperação.")
@@ -414,24 +455,11 @@ mod tests {
         assert!(harness.query_by_label("Cópias").is_none());
         assert!(harness.query_by_label("Problemas na topologia").is_none());
         assert!(harness.query_by_label("Deduções").is_none());
-        harness.get_by_label("Erros: 1");
-        harness.get_by_label("−25 pts");
-        assert!(
-            harness
-                .query_by_label("Problema: Entrada inválida em backup_topology.copies[2].")
-                .is_none()
+        harness.get_by_label(
+            "Entrada inválida em backup_topology.copies[2]. → Revise a configuração das cópias.",
         );
-        assert!(
-            harness
-                .query_by_label("Ação: Revise a configuração das cópias.")
-                .is_none()
-        );
-        assert!(
-            harness
-                .query_by_label(
-                    "−25 pontos: O status do exercício de restauração não foi registrado."
-                )
-                .is_none()
+        harness.get_by_label(
+            "−25 pts · O status do exercício de restauração não foi registrado. → Registre o resultado de um exercício de restauração.",
         );
         assert!(
             harness
