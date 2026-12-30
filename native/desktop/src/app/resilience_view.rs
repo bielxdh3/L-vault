@@ -364,7 +364,7 @@ pub(super) fn fixture() -> ResilienceData {
                 freshness_timestamp: Some("2026-12-29T12:00:00+00:00".to_owned()),
                 reachability_status: "yes".to_owned(),
                 verification_status: "current".to_owned(),
-                verification_timestamp: Some("2026-12-29T12:00:00+00:00".to_owned()),
+                verification_timestamp: Some("2026-12-29T13:00:00+00:00".to_owned()),
             },
             CopyEvidence {
                 copy_id: "archive".to_owned(),
@@ -436,6 +436,7 @@ mod tests {
         harness.get_by_label("Backup: atual");
         harness.get_by_label("29/12/2026 12:00 UTC");
         harness.get_by_label("Alcance: sim · verificação: atual");
+        harness.get_by_label("29/12/2026 13:00 UTC");
         harness.get_by_label("archive");
         harness.get_by_label("—");
         harness.get_by_label("cloud-account · object-storage");
