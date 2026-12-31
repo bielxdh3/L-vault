@@ -184,6 +184,30 @@ fn text_sender_and_attachment_filters_narrow_the_list() {
 }
 
 #[test]
+fn the_list_exposes_the_stored_path_only_when_the_index_has_one() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let eml = root.file("vault/guardado.eml", b"Subject: x\r\n\r\ncorpo\r\n");
+    add(&index, "a@example.invalid", "com arquivo", "", Some(&eml));
+    add(&index, "b@example.invalid", "sem arquivo", "", None);
+    add(&index, "c@example.invalid", "caminho vazio", "", Some(""));
+
+    let data = read_gmail(root.path(), &GmailQuery::default()).expect("read synthetic mail");
+    let item = |subject: &str| {
+        data.items
+            .iter()
+            .find(|item| item.subject == subject)
+            .unwrap_or_else(|| panic!("missing {subject}"))
+    };
+
+    let stored = item("com arquivo");
+    assert_eq!(stored.path.as_deref(), Some(eml.as_str()));
+    assert!(stored.exists);
+    assert_eq!(item("sem arquivo").path, None);
+    assert_eq!(item("caminho vazio").path, None);
+}
+
+#[test]
 fn the_list_is_paged_and_a_page_past_the_end_shows_the_last() {
     let root = TestRoot::new();
     let index = root.index();

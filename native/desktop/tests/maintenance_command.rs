@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use lvault_desktop::maintenance::{TASKS, delete_arguments, verify_arguments, verify_summary};
+use lvault_desktop::maintenance::{
+    DELETE_EMAIL, TASKS, delete_arguments, verify_arguments, verify_summary,
+};
 
 #[test]
 fn only_the_scheduled_task_changes_skip_the_script_prompt() {
@@ -33,6 +35,30 @@ fn only_the_synthetic_drill_is_started_without_a_vault_argument() {
         .collect();
 
     assert_eq!(rootless, ["recovery-test"]);
+}
+
+#[test]
+fn gmail_upkeep_commands_are_listed_under_their_group() {
+    let gmail: Vec<&str> = TASKS
+        .iter()
+        .filter(|task| task.group == "Gmail")
+        .map(|task| task.command)
+        .collect();
+
+    assert_eq!(
+        gmail,
+        [
+            "gmail-dedupe-audit",
+            "rename-gmail-files",
+            "gmail-repair-runs"
+        ]
+    );
+}
+
+#[test]
+fn email_deletion_reuses_delete_file_without_the_interactive_prompt() {
+    assert_eq!(DELETE_EMAIL.command, "delete-file");
+    assert_eq!(DELETE_EMAIL.flags, ["--yes"]);
 }
 
 #[test]

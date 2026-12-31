@@ -63,6 +63,8 @@ pub struct GmailSummary {
     pub attachments: usize,
     /// The archived `.eml` is on disk.
     pub exists: bool,
+    /// The `.eml` path as the index records it, when it has one.
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -133,9 +135,13 @@ pub fn read_gmail(root: &Path, query: &GmailQuery) -> Result<GmailData, Dashboar
         .into_iter()
         .skip((page - 1) * PAGE_SIZE)
         .take(PAGE_SIZE)
-        .map(|row| GmailSummary {
-            exists: archived(&managed, row.path.as_deref()).is_some(),
-            ..row.summary
+        .map(|row| {
+            let path = row.path.filter(|path| !path.is_empty());
+            GmailSummary {
+                exists: archived(&managed, path.as_deref()).is_some(),
+                path,
+                ..row.summary
+            }
         })
         .collect();
     Ok(GmailData { items, total, page })
@@ -169,6 +175,7 @@ fn read_rows(connection: &Connection) -> rusqlite::Result<Vec<Row>> {
                 date,
                 attachments: row.get::<_, i64>(6)?.try_into().unwrap_or(0),
                 exists: false,
+                path: None,
             },
         })
     })?;

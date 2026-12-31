@@ -107,6 +107,16 @@ pub const DELETE: Task = Task {
     ..task(MEDIA, "Excluir arquivo do cofre", "delete-file")
 };
 
+/// Deletes one local e-mail copy; `delete_arguments` names it.
+pub const DELETE_EMAIL: Task = Task {
+    flags: &["--yes"],
+    warning: Some(
+        "Apaga só a cópia local: o texto, o HTML e os anexos não compartilhados. \
+         Compartilhados permanecem.",
+    ),
+    ..task(GMAIL, "Excluir e-mail", "delete-file")
+};
+
 /// Checks what one daily backup sealed; `verify_arguments` names the run.
 pub const VERIFY: Task = task(
     INTEGRITY,

@@ -239,7 +239,7 @@ jobs:
             done
           done
           for size in 1280x800 900x620; do
-            for render in gmail-dark gmail-message-light; do
+            for render in gmail-dark gmail-message-light gmail-delete-dark; do
               test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
             done
           done
