@@ -816,7 +816,11 @@ mod tests {
             .click();
         harness.step();
         assert!(harness.query_by_label("Frescor por origem").is_none());
-        assert!(harness.query_by_label("Espaço livre: 10.0 GB · mínimo: 20.0 GB").is_none());
+        assert!(
+            harness
+                .query_by_label("Espaço livre: 10.0 GB · mínimo: 20.0 GB")
+                .is_none()
+        );
     }
 
     #[test]
@@ -859,7 +863,11 @@ mod tests {
         harness.step();
 
         harness.get_by_label("Espaço livre: 30.0 GB · mínimo: 20.0 GB");
-        assert!(harness.query_by_label("Abaixo do mínimo configurado.").is_none());
+        assert!(
+            harness
+                .query_by_label("Abaixo do mínimo configurado.")
+                .is_none()
+        );
         assert!(
             harness
                 .query_by_label("Resultado sintético não conta como restauração real.")
@@ -871,9 +879,7 @@ mod tests {
                 .query_by_label("Execuções incompletas ou sinalizadas")
                 .is_none()
         );
-        harness.get_by_label(
-            "Teste de restauração real: aprovado · 2 arquivo(s) verificado(s).",
-        );
+        harness.get_by_label("Teste de restauração real: aprovado · 2 arquivo(s) verificado(s).");
     }
 
     #[test]

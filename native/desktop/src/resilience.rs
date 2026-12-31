@@ -397,7 +397,10 @@ mod tests {
             (r#""age_days": 1.5"#, r#""age_days": -1"#),
             (r#""failed_count": 3"#, r#""failed_count": 1000001"#),
             (r#""synthetic": false"#, r#""synthetic": "false""#),
-            (r#""sources": {"daily_backup""#, r#""sources": {"unexpected""#),
+            (
+                r#""sources": {"daily_backup""#,
+                r#""sources": {"unexpected""#,
+            ),
         ] {
             let payload = VALID_PAYLOAD.replace(from, to);
             assert!(
@@ -605,7 +608,10 @@ fn recovery_data(value: &Yaml) -> Result<RecoveryData, String> {
     if gaps.len() > MAX_GAPS {
         return Err("A resposta contém lacunas demais.".to_owned());
     }
-    let gaps = gaps.iter().map(recovery_gap).collect::<Result<Vec<_>, _>>()?;
+    let gaps = gaps
+        .iter()
+        .map(recovery_gap)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let filesystem = &value["filesystem"];
     if filesystem.as_hash().is_none() {
@@ -661,11 +667,15 @@ fn recovery_data(value: &Yaml) -> Result<RecoveryData, String> {
 
 fn recovery_source(value: &Yaml, key: &str) -> Result<RecoverySource, String> {
     if value.as_hash().is_none() {
-        return Err(format!("A resposta não contém a fonte de recuperação {key}."));
+        return Err(format!(
+            "A resposta não contém a fonte de recuperação {key}."
+        ));
     }
     let max_age_days = integer(value, "max_age_days", 3650)?;
     if max_age_days == 0 {
-        return Err(format!("A validade da fonte de recuperação {key} é inválida."));
+        return Err(format!(
+            "A validade da fonte de recuperação {key} é inválida."
+        ));
     }
     Ok(RecoverySource {
         status: required_text(value, "status", 32)?,
