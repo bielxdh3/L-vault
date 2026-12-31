@@ -17,7 +17,7 @@ type OAuthRunner = Arc<dyn Fn(&Path, &Path, &OAuthDraft) -> Result<(), String> +
 pub(super) struct SettingsView {
     draft: Option<SettingsDraft>,
     password_open: bool,
-    password: String,
+    pub(super) password: String,
     password_confirmation: String,
     oauth_open: bool,
     pub(super) oauth: OAuthDraft,
