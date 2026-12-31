@@ -3287,6 +3287,20 @@ pub(super) mod tests {
                     .click();
                 harness.step();
 
+                if width == 900 {
+                    for label in ["Arquivos recentes", "Nenhum arquivo indexado no cofre."] {
+                        let shown = harness.get_by_label(label).rect();
+                        assert!(
+                            shown.top() >= 0.0 && shown.bottom() <= height as f32,
+                            "{label} is outside the viewport at {width}x{height}: {shown:?}"
+                        );
+                        assert!(
+                            shown.right() <= width as f32,
+                            "{label} extends past the viewport at {width}x{height}: {shown:?}"
+                        );
+                    }
+                }
+
                 if width == 1280 {
                     for label in [
                         "Espaço livre: 10.0 GB · mínimo: 20.0 GB",
@@ -3356,6 +3370,50 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dashboard_recovery_center_leaves_recent_files_visible_at_900x620() {
+        let mut app = DesktopApp::default();
+        app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
+        app.dashboard = DashboardState::Loaded(DashboardData {
+            recent_files: vec![crate::dashboard::DashboardFile {
+                name: "synthetic-report.txt".to_owned(),
+                stored_path: "C:/synthetic-vault/vault/manual/synthetic-report.txt".to_owned(),
+                file: PathBuf::from("C:/synthetic-vault/vault/manual/synthetic-report.txt"),
+                source: "Arquivo".to_owned(),
+                media_type: "file".to_owned(),
+                size_bytes: 1_572_864,
+                exists: true,
+            }],
+            ..DashboardData::default()
+        });
+        app.resilience.data = Some(resilience_view::fixture());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900.0, 620.0))
+            .build_ui_state(
+                |ui, app: &mut DesktopApp| {
+                    egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                },
+                app,
+            );
+        harness.run();
+        harness
+            .get_by_label("Centro de recuperação · Requer atenção")
+            .click();
+        harness.step();
+
+        let row = harness.get_by_label("synthetic-report.txt");
+        assert!(
+            row.rect().top() >= 0.0 && row.rect().bottom() <= 620.0,
+            "the first recent file should remain inside the viewport: {:?}",
+            row.rect()
+        );
+        assert!(
+            row.rect().right() <= 900.0,
+            "the first recent file should not overflow: {:?}",
+            row.rect()
+        );
     }
 
     fn synthetic_health() -> HealthData {

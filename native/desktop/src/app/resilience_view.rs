@@ -150,7 +150,9 @@ fn recovery_state(recovery: &RecoveryData) -> &'static str {
 }
 
 fn show_recovery(ui: &mut egui::Ui, recovery: &RecoveryData) {
-    let max_height = (ui.available_height() - 120.0).max(160.0);
+    // Keep the recent-files heading and the start of its list on screen below the center; the
+    // Dashboard page itself does not scroll.
+    let max_height = (ui.available_height() - 120.0).max(64.0);
     egui::ScrollArea::vertical()
         .id_salt("recovery-details")
         .max_height(max_height)
