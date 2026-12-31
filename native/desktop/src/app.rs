@@ -3299,6 +3299,23 @@ pub(super) mod tests {
                             "{label} extends past the viewport at {width}x{height}: {shown:?}"
                         );
                     }
+                    let single_line = harness.get_by_label("Réplica: falhou").rect().height();
+                    for label in [
+                        "Backup diário: atual · 29/12/2026 12:00 UTC",
+                        "Verificação integral: nunca feita",
+                        "Réplica: falhou",
+                        "Teste de restauração: resultado sintético · 29/12/2026 13:00 UTC",
+                    ] {
+                        let shown = harness.get_by_label(label).rect();
+                        assert!(
+                            shown.right() <= width as f32,
+                            "{label} extends past the viewport at {width}x{height}: {shown:?}"
+                        );
+                        assert!(
+                            shown.height() <= single_line + 0.5,
+                            "{label} wraps past one line at {width}x{height}: {shown:?}"
+                        );
+                    }
                 }
 
                 if width == 1280 {

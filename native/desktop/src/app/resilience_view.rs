@@ -239,57 +239,47 @@ fn recovery_sources(recovery: &RecoveryData) -> [(&'static str, &RecoverySource)
 }
 
 fn recovery_source_row(label: &'static str, source: &RecoverySource) -> String {
-    let timestamp = source
-        .timestamp
-        .as_deref()
-        .map(readable_or_raw)
-        .unwrap_or_else(|| "não registrado".to_owned());
-    let age = match source.age_days {
-        Some(days) if days.is_finite() => format!("{days} dias"),
-        _ => "não disponível".to_owned(),
-    };
-    let reason = if source.status == "current" {
-        None
-    } else {
-        recovery_reason_label(&source.reason)
+    let situation = recovery_situation(source);
+    match source.timestamp.as_deref().map(readable_or_raw) {
+        Some(timestamp) => format!("{label}: {situation} · {timestamp}"),
+        None => format!("{label}: {situation}"),
     }
-    .map(|reason| format!(" · {reason}"))
-    .unwrap_or_default();
-    format!(
-        "{label}: {}{reason} · concluído em: {timestamp} · idade: {age}",
-        state_label(&source.status)
-    )
 }
 
-fn recovery_reason_label(reason: &str) -> Option<&'static str> {
-    match reason {
-        "evidence_stale" => Some("fora do prazo"),
-        "backup_run_missing" => Some("nenhum backup registrado"),
-        "backup_run_failed" => Some("o último backup não foi bem-sucedido"),
-        "backup_run_incomplete" => Some("o último backup não terminou"),
-        "capture_manifest_missing" => Some("backup sem manifesto"),
-        "capture_evidence_failed" => Some("não foi possível conferir o backup"),
-        "capture_evidence_unknown" => Some("conferência do backup desconhecida"),
-        "verification_run_missing" => Some("nenhuma verificação registrada"),
-        "verification_run_failed" => Some("a última verificação não foi bem-sucedida"),
-        "verification_run_incomplete" => Some("a última verificação não terminou"),
-        "replica_status_missing" | "replica_not_configured" => Some("réplica não configurada"),
-        "replica_unavailable" => Some("réplica indisponível"),
-        "replica_manifest_stale" => Some("réplica desatualizada"),
-        "replica_manifest_failed" => Some("a última réplica não terminou corretamente"),
-        "replica_status_unrecognized" => Some("situação da réplica desconhecida"),
-        "replica_manifest_verification_missing" => Some("réplica sem conferência do manifesto"),
-        "replica_manifest_verification_invalid" => Some("conferência da réplica inválida"),
-        "replica_timestamp_missing" => Some("réplica sem data"),
-        "restore_evidence_missing" => Some("nenhum teste real registrado"),
-        "restore_drill_failed" => Some("o último teste não foi bem-sucedido"),
-        "restore_status_unrecognized" => Some("resultado do teste desconhecido"),
-        "synthetic_restore_evidence_not_real" => {
-            Some("resultado sintético não conta como restauração real")
-        }
-        "timestamp_missing_or_invalid" => Some("data ausente ou inválida"),
-        "timestamp_in_future" => Some("data no futuro"),
-        _ => None,
+fn recovery_situation(source: &RecoverySource) -> &'static str {
+    if source.status == "current" {
+        return "atual";
+    }
+    if source.status == "stale" {
+        return "fora do prazo";
+    }
+    match source.reason.as_str() {
+        "backup_run_missing" | "restore_evidence_missing" => "nunca feito",
+        "verification_run_missing" => "nunca feita",
+        "backup_run_failed" => "falhou",
+        "verification_run_failed" => "falhou",
+        "replica_manifest_failed" => "falhou",
+        "restore_drill_failed" => "falhou",
+        "backup_run_incomplete" | "verification_run_incomplete" => "não terminou",
+        "capture_manifest_missing" => "sem manifesto",
+        "capture_evidence_failed" => "não foi possível conferir o backup",
+        "capture_evidence_unknown" => "conferência do backup desconhecida",
+        "replica_status_missing" | "replica_not_configured" => "não configurada",
+        "replica_unavailable" => "indisponível",
+        "replica_manifest_stale" => "fora do prazo",
+        "replica_status_unrecognized" => "situação desconhecida",
+        "replica_manifest_verification_missing" => "sem conferência do manifesto",
+        "replica_manifest_verification_invalid" => "conferência do manifesto inválida",
+        "replica_timestamp_missing" => "sem data",
+        "restore_status_unrecognized" => "resultado desconhecido",
+        "synthetic_restore_evidence_not_real" => "resultado sintético",
+        "timestamp_missing_or_invalid" => "sem data válida",
+        "timestamp_in_future" => "data no futuro",
+        _ => match source.status.as_str() {
+            "failed" => "falhou",
+            "missing" => "ausente",
+            _ => "desconhecido",
+        },
     }
 }
 
@@ -931,18 +921,10 @@ mod tests {
         harness.get_by_label("Abaixo do mínimo configurado.");
         harness.get_by_label("Execuções incompletas: 1 · interrupções antigas: 2");
         harness.get_by_label("Frescor por origem");
-        harness.get_by_label(
-            "Backup diário: atual · concluído em: 29/12/2026 12:00 UTC · idade: 1.5 dias",
-        );
-        harness.get_by_label(
-            "Verificação integral: ausente · nenhuma verificação registrada · concluído em: não registrado · idade: não disponível",
-        );
-        harness.get_by_label(
-            "Réplica: falhou · a última réplica não terminou corretamente · concluído em: não registrado · idade: não disponível",
-        );
-        harness.get_by_label(
-            "Teste de restauração: desconhecido · resultado sintético não conta como restauração real · concluído em: 29/12/2026 13:00 UTC · idade: não disponível",
-        );
+        harness.get_by_label("Backup diário: atual · 29/12/2026 12:00 UTC");
+        harness.get_by_label("Verificação integral: nunca feita");
+        harness.get_by_label("Réplica: falhou");
+        harness.get_by_label("Teste de restauração: resultado sintético · 29/12/2026 13:00 UTC");
         assert!(harness.query_by_label("Lacunas de frescor").is_none());
         assert!(
             harness
@@ -1041,6 +1023,10 @@ mod tests {
                 .is_none()
         );
         harness.get_by_label("Teste de restauração real: aprovado · 2 arquivo(s) verificado(s).");
+        harness.get_by_label("Backup diário: atual · 29/12/2026 12:00 UTC");
+        harness.get_by_label("Verificação integral: atual · 29/12/2026 12:00 UTC");
+        harness.get_by_label("Réplica: atual · 29/12/2026 12:00 UTC");
+        harness.get_by_label("Teste de restauração: atual · 29/12/2026 12:00 UTC");
     }
 
     #[test]
@@ -1070,40 +1056,75 @@ mod tests {
                     Some(1.5),
                 ),
             ),
-            "Backup diário: atual · concluído em: 29/12/2026 12:00 UTC · idade: 1.5 dias"
+            "Backup diário: atual · 29/12/2026 12:00 UTC"
         );
         assert_eq!(
             super::recovery_source_row(
                 "Verificação integral",
                 &source("missing", "verification_run_missing", None, None),
             ),
-            "Verificação integral: ausente · nenhuma verificação registrada · concluído em: não registrado · idade: não disponível"
+            "Verificação integral: nunca feita"
         );
         assert_eq!(
             super::recovery_source_row(
                 "Réplica",
                 &source("failed", "replica_manifest_failed", None, None),
             ),
-            "Réplica: falhou · a última réplica não terminou corretamente · concluído em: não registrado · idade: não disponível"
+            "Réplica: falhou"
         );
         assert_eq!(
             super::recovery_source_row(
                 "Teste de restauração",
                 &source("unknown", "restore_status_unrecognized", None, None),
             ),
-            "Teste de restauração: desconhecido · resultado do teste desconhecido · concluído em: não registrado · idade: não disponível"
+            "Teste de restauração: resultado desconhecido"
         );
         assert_eq!(
             super::recovery_source_row("Réplica", &source("failed", "raw_reason_code", None, None),),
-            "Réplica: falhou · concluído em: não registrado · idade: não disponível"
+            "Réplica: falhou"
+        );
+        assert_eq!(
+            super::recovery_source_row(
+                "Verificação integral",
+                &source(
+                    "failed",
+                    "verification_run_failed",
+                    Some("2026-12-29T12:00:00+00:00"),
+                    None,
+                ),
+            ),
+            "Verificação integral: falhou · 29/12/2026 12:00 UTC"
         );
         assert!(
             super::recovery_source_row(
                 "Teste de restauração",
                 &source("failed", "restore_drill_failed", None, None),
             )
-            .starts_with("Teste de restauração: falhou · o último teste não foi bem-sucedido")
+            .starts_with("Teste de restauração: falhou")
         );
+        for row in [
+            super::recovery_source_row(
+                "Backup diário",
+                &source("stale", "evidence_stale", None, Some(45.0)),
+            ),
+            super::recovery_source_row(
+                "Backup diário",
+                &source("missing", "backup_run_missing", None, None),
+            ),
+            super::recovery_source_row(
+                "Réplica",
+                &source("missing", "replica_not_configured", None, None),
+            ),
+            super::recovery_source_row(
+                "Teste de restauração",
+                &source("unknown", "synthetic_restore_evidence_not_real", None, None),
+            ),
+        ] {
+            assert!(!row.contains("concluído em:"), "{row}");
+            assert!(!row.contains("idade:"), "{row}");
+            assert!(!row.contains("não registrado"), "{row}");
+            assert!(!row.contains("não disponível"), "{row}");
+        }
         assert_eq!(
             super::restore_failure_label("Failed stage: restore (photo)").as_deref(),
             Some("falhou na etapa de restauração de fotos.")
