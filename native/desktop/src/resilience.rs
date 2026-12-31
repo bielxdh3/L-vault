@@ -397,10 +397,7 @@ mod tests {
             (r#""age_days": 1.5"#, r#""age_days": -1"#),
             (r#""failed_count": 3"#, r#""failed_count": 1000001"#),
             (r#""synthetic": false"#, r#""synthetic": "false""#),
-            (
-                r#""sources": {"daily_backup""#,
-                r#""sources": {"unexpected""#,
-            ),
+            (r#""daily_backup": {"#, r#""unexpected": {"#),
         ] {
             let payload = VALID_PAYLOAD.replace(from, to);
             assert!(
