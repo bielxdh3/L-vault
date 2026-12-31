@@ -6,9 +6,9 @@ use eframe::egui;
 use super::{Reader, Stamp, announced};
 use crate::dashboard::DashboardError;
 use crate::resilience::{
-    IncompleteRun, RecoveryData, RecoverySource, RestoreDrillSummary, SyntheticTest,
-    read_resilience,
+    IncompleteRun, RecoveryData, RecoverySource, ResilienceData, RestoreDrillSummary,
 };
+use crate::resilience::{SyntheticTest, read_resilience};
 use crate::watch::{Version, Watch};
 
 const MINIMUM_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
