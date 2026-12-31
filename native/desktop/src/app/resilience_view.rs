@@ -371,7 +371,9 @@ fn incomplete_run_label(run: &IncompleteRun) -> String {
 fn run_source_label(value: &str) -> &'static str {
     match value {
         "localvault" => "Cofre local",
-        "vault" => "Verificação do cofre",
+        "vault" => "Cofre",
+        "source_sync" => "Fontes configuradas",
+        "photos_takeout" => "Takeout de fotos",
         "gmail" => "Gmail",
         "google_takeout" => "Google Takeout",
         "all_sources" => "Todas as fontes",
@@ -391,15 +393,18 @@ fn run_mode_label(value: &str) -> String {
         "auto_takeout" => "busca de Takeout",
         "daily_backup" => "backup diário",
         "dedupe" => "relatório de duplicados",
+        "dedupe_audit" => "auditoria de duplicados do Gmail",
         "ingest_all" => "importação do inbox",
         "photos_and_gmail" => "importação do Takeout",
         "rename_files" => "renomeação de arquivos",
+        "repair_runs" => "encerramento de execuções travadas do Gmail",
         "scan_media" => "indexação de mídia",
         "sync_sources" => "sincronização de fontes",
         "takeout" => "importação do Takeout",
         "recovery_ingest" => "importação de teste",
         "recovery" => "teste de restauração",
         "verify_full" => "verificação integral",
+        "verify_sample" => "verificação por amostra",
         _ => "execução",
     };
     if dry_run {
@@ -1150,6 +1155,45 @@ mod tests {
             }),
             "Teste sintético: concluído em 29/12/2026 12:10 UTC · não é evidência de restauração real."
         );
+        for (code, label) in [
+            ("localvault", "Cofre local"),
+            ("vault", "Cofre"),
+            ("source_sync", "Fontes configuradas"),
+            ("photos_takeout", "Takeout de fotos"),
+            ("gmail", "Gmail"),
+            ("google_takeout", "Google Takeout"),
+            ("all_sources", "Todas as fontes"),
+            ("synthetic", "Teste sintético"),
+            ("recovery", "Teste de restauração"),
+            ("raw_source", "Outra origem"),
+        ] {
+            assert_eq!(super::run_source_label(code), label, "{code}");
+        }
+        for (code, label) in [
+            ("api", "backup do Gmail"),
+            ("auto_takeout", "busca de Takeout"),
+            ("daily_backup", "backup diário"),
+            ("dedupe", "relatório de duplicados"),
+            ("dedupe_audit", "auditoria de duplicados do Gmail"),
+            ("ingest_all", "importação do inbox"),
+            ("photos_and_gmail", "importação do Takeout"),
+            ("rename_files", "renomeação de arquivos"),
+            ("repair_runs", "encerramento de execuções travadas do Gmail"),
+            ("scan_media", "indexação de mídia"),
+            ("sync_sources", "sincronização de fontes"),
+            ("takeout", "importação do Takeout"),
+            ("recovery_ingest", "importação de teste"),
+            ("recovery", "teste de restauração"),
+            ("verify_full", "verificação integral"),
+            ("verify_sample", "verificação por amostra"),
+        ] {
+            assert_eq!(super::run_mode_label(code), label, "{code}");
+        }
+        assert_eq!(
+            super::run_mode_label("verify_sample_dry_run"),
+            "verificação por amostra (simulação)"
+        );
+        assert_eq!(super::run_mode_label("raw_mode"), "execução");
     }
 
     #[test]
