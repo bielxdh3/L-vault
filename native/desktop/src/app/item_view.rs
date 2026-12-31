@@ -12,7 +12,7 @@ use eframe::egui::{self, WidgetInfo, accesskit::Role};
 use super::maintenance_view::Upkeep;
 use super::{DesktopApp, announced, field};
 use crate::dashboard::{ManagedRoots, lexical_path};
-use crate::maintenance::{DELETE, VERIFY, delete_arguments, verify_arguments};
+use crate::maintenance::{DELETE, DELETE_EMAIL, VERIFY, delete_arguments, verify_arguments};
 
 #[derive(Default)]
 pub(super) struct ItemActions {
@@ -796,6 +796,17 @@ impl DesktopApp {
             self.actions
                 .removal
                 .ask(&DELETE, root, arguments, subject, self.program);
+            context.request_repaint();
+        }
+    }
+
+    pub(super) fn ask_email_removal(&mut self, context: &egui::Context, stored: String) {
+        if let Some(root) = self.dashboard_root.clone() {
+            let arguments = delete_arguments(&stored);
+            let subject = Some(subject(&stored));
+            self.actions
+                .removal
+                .ask(&DELETE_EMAIL, root, arguments, subject, self.program);
             context.request_repaint();
         }
     }
@@ -1712,8 +1723,10 @@ mod tests {
         harness.step();
 
         press(&mut harness, "Excluir do cofre: arquivo do e-mail");
+        harness.get_by_role_and_label(Role::Heading, "Excluir a cópia local deste e-mail?");
         harness.get_by_label(
-            "Apaga o arquivo selecionado e o retira do índice. Para um e-mail, também apaga o texto, o HTML e os anexos não compartilhados. Arquivos compartilhados permanecem. Não há como desfazer.",
+            "Apaga só a cópia local: o texto, o HTML e os anexos não compartilhados. \
+             Compartilhados permanecem.",
         );
         assert!(
             harness
@@ -1724,7 +1737,7 @@ mod tests {
         assert!(calls.lock().expect("calls").is_empty());
 
         press(&mut harness, "Excluir do cofre: arquivo do e-mail");
-        press(&mut harness, "Excluir definitivamente");
+        press(&mut harness, "Excluir");
 
         assert_eq!(
             *calls.lock().expect("calls"),
@@ -1779,7 +1792,7 @@ mod tests {
 
         press(&mut harness, "Excluir do cofre: arquivo do e-mail");
         harness
-            .get_by_role_and_label(Role::Button, "Excluir definitivamente")
+            .get_by_role_and_label(Role::Button, "Excluir")
             .click();
         harness.step();
         wait_for_start
@@ -1834,7 +1847,7 @@ mod tests {
 
         press(&mut harness, "Excluir do cofre: arquivo do e-mail");
         harness
-            .get_by_role_and_label(Role::Button, "Excluir definitivamente")
+            .get_by_role_and_label(Role::Button, "Excluir")
             .click();
         harness.step();
         wait_for_start
@@ -1895,7 +1908,7 @@ mod tests {
 
         press(&mut harness, "Excluir do cofre: arquivo do e-mail");
         harness
-            .get_by_role_and_label(Role::Button, "Excluir definitivamente")
+            .get_by_role_and_label(Role::Button, "Excluir")
             .click();
         harness.step();
         wait_for_start

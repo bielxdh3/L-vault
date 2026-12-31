@@ -193,19 +193,35 @@ impl Upkeep {
                 render_outcome(ui, &subject_heading(subject, "Resultado"), answer, false)
             }
             Phase::Asking { program, focus } => {
-                let question = format!("Executar: {}?", job.task.label);
+                let short = job.task == &maintenance::DELETE_EMAIL;
+                let question = if short {
+                    "Excluir a cópia local deste e-mail?".to_owned()
+                } else {
+                    format!("Executar: {}?", job.task.label)
+                };
+                let confirm = if short {
+                    "Excluir"
+                } else {
+                    confirm_label(job.task)
+                };
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     let response = ui.heading(&question);
                     response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &question));
-                    if let Some(subject) = &job.subject {
-                        ui.label(subject);
+                    if short {
+                        if let Some(warning) = job.warning {
+                            ui.label(warning);
+                        }
+                    } else {
+                        if let Some(subject) = &job.subject {
+                            ui.label(subject);
+                        }
+                        if let Some(warning) = job.warning {
+                            ui.label(warning);
+                        }
+                        ui.label(format!("Cofre: {}", job.root.display()));
+                        ui.label(format!("Programa: {}", program.display()));
                     }
-                    if let Some(warning) = job.warning {
-                        ui.label(warning);
-                    }
-                    ui.label(format!("Cofre: {}", job.root.display()));
-                    ui.label(format!("Programa: {}", program.display()));
                     ui.horizontal(|ui| {
                         let cancel = ui.button("Cancelar");
                         if std::mem::take(focus) {
@@ -216,10 +232,7 @@ impl Upkeep {
                             || ui.input(|input| input.key_pressed(egui::Key::Escape))
                         {
                             reply = Some(Reply::Cancel);
-                        } else if ui
-                            .add_enabled(!busy, egui::Button::new(confirm_label(job.task)))
-                            .clicked()
-                        {
+                        } else if ui.add_enabled(!busy, egui::Button::new(confirm)).clicked() {
                             reply = Some(Reply::Confirm(program.clone()));
                         }
                     });
