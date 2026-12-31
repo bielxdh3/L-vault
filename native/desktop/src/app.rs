@@ -7223,10 +7223,7 @@ pub(super) mod tests {
         );
         step_until(&mut harness, |app| !app.settings_failed);
         harness.step();
-        harness.get_by_role_and_label(
-            Role::Label,
-            "Rede: 127.0.0.1:9000. Loopback local em HTTP por padrão.",
-        );
+        harness.get_by_role_and_label(Role::Label, "Rede: 127.0.0.1:9000");
         let _ = std::fs::remove_dir_all(root);
     }
 
