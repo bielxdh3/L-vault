@@ -297,7 +297,7 @@ impl SettingsDraft {
     }
 }
 
-fn json_string(output: &mut String, value: &str) {
+pub(crate) fn json_string(output: &mut String, value: &str) {
     use std::fmt::Write as _;
 
     output.push('"');

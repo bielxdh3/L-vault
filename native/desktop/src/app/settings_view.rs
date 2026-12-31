@@ -2,21 +2,29 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::{Reader, announced, heading, message_card, render_settings};
 use crate::dashboard::DashboardError;
+use crate::oauth::{self, OAuthDraft};
 use crate::runner;
 use crate::settings::{SOURCE_LIMIT, SettingsData, SettingsDraft, TASK_LIMIT};
+
+type OAuthRunner = Arc<dyn Fn(&Path, &Path, &OAuthDraft) -> Result<(), String> + Send + Sync>;
 
 pub(super) struct SettingsView {
     draft: Option<SettingsDraft>,
     password_open: bool,
-    password: String,
+    pub(super) password: String,
     password_confirmation: String,
+    oauth_open: bool,
+    pub(super) oauth: OAuthDraft,
+    pub(super) oauth_runner: OAuthRunner,
     config_save: Reader<()>,
     password_save: Reader<()>,
+    pub(super) oauth_save: Reader<()>,
     notice: Option<(&'static str, bool)>,
 }
 
@@ -27,22 +35,34 @@ impl Default for SettingsView {
             password_open: false,
             password: String::new(),
             password_confirmation: String::new(),
+            oauth_open: false,
+            oauth: OAuthDraft::default(),
+            oauth_runner: Arc::new(oauth::write_gmail_oauth),
             config_save: Reader::new("lvault-settings-write"),
             password_save: Reader::new("lvault-settings-password"),
+            oauth_save: Reader::new("lvault-oauth-write"),
             notice: None,
         }
     }
 }
 
 impl SettingsView {
-    pub(super) fn forget(&mut self) {
-        self.draft = None;
+    /// Drops secrets typed on the screen without touching an open configuration draft.
+    pub(super) fn lock_secrets(&mut self) {
         self.password_open = false;
         self.password.clear();
         self.password_confirmation.clear();
+        self.oauth_open = false;
+        self.oauth = OAuthDraft::default();
         self.notice = None;
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.draft = None;
+        self.lock_secrets();
         self.config_save = Reader::new(self.config_save.name);
         self.password_save = Reader::new(self.password_save.name);
+        self.oauth_save = Reader::new(self.oauth_save.name);
     }
 
     pub(super) fn poll(&mut self, context: &egui::Context) -> bool {
@@ -70,6 +90,20 @@ impl SettingsView {
                 self.notice = Some(("Não foi possível salvar a senha.", false));
             }
         }
+        if let Some(result) = self.oauth_save.poll(context) {
+            if result.is_ok() {
+                self.oauth_open = false;
+                self.oauth = OAuthDraft::default();
+                self.notice = Some(("Credenciais OAuth do Gmail salvas.", true));
+                refresh = true;
+            } else {
+                self.oauth.client_secret.clear();
+                self.notice = Some((
+                    "Não foi possível salvar as credenciais OAuth do Gmail.",
+                    false,
+                ));
+            }
+        }
         refresh
     }
 
@@ -94,12 +128,13 @@ impl SettingsView {
         };
         let mut open_editor = false;
         let mut open_password = false;
+        let mut open_oauth = false;
+        let busy =
+            self.config_save.pending() || self.password_save.pending() || self.oauth_save.pending();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
-                    settings.config.is_some()
-                        && !self.config_save.pending()
-                        && !self.password_save.pending(),
+                    settings.config.is_some() && !busy,
                     egui::Button::new("Editar configuração"),
                 )
                 .clicked()
@@ -108,17 +143,31 @@ impl SettingsView {
             }
             if ui
                 .add_enabled(
-                    !self.password_save.pending(),
+                    !busy && !self.oauth_open,
                     egui::Button::new("Alterar senha"),
                 )
                 .clicked()
             {
                 open_password = true;
             }
+            if ui
+                .add_enabled(
+                    settings.config.is_some()
+                        && self.draft.is_none()
+                        && !busy
+                        && !self.password_open,
+                    egui::Button::new("Configurar OAuth do Gmail"),
+                )
+                .clicked()
+            {
+                open_oauth = true;
+            }
         });
         if open_editor {
             if let Some(config) = settings.config.as_ref() {
                 self.draft = Some(SettingsDraft::from_config(config, root));
+                self.oauth_open = false;
+                self.oauth = OAuthDraft::default();
                 self.notice = None;
             }
         }
@@ -128,12 +177,21 @@ impl SettingsView {
             self.password_open = true;
             self.notice = None;
         }
+        if open_oauth {
+            self.draft = None;
+            self.oauth = OAuthDraft::default();
+            self.oauth_open = true;
+            self.notice = None;
+        }
 
         if self.config_save.pending() {
             announced(ui, "Salvando configurações…");
         }
         if self.password_save.pending() {
             announced(ui, "Salvando senha…");
+        }
+        if self.oauth_save.pending() {
+            announced(ui, "Salvando credenciais OAuth…");
         }
         if let Some((message, success)) = self.notice {
             let response = ui.label(message);
@@ -169,16 +227,10 @@ impl SettingsView {
             let mut save = false;
             ui.horizontal(|ui| {
                 save = ui
-                    .add_enabled(
-                        !self.config_save.pending() && !self.password_save.pending(),
-                        egui::Button::new("Salvar configurações"),
-                    )
+                    .add_enabled(!busy, egui::Button::new("Salvar configurações"))
                     .clicked();
                 cancel_draft = ui
-                    .add_enabled(
-                        !self.config_save.pending() && !self.password_save.pending(),
-                        egui::Button::new("Cancelar edição"),
-                    )
+                    .add_enabled(!busy, egui::Button::new("Cancelar edição"))
                     .clicked();
             });
             egui::ScrollArea::vertical()
@@ -188,13 +240,48 @@ impl SettingsView {
             if save {
                 save_draft = Some(draft.clone());
             }
-        } else {
+        } else if !self.oauth_open {
             render_settings(ui, settings);
         }
         if let Some(draft) = save_draft {
             self.start_config_save(root.to_path_buf(), draft, program);
         } else if cancel_draft {
             self.draft = None;
+            self.notice = None;
+        }
+
+        let mut save_oauth = false;
+        let mut cancel_oauth = false;
+        if self.oauth_open {
+            egui::ScrollArea::vertical()
+                .id_salt("settings-oauth")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    oauth_form(ui, &mut self.oauth);
+                    ui.horizontal(|ui| {
+                        save_oauth = ui
+                            .add_enabled(
+                                !self.oauth_save.pending() && self.oauth.problem().is_none(),
+                                egui::Button::new("Salvar credenciais OAuth"),
+                            )
+                            .clicked();
+                        cancel_oauth = ui
+                            .add_enabled(
+                                !self.oauth_save.pending(),
+                                egui::Button::new("Cancelar OAuth"),
+                            )
+                            .clicked();
+                    });
+                    if let Some(problem) = self.oauth.problem() {
+                        announced(ui, problem);
+                    }
+                });
+        }
+        if save_oauth {
+            self.start_oauth_save(root.to_path_buf(), program);
+        } else if cancel_oauth {
+            self.oauth = OAuthDraft::default();
+            self.oauth_open = false;
             self.notice = None;
         }
 
@@ -206,6 +293,21 @@ impl SettingsView {
             self.password_open = false;
             self.notice = None;
         }
+    }
+
+    fn start_oauth_save(&mut self, root: PathBuf, program: fn() -> Option<PathBuf>) {
+        if let Some(problem) = self.oauth.problem() {
+            self.notice = Some((problem, false));
+            return;
+        }
+        let draft = self.oauth.clone();
+        let runner = self.oauth_runner.clone();
+        self.notice = None;
+        self.oauth_save.start(move || {
+            let program = program().ok_or(DashboardError::RootUnavailable)?;
+            let root = std::path::absolute(&root).unwrap_or(root);
+            runner(&program, &root, &draft).map_err(|_| DashboardError::IndexUnreadable)
+        });
     }
 
     fn start_config_save(
@@ -389,6 +491,19 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
             draft.more_tasks
         ));
     }
+}
+
+fn oauth_form(ui: &mut egui::Ui, draft: &mut OAuthDraft) {
+    ui.add_space(16.0);
+    heading(ui, "OAuth do Gmail");
+    text_field(ui, "Client ID do Gmail", &mut draft.client_id, false);
+    text_field(ui, "Client Secret do Gmail", &mut draft.client_secret, true);
+    text_field(
+        ui,
+        "Projeto do Gmail (opcional)",
+        &mut draft.project_id,
+        false,
+    );
 }
 
 fn password_form(ui: &mut egui::Ui, password: &mut String, confirmation: &mut String) {

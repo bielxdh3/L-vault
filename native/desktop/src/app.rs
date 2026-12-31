@@ -1511,6 +1511,9 @@ impl DesktopApp {
             self.actions.dismiss_open_copy_confirmation();
             self.actions.dismiss_notices();
             self.data_clone.forget_question();
+            if self.screen == Screen::Settings {
+                self.settings_editor.lock_secrets();
+            }
         }
         self.screen = screen;
     }
@@ -2132,7 +2135,7 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
         "Gmail",
         "API do Gmail",
         gmail,
-        "Autorização, credencial e token permanecem manuais e não são lidos.",
+        "O conteúdo dos arquivos de credenciais e token não é lido nesta tela.",
     );
     setting_row(
         ui,
@@ -6591,6 +6594,10 @@ pub(super) mod tests {
         press(&mut harness, "Alterar senha");
         harness.get_by_role_and_label(Role::PasswordInput, "Nova senha");
         harness.get_by_role_and_label(Role::PasswordInput, "Confirmar senha");
+
+        press(&mut harness, "Cancelar senha");
+        press(&mut harness, "Editar configuração");
+        harness.get_by_role_and_label(Role::Button, "Configurar OAuth do Gmail");
     }
 
     #[test]
@@ -6758,6 +6765,238 @@ pub(super) mod tests {
         harness.step();
 
         harness.get_by_role_and_label(Role::Heading, "Configuração indisponível");
+    }
+
+    #[test]
+    fn settings_oauth_form_requires_valid_values_and_keeps_the_secret_out_of_the_arguments() {
+        let calls: Arc<Mutex<Vec<(PathBuf, PathBuf, crate::oauth::OAuthDraft)>>> = Arc::default();
+        let seen = calls.clone();
+        let mut app = settings_app(synthetic_editor_settings());
+        app.program = || Some(PathBuf::from("synthetic-localvault"));
+        app.settings_editor.oauth_runner = Arc::new(move |program, root, draft| {
+            seen.lock()
+                .expect("calls")
+                .push((program.to_owned(), root.to_owned(), draft.clone()));
+            Ok::<(), String>(())
+        });
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1000.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        press(&mut harness, "Configurar OAuth do Gmail");
+        harness.get_by_role_and_label(Role::TextInput, "Client ID do Gmail");
+        harness.get_by_role_and_label(Role::PasswordInput, "Client Secret do Gmail");
+        assert!(disabled(&harness, "Salvar credenciais OAuth"));
+
+        harness.state_mut().settings_editor.oauth = crate::oauth::OAuthDraft {
+            client_id: "synthetic-client.apps.googleusercontent.com".to_owned(),
+            client_secret: "GOCSPX-synthetic-client-secret".to_owned(),
+            project_id: "synthetic-project".to_owned(),
+        };
+        harness.step();
+        harness.get_by_role_and_label(Role::Button, "Salvar credenciais OAuth");
+
+        press(&mut harness, "Salvar credenciais OAuth");
+        step_until(&mut harness, |app| {
+            !app.settings_editor.oauth_save.pending()
+        });
+        harness.step();
+
+        let calls = calls.lock().expect("calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, PathBuf::from("synthetic-localvault"));
+        assert_eq!(
+            calls[0].2.client_id,
+            "synthetic-client.apps.googleusercontent.com"
+        );
+        assert_eq!(calls[0].2.client_secret, "GOCSPX-synthetic-client-secret");
+        drop(calls);
+        harness.get_by_role_and_label(Role::Status, "Credenciais OAuth do Gmail salvas.");
+        assert!(
+            harness
+                .state()
+                .settings_editor
+                .oauth
+                .client_secret
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn settings_oauth_is_closed_while_configuration_is_being_edited() {
+        let mut app = settings_app(synthetic_editor_settings());
+        app.program = || Some(PathBuf::from("synthetic-localvault"));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        press(&mut harness, "Editar configuração");
+        assert!(disabled(&harness, "Configurar OAuth do Gmail"));
+
+        press(&mut harness, "Cancelar edição");
+        assert!(!disabled(&harness, "Configurar OAuth do Gmail"));
+
+        press(&mut harness, "Configurar OAuth do Gmail");
+        harness.state_mut().settings_editor.oauth = crate::oauth::OAuthDraft {
+            client_id: "synthetic-client.apps.googleusercontent.com".to_owned(),
+            client_secret: "GOCSPX-synthetic-client-secret".to_owned(),
+            project_id: String::new(),
+        };
+        harness.step();
+        press(&mut harness, "Editar configuração");
+        assert!(
+            harness
+                .state()
+                .settings_editor
+                .oauth
+                .client_secret
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn settings_draft_survives_leaving_the_screen_and_secrets_are_dropped() {
+        let mut app = settings_app(synthetic_editor_settings());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        press(&mut harness, "Editar configuração");
+        let label = "Endereço do painel";
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .focus();
+        harness.step();
+        harness.key_press(egui::Key::End);
+        harness.step();
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .type_text("x");
+        harness.step();
+        harness.step();
+        press(&mut harness, "Dashboard");
+        press(&mut harness, "Configuração");
+
+        assert_eq!(
+            harness
+                .get_by_role_and_label(Role::TextInput, label)
+                .value(),
+            Some("127.0.0.1x".to_owned())
+        );
+
+        press(&mut harness, "Alterar senha");
+        harness
+            .get_by_role_and_label(Role::PasswordInput, "Nova senha")
+            .type_text("GOCSPX-secret-must-not-remain");
+        harness.step();
+        press(&mut harness, "Dashboard");
+        press(&mut harness, "Configuração");
+        assert!(
+            harness
+                .query_by_role_and_label(Role::PasswordInput, "Nova senha")
+                .is_none()
+        );
+        assert!(harness.state().settings_editor.password.is_empty());
+    }
+
+    #[test]
+    fn settings_oauth_form_reports_a_failed_save_without_echoing_the_secret() {
+        let mut app = settings_app(synthetic_editor_settings());
+        app.program = || Some(PathBuf::from("synthetic-localvault"));
+        app.settings_editor.oauth_runner = Arc::new(|_, _, _| {
+            Err("synthetic failure containing GOCSPX-secret-must-not-appear".to_owned())
+        });
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1000.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        press(&mut harness, "Configurar OAuth do Gmail");
+        harness.state_mut().settings_editor.oauth = crate::oauth::OAuthDraft {
+            client_id: "synthetic-client.apps.googleusercontent.com".to_owned(),
+            client_secret: "GOCSPX-synthetic-client-secret".to_owned(),
+            project_id: String::new(),
+        };
+        harness.step();
+        press(&mut harness, "Salvar credenciais OAuth");
+        step_until(&mut harness, |app| {
+            !app.settings_editor.oauth_save.pending()
+        });
+        harness.step();
+
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Não foi possível salvar as credenciais OAuth do Gmail.",
+        );
+        assert!(
+            harness
+                .query_by_label_contains("GOCSPX-secret-must-not-appear")
+                .is_none()
+        );
+        assert!(
+            harness
+                .state()
+                .settings_editor
+                .oauth
+                .client_secret
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn settings_oauth_form_lets_the_unknown_runner_program_fail_with_a_message() {
+        let mut app = settings_app(synthetic_editor_settings());
+        app.program = || None;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1000.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        press(&mut harness, "Configurar OAuth do Gmail");
+        harness.state_mut().settings_editor.oauth = crate::oauth::OAuthDraft {
+            client_id: "synthetic-client.apps.googleusercontent.com".to_owned(),
+            client_secret: "GOCSPX-synthetic-client-secret".to_owned(),
+            project_id: String::new(),
+        };
+        harness.step();
+        press(&mut harness, "Salvar credenciais OAuth");
+        step_until(&mut harness, |app| {
+            !app.settings_editor.oauth_save.pending()
+        });
+        harness.step();
+
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Não foi possível salvar as credenciais OAuth do Gmail.",
+        );
+    }
+
+    #[test]
+    fn settings_oauth_has_a_1280_pixel_render_in_dark_and_light_at_both_supported_sizes() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                let mut app = settings_app(synthetic_editor_settings());
+                app.program = || Some(PathBuf::from("synthetic-localvault"));
+                app.settings_editor.oauth_runner = Arc::new(|_, _, _| Ok::<(), String>(()));
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(f32::from(width), f32::from(height)))
+                    .with_theme(theme)
+                    .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+                press(&mut harness, "Configurar OAuth do Gmail");
+                harness.state_mut().settings_editor.oauth = crate::oauth::OAuthDraft {
+                    client_id: "synthetic-client.apps.googleusercontent.com".to_owned(),
+                    client_secret: "GOCSPX-synthetic-client-secret".to_owned(),
+                    project_id: "synthetic-project".to_owned(),
+                };
+                harness.step();
+                let image = harness.render().expect("render settings oauth form");
+                assert_eq!(image.dimensions(), (width.into(), height.into()));
+                let name = format!("settings-oauth-{shade}-{width}x{height}.png");
+                if let Some(path) = evidence_path(&name) {
+                    image
+                        .save(path)
+                        .expect("save settings oauth screenshot evidence");
+                }
+            }
+        }
     }
 
     #[test]

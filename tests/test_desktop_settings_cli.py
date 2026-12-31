@@ -170,3 +170,85 @@ def test_empty_viewer_password_from_stdin_does_not_create_a_record(tmp_path: Pat
     assert result.exit_code != 0
     assert load_auth(root) is None
     assert not (root / "config" / "auth.json").exists()
+
+
+def test_gmail_oauth_can_be_written_from_stdin_without_echoing_the_secret(tmp_path: Path):
+    root = tmp_path / "vault"
+    config_dir = root / "config"
+    config_dir.mkdir(parents=True)
+    config_path = config_dir / "config.yaml"
+    original = "gmail:\n  api_enabled: false\n"
+    config_path.write_text(original, encoding="utf-8")
+    secret = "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t"
+
+    result = runner.invoke(
+        app,
+        ["write-gmail-oauth", "--root", str(root), "--from-stdin"],
+        input=json.dumps(
+            {
+                "client_id": " synthetic-client.apps.googleusercontent.com ",
+                "client_secret": f" {secret} ",
+                "project_id": " synthetic-project ",
+            }
+        ),
+    )
+
+    assert result.exit_code == 0, result.output
+    saved = json.loads((config_dir / "google_oauth_client_secret.json").read_text(encoding="utf-8"))
+    assert saved == {
+        "installed": {
+            "client_id": "synthetic-client.apps.googleusercontent.com",
+            "project_id": "synthetic-project",
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+            "client_secret": secret,
+            "redirect_uris": ["http://localhost"],
+        }
+    }
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert config["gmail"]["api_enabled"] is True
+    assert secret not in result.output
+
+
+def test_gmail_oauth_from_stdin_rejects_invalid_or_extra_fields_without_writing(tmp_path: Path):
+    root = tmp_path / "vault"
+    config_dir = root / "config"
+    config_dir.mkdir(parents=True)
+    config_path = config_dir / "config.yaml"
+    config_path.write_text("gmail:\n  api_enabled: false\n", encoding="utf-8")
+    secret = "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ot-be-echoed"
+    for payload in [
+        "not JSON",
+        json.dumps({"client_id": "synthetic-client.apps.googleusercontent.com"}),
+        json.dumps({"client_id": "synthetic-client.apps.googleusercontent.com", "client_secret": secret, "extra": True}),
+        json.dumps({"client_id": "synthetic-client", "client_secret": secret}),
+        json.dumps({"client_id": "synthetic-client.apps.googleusercontent.com", "client_secret": "short"}),
+    ]:
+        result = runner.invoke(
+            app,
+            ["write-gmail-oauth", "--root", str(root), "--from-stdin"],
+            input=payload,
+        )
+
+        assert result.exit_code != 0
+        assert secret not in result.output
+        assert not (config_dir / "google_oauth_client_secret.json").exists()
+        assert yaml.safe_load(config_path.read_text(encoding="utf-8"))["gmail"]["api_enabled"] is False
+
+
+def test_gmail_oauth_from_stdin_does_not_accept_credential_options(tmp_path: Path):
+    result = runner.invoke(
+        app,
+        [
+            "write-gmail-oauth",
+            "--root",
+            str(tmp_path / "vault"),
+            "--from-stdin",
+            "--client-id",
+            "synthetic-client.apps.googleusercontent.com",
+        ],
+        input="{}",
+    )
+
+    assert result.exit_code != 0

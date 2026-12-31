@@ -5,6 +5,7 @@ pub mod gmail;
 pub mod health;
 pub mod history;
 pub mod maintenance;
+pub mod oauth;
 pub mod photos;
 pub mod protection;
 pub mod resilience;
