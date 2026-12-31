@@ -31,6 +31,7 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - The Dashboard recovery center is a keyboard-reachable disclosure whose header carries the overall state (`Evidências atuais` or `Requer atenção`). It reports one short plain-Portuguese freshness row per item (daily backup, full verification, replica, real restore drill): never-run items show only the name and situation, and items with a run show the name, situation and date, without placeholder fields, raw evidence-source names, reason codes or duplicate gap rows; free/minimum space with a low-space warning; incomplete or flagged runs with translated source, mode and status labels; stale interruptions; the latest synthetic recovery test, explicitly not restore evidence; and the validated restore-drill result, with failure stages in plain Portuguese. Synthetic restoration is never shown as real restoration, and a failed or absent durable drill remains explicit. Source freshness, gaps, capacity and runs come from the same `recovery_dashboard_data` projection used by the web Dashboard. At 900×620, Tab reaches every recovery row and scrolls the focused row into view, while the recent-files heading and the start of that list stay inside the window.
 - Layout is checked at 900×620 and 1280×800. Selected navigation text contrast is checked in light and dark themes.
 - Manutenção lists the command-line routines for integrity, source intake (including `Importar inbox`, the web panel's `ingest-all`), Gmail upkeep, media indexing and scheduled tasks. Each one asks for confirmation (focus starts on Cancelar), then shows the exit status and the last lines of its log. Installing scheduled tasks needs the app to be run as administrator. The tests replace the command line; no real routine or task registration runs. Its renders are in the CI artifact and are not committed.
+- "Criar cofre" is in the shared header after "Abrir cofre" in the keyboard order; the window shell shows the folder picker. Choosing a folder asks for confirmation with Cancel focused, creates the vault with `init`, and opens it only after success. Errors are shown as a Status message and can be dismissed. "Buscar no conteúdo" is in Fotos e vídeos, focuses its query field, disables "Buscar" while empty or running, announces progress, and lists plain results, empty results or a short failure message. Tab reaches each result title and scrolls it into view.
 
 ## Dashboard file actions (CI artifact only)
 
@@ -49,6 +50,12 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - `data-clone-dark` renders the native screen with a synthetic vault and synthetic source, target, and protected-disk labels.
 - The view shows the readiness check and the typed confirmation requirement. It does not run the provider or touch a physical disk.
 - Both 1280×800 and 900×620 renders are published in the CI artifact and are not committed.
+
+## Vault creation and content search (CI artifact only)
+
+- `create-vault-confirm-dark` renders the shared header after choosing a folder for "Criar cofre". Cancel is focused and the command line has not run yet. Confirming runs `init --root <folder>`, which creates the vault folders, configuration and empty index while keeping any existing configuration. The desktop flow does not set the web panel password. The tests replace the command line; no real vault is created.
+- `semantic-search-dark` renders "Buscar no conteúdo" inside Fotos e vídeos with synthetic plain-text results. A query runs `semantic-search --root <folder> --top-k 10 -- <query>` through the command line, with an empty or oversized query never sent. Results show only a file or message title, its kind and a snippet; source references, scores and technical fields are not shown. With the default configuration it reads only the local index, with no embedding download or credentials. The tests replace the command line; the JSON contract is also parsed and bounded in unit tests.
+- Both states are captured at 1280×800 and 900×620. Their screenshots are published in the CI artifact and are not committed.
 
 ## Validation limits
 

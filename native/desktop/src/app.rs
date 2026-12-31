@@ -19,18 +19,22 @@ use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
 
 mod clone_view;
+mod create_view;
 mod item_view;
 mod maintenance_view;
 mod photos_view;
 mod resilience_view;
+mod search_view;
 mod settings_view;
 mod transfer_view;
 
 use clone_view::DataCloneView;
+use create_view::CreateVault;
 use item_view::{ItemActions, TemporaryCopies};
 use maintenance_view::Upkeep;
 use photos_view::Photos;
 use resilience_view::ResilienceView;
+use search_view::SearchView;
 use settings_view::SettingsView;
 use transfer_view::Transfers;
 
@@ -219,6 +223,8 @@ pub struct DesktopApp {
     message_read: Reader<GmailMessage>,
     focus_back: bool,
     photos: Photos,
+    search: SearchView,
+    creation: CreateVault,
     transfers: Transfers,
     data_clone: DataCloneView,
     upkeep: Upkeep,
@@ -247,6 +253,8 @@ pub struct DesktopApp {
     followed_at: Instant,
     // Set by the open button; the window shell shows the dialog, as only it has the parent handle.
     open_requested: bool,
+    // Set by the create button; the window shell shows the folder picker.
+    create_requested: bool,
 }
 
 enum DashboardState {
@@ -312,6 +320,8 @@ impl Default for DesktopApp {
             message_read: Reader::new("lvault-gmail-message"),
             focus_back: false,
             photos: Photos::default(),
+            search: SearchView::default(),
+            creation: CreateVault::default(),
             transfers: Transfers::default(),
             data_clone: DataCloneView::default(),
             upkeep: Upkeep::default(),
@@ -332,6 +342,7 @@ impl Default for DesktopApp {
             probe: Reader::new("lvault-probe"),
             followed_at: Instant::now(),
             open_requested: false,
+            create_requested: false,
         }
     }
 }
@@ -426,8 +437,16 @@ impl DesktopApp {
                 if ui.add_enabled(!loading, egui::Button::new(label)).clicked() {
                     self.open_requested = true;
                 }
+                if ui
+                    .add_enabled(!self.creation.busy(), egui::Button::new("Criar cofre"))
+                    .clicked()
+                {
+                    self.create_requested = true;
+                }
             });
         });
+        let program = self.program;
+        self.creation.show(ui, program);
         if self.shows_an_old_read() {
             announced(ui, NOT_UPDATED);
         }
@@ -1108,6 +1127,16 @@ impl DesktopApp {
         }
     }
 
+    fn choose_create_root(&mut self, parent: &eframe::Frame) {
+        if let Some(root) = rfd::FileDialog::new()
+            .set_parent(parent)
+            .set_title("Criar cofre L-Vault")
+            .pick_folder()
+        {
+            self.creation.choose(root);
+        }
+    }
+
     fn choose_save_copy(&mut self, parent: &eframe::Frame) -> bool {
         let Some(request) = self.actions.take_save_request() else {
             return false;
@@ -1198,6 +1227,8 @@ impl DesktopApp {
         self.message_read = Reader::new(self.message_read.name);
         self.probe = Reader::new(self.probe.name);
         self.photos.leave();
+        self.search.forget();
+        self.creation.forget();
         self.program_read = Reader::new(self.program_read.name);
         self.watch = Watch::default();
         self.preparing = None;
@@ -1317,6 +1348,11 @@ impl DesktopApp {
 
     fn poll_reads(&mut self, context: &egui::Context) {
         self.follow_runs(context);
+        if let Some(root) = self.creation.poll(context) {
+            self.load_root(root);
+            context.request_repaint();
+        }
+        self.search.poll(context);
         self.transfers.poll(context);
         self.data_clone.poll(context);
         self.upkeep.poll(context);
@@ -1632,6 +1668,10 @@ impl eframe::App for DesktopApp {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| DesktopApp::ui(self, ui));
         if std::mem::take(&mut self.open_requested) {
             self.choose_root(frame);
+            ui.ctx().request_repaint();
+        }
+        if std::mem::take(&mut self.create_requested) {
+            self.choose_create_root(frame);
             ui.ctx().request_repaint();
         }
         if self.choose_save_copy(frame) {
@@ -3125,9 +3165,9 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
-        // Twelve navigation buttons, the resilience disclosure, and the open action precede the
-        // 25 rows.
-        for _ in 0..39 {
+        // Twelve navigation buttons, the resilience disclosure, and the two header actions precede
+        // the 25 rows.
+        for _ in 0..40 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3526,8 +3566,8 @@ pub(super) mod tests {
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
-        // Twelve navigation buttons, the open action, nine checks, four indicators and one run.
-        for _ in 0..27 {
+        // Twelve navigation buttons, two header actions, nine checks, four indicators and one run.
+        for _ in 0..28 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3551,7 +3591,7 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), health_app());
 
         // Past the last run, which the test above reaches, the one indexed origin and the replica.
-        for _ in 0..30 {
+        for _ in 0..31 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -3710,7 +3750,7 @@ pub(super) mod tests {
                     health_app(),
                 );
             // To the end of the list, where the replica and what is not evaluated are.
-            for _ in 0..26 {
+            for _ in 0..27 {
                 harness.key_press(egui::Key::Tab);
                 harness.run();
             }
@@ -4421,7 +4461,7 @@ pub(super) mod tests {
         let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
 
         // Navigation, header actions, filters and paging come first.
-        for _ in 0..44 {
+        for _ in 0..50 {
             harness.key_press(egui::Key::Tab);
             // A focused timeline row requests scrolling; let egui apply that before the next Tab.
             harness.run_steps(2);
@@ -5565,8 +5605,8 @@ pub(super) mod tests {
                 history_app(Screen::Reports, 12),
             );
 
-        // Twelve navigation buttons, the open action, twelve runs and one error.
-        for _ in 0..26 {
+        // Twelve navigation buttons, two header actions, twelve runs and one error.
+        for _ in 0..27 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -5596,8 +5636,8 @@ pub(super) mod tests {
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
         assert!(harness.query_by_label_contains("causa real").is_none());
 
-        // Twelve navigation buttons, the open action, one run, one error and then its details.
-        for _ in 0..16 {
+        // Twelve navigation buttons, two header actions, one run, one error and then its details.
+        for _ in 0..17 {
             harness.key_press(egui::Key::Tab);
             harness.run();
         }
@@ -6928,8 +6968,8 @@ pub(super) mod tests {
         let (app, launches, _) = vault_app(Screen::Backups, "keyboard");
         let mut harness = harness_for(app);
 
-        // Twelve navigation buttons, refresh, open and then the first routine.
-        for _ in 0..15 {
+        // Twelve navigation buttons, refresh, open, create and then the first routine.
+        for _ in 0..16 {
             harness.key_press(egui::Key::Tab);
             harness.step();
         }
@@ -7218,7 +7258,7 @@ pub(super) mod tests {
                 settings_app(synthetic_settings()),
             );
 
-        for _ in 0..64 {
+        for _ in 0..65 {
             harness.key_press(egui::Key::Tab);
             harness.run();
             if harness
@@ -7537,7 +7577,7 @@ pub(super) mod tests {
                 },
             );
             let name = format!("health-sources-dark-{width}x{height}.png");
-            render_evidence(app, egui::Theme::Dark, (width, height), 23, &name);
+            render_evidence(app, egui::Theme::Dark, (width, height), 24, &name);
         }
     }
 

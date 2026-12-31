@@ -275,6 +275,12 @@ impl DesktopApp {
 
     pub(super) fn photos_content(&mut self, ui: &mut egui::Ui) {
         self.header(ui, "Fotos e vídeos");
+        if self.search.open {
+            let program = self.program;
+            self.search
+                .show(ui, self.dashboard_root.as_deref(), program);
+            return;
+        }
         if self.photos.opened.is_some() {
             self.photo_content(ui);
             return;
@@ -287,6 +293,17 @@ impl DesktopApp {
                 "Nenhum cofre aberto",
                 "Abra um cofre para ver as fotos e os vídeos.",
             );
+            return;
+        }
+        let mut search = false;
+        if self.dashboard_root.is_some() {
+            ui.horizontal(|ui| {
+                search = ui.button("Buscar no conteúdo").clicked();
+            });
+            ui.add_space(8.0);
+        }
+        if search {
+            self.search.begin();
             return;
         }
         // A card no longer listed, or a page that failed, hands the focus to the filter button.
