@@ -94,6 +94,9 @@ pub const TASKS: [Task; 17] = [
 
 // Not in `TASKS`: each needs something chosen on its own screen.
 
+/// Shown in the confirmation of `auto-takeout` when it moves the ZIPs from the sources.
+pub const TAKEOUT_MOVE_WARNING: &str = "Move os ZIPs do Takeout das pastas de origem.";
+
 /// Deletes one stored file; `delete_arguments` names it.
 pub const DELETE: Task = Task {
     flags: &["--yes"],

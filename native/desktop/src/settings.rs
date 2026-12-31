@@ -393,6 +393,28 @@ pub(crate) fn vault_text(root: &Path, parts: &[&str]) -> VaultFile {
     }
 }
 
+// `auto_takeout` moves the Takeout ZIPs from their source folders only when
+// `safety.never_delete_sources` is false in Python's `bool()` sense.
+pub(crate) fn takeout_moves_sources(root: &Path) -> bool {
+    let VaultFile::Text(text) = vault_text(root, &["config", "config.yaml"]) else {
+        return false;
+    };
+    let Some(document) = yaml::load_config(text.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    let safety = match &document {
+        Yaml::Hash(_) => match &document["safety"] {
+            safety @ Yaml::Hash(_) => safety,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    match &safety["never_delete_sources"] {
+        Yaml::BadValue => false,
+        value => !truthy(value),
+    }
+}
+
 // Only whether the four fields are there, asked of a JSON object as `auth.py` asks: a whole, strict
 // JSON file. SQLite's parser is the one at hand, and it bounds the nesting itself.
 fn is_password_record(text: &str) -> bool {
@@ -1203,5 +1225,29 @@ mod tests {
 
         draft.tasks[0].days_text.clear();
         assert!(draft.to_json().is_err());
+    }
+
+    #[test]
+    fn takeout_moves_sources_follows_python_truth_of_never_delete_sources() {
+        let root =
+            std::env::temp_dir().join(format!("lvault-settings-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("config")).expect("create synthetic config folder");
+        let config = root.join("config/config.yaml");
+        assert!(!takeout_moves_sources(&root));
+
+        let cases = [
+            ("safety:\n  never_delete_sources: true\n", false),
+            ("safety:\n  never_delete_sources: false\n", true),
+            ("safety: {}\n", false),
+            ("safety:\n  never_delete_sources: 'false'\n", false),
+            ("safety:\n  never_delete_sources: 0\n", true),
+            ("safety:\n  never_delete_sources: ''\n", true),
+        ];
+        for (text, moves) in cases {
+            fs::write(&config, text).expect("write synthetic config");
+            assert_eq!(takeout_moves_sources(&root), moves, "{text}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
