@@ -3305,7 +3305,7 @@ pub(super) mod tests {
                     for label in [
                         "Espaço livre: 10.0 GB · mínimo: 20.0 GB",
                         "Frescor por origem",
-                        "Teste sintético: ok em 29/12/2026 12:10 UTC · não é evidência de restauração real.",
+                        "Teste sintético: concluído em 29/12/2026 12:10 UTC · não é evidência de restauração real.",
                     ] {
                         let shown = harness.get_by_label(label).rect();
                         assert!(
@@ -3332,7 +3332,7 @@ pub(super) mod tests {
                 }
 
                 if width == 900 && shade == "dark" {
-                    let last = "Teste sintético: ok em 29/12/2026 12:10 UTC · não é evidência de restauração real.";
+                    let last = "Teste sintético: concluído em 29/12/2026 12:10 UTC · não é evidência de restauração real.";
                     harness
                         .get_by_label("Centro de recuperação · Requer atenção")
                         .focus();

@@ -188,37 +188,7 @@ fn show_recovery(ui: &mut egui::Ui, recovery: &RecoveryData) {
             ui.add_space(8.0);
             ui.label("Frescor por origem");
             for (label, source) in recovery_sources(recovery) {
-                let timestamp = source
-                    .timestamp
-                    .as_deref()
-                    .map(readable_or_raw)
-                    .unwrap_or_else(|| "não registrado".to_owned());
-                let age = match source.age_days {
-                    Some(days) if days.is_finite() => format!("{days} dias"),
-                    _ => "não disponível".to_owned(),
-                };
-                focusable_recovery_label(
-                    ui,
-                    format!(
-                        "{label}: {} · fonte: {} · concluído em: {timestamp} · idade: {age}",
-                        state_label(&source.status),
-                        source.evidence_source
-                    ),
-                );
-            }
-            if !recovery.gaps.is_empty() {
-                ui.label("Lacunas de frescor");
-                for gap in &recovery.gaps {
-                    focusable_recovery_label(
-                        ui,
-                        format!(
-                            "{}: {} — {}",
-                            recovery_source_label(&gap.source),
-                            state_label(&gap.status),
-                            gap.reason
-                        ),
-                    );
-                }
+                focusable_recovery_label(ui, recovery_source_row(label, source));
             }
             focusable_recovery_label(
                 ui,
@@ -268,13 +238,58 @@ fn recovery_sources(recovery: &RecoveryData) -> [(&'static str, &RecoverySource)
     ]
 }
 
-fn recovery_source_label(key: &str) -> &'static str {
-    match key {
-        "daily_backup" => "Backup diário",
-        "full_verification" => "Verificação integral",
-        "replica" => "Réplica",
-        "restore_drill" => "Teste de restauração",
-        _ => "—",
+fn recovery_source_row(label: &'static str, source: &RecoverySource) -> String {
+    let timestamp = source
+        .timestamp
+        .as_deref()
+        .map(readable_or_raw)
+        .unwrap_or_else(|| "não registrado".to_owned());
+    let age = match source.age_days {
+        Some(days) if days.is_finite() => format!("{days} dias"),
+        _ => "não disponível".to_owned(),
+    };
+    let reason = if source.status == "current" {
+        None
+    } else {
+        recovery_reason_label(&source.reason)
+    }
+    .map(|reason| format!(" · {reason}"))
+    .unwrap_or_default();
+    format!(
+        "{label}: {}{reason} · concluído em: {timestamp} · idade: {age}",
+        state_label(&source.status)
+    )
+}
+
+fn recovery_reason_label(reason: &str) -> Option<&'static str> {
+    match reason {
+        "evidence_stale" => Some("fora do prazo"),
+        "backup_run_missing" => Some("nenhum backup registrado"),
+        "backup_run_failed" => Some("o último backup não foi bem-sucedido"),
+        "backup_run_incomplete" => Some("o último backup não terminou"),
+        "capture_manifest_missing" => Some("backup sem manifesto"),
+        "capture_evidence_failed" => Some("não foi possível conferir o backup"),
+        "capture_evidence_unknown" => Some("conferência do backup desconhecida"),
+        "verification_run_missing" => Some("nenhuma verificação registrada"),
+        "verification_run_failed" => Some("a última verificação não foi bem-sucedida"),
+        "verification_run_incomplete" => Some("a última verificação não terminou"),
+        "replica_status_missing" | "replica_not_configured" => Some("réplica não configurada"),
+        "replica_unavailable" => Some("réplica indisponível"),
+        "replica_manifest_stale" => Some("réplica desatualizada"),
+        "replica_manifest_failed" => Some("a última réplica não terminou corretamente"),
+        "replica_status_unrecognized" => Some("situação da réplica desconhecida"),
+        "replica_manifest_verification_missing" => Some("réplica sem conferência do manifesto"),
+        "replica_manifest_verification_invalid" => Some("conferência da réplica inválida"),
+        "replica_timestamp_missing" => Some("réplica sem data"),
+        "restore_evidence_missing" => Some("nenhum teste real registrado"),
+        "restore_drill_failed" => Some("o último teste não foi bem-sucedido"),
+        "restore_status_unrecognized" => Some("resultado do teste desconhecido"),
+        "synthetic_restore_evidence_not_real" => {
+            Some("resultado sintético não conta como restauração real")
+        }
+        "timestamp_missing_or_invalid" => Some("data ausente ou inválida"),
+        "timestamp_in_future" => Some("data no futuro"),
+        _ => None,
     }
 }
 
@@ -291,12 +306,50 @@ fn restore_drill_label(summary: &RestoreDrillSummary) -> String {
             "desatualizado · {} arquivo(s) verificado(s).",
             summary.verified_count
         ),
-        "failed" => match &summary.failure_summary {
-            Some(failure) => format!("falhou · {failure}."),
-            None => "falhou.".to_owned(),
-        },
+        "failed" => summary
+            .failure_summary
+            .as_deref()
+            .and_then(restore_failure_label)
+            .unwrap_or_else(|| "falhou.".to_owned()),
         _ => "desconhecido · sem evidência durável validada.".to_owned(),
     }
+}
+
+fn restore_failure_label(summary: &str) -> Option<String> {
+    let rest = summary.strip_prefix("Failed stage: ")?;
+    let (stage, file_class) = match rest.split_once(" (") {
+        Some((stage, file_class)) => (stage, file_class.strip_suffix(')')),
+        None => (rest, None),
+    };
+    let stage = match stage {
+        "preflight" => "preparação",
+        "ingestion" => "importação",
+        "integrity" => "integridade",
+        "restore" => "restauração",
+        "verification" => "verificação",
+        "cleanup" => "limpeza",
+        _ => return None,
+    };
+    let file_class = file_class.and_then(|class| match class {
+        "photo" => Some("fotos"),
+        "video" => Some("vídeos"),
+        "email" => Some("e-mails"),
+        "gmail-attachment" => Some("anexos do Gmail"),
+        "takeout-archive" => Some("arquivos do Takeout"),
+        "mailbox" => Some("caixas de e-mail"),
+        "indexed-file" => Some("arquivos do cofre"),
+        "vault-index" => Some("índice do cofre"),
+        "restore-output" => Some("saída da restauração"),
+        "temporary-storage" => Some("armazenamento temporário"),
+        "restored-file" => Some("arquivos restaurados"),
+        "photo-ingestion" => Some("fotos importadas"),
+        "email-ingestion" => Some("e-mails importados"),
+        _ => None,
+    });
+    Some(match file_class {
+        Some(file_class) => format!("falhou na etapa de {stage} de {file_class}."),
+        None => format!("falhou na etapa de {stage}."),
+    })
 }
 
 fn incomplete_run_label(run: &IncompleteRun) -> String {
@@ -306,13 +359,65 @@ fn incomplete_run_label(run: &IncompleteRun) -> String {
     };
     format!(
         "{} · {} · {} · início: {} · conclusão: {} · falhas: {}",
-        run.source,
-        run.mode,
-        run.status,
+        run_source_label(&run.source),
+        run_mode_label(&run.mode),
+        run_status_label(&run.status),
         readable_or_raw(&run.started_at),
         finished,
         run.failed_count
     )
+}
+
+fn run_source_label(value: &str) -> &'static str {
+    match value {
+        "localvault" => "Cofre local",
+        "vault" => "Verificação do cofre",
+        "gmail" => "Gmail",
+        "google_takeout" => "Google Takeout",
+        "all_sources" => "Todas as fontes",
+        "synthetic" => "Teste sintético",
+        "recovery" => "Teste de restauração",
+        _ => "Outra origem",
+    }
+}
+
+fn run_mode_label(value: &str) -> String {
+    let (value, dry_run) = match value.strip_suffix("_dry_run") {
+        Some(base) => (base, true),
+        None => (value, false),
+    };
+    let label = match value {
+        "api" => "backup do Gmail",
+        "auto_takeout" => "busca de Takeout",
+        "daily_backup" => "backup diário",
+        "dedupe" => "relatório de duplicados",
+        "ingest_all" => "importação do inbox",
+        "photos_and_gmail" => "importação do Takeout",
+        "rename_files" => "renomeação de arquivos",
+        "scan_media" => "indexação de mídia",
+        "sync_sources" => "sincronização de fontes",
+        "takeout" => "importação do Takeout",
+        "recovery_ingest" => "importação de teste",
+        "recovery" => "teste de restauração",
+        "verify_full" => "verificação integral",
+        _ => "execução",
+    };
+    if dry_run {
+        format!("{label} (simulação)")
+    } else {
+        label.to_owned()
+    }
+}
+
+fn run_status_label(value: &str) -> &'static str {
+    match value {
+        "ok" => "concluída",
+        "warning" => "com avisos",
+        "failed" => "falhou",
+        "interrupted" => "interrompida",
+        "running" => "em andamento",
+        _ => "situação desconhecida",
+    }
 }
 
 fn synthetic_test_label(test: &SyntheticTest) -> String {
@@ -321,10 +426,15 @@ fn synthetic_test_label(test: &SyntheticTest) -> String {
         .as_deref()
         .map(readable_or_raw)
         .unwrap_or_else(|| "data não registrada".to_owned());
-    format!(
-        "Teste sintético: {} em {} · não é evidência de restauração real.",
-        test.status, finished
-    )
+    let status = match test.status.as_str() {
+        "ok" => "concluído",
+        "warning" => "com avisos",
+        "failed" => "falhou",
+        "interrupted" => "interrompido",
+        "running" => "em andamento",
+        _ => "situação desconhecida",
+    };
+    format!("Teste sintético: {status} em {finished} · não é evidência de restauração real.")
 }
 
 fn readable_or_raw(timestamp: &str) -> String {
@@ -817,29 +927,44 @@ mod tests {
         harness.get_by_label("Execuções incompletas: 1 · interrupções antigas: 2");
         harness.get_by_label("Frescor por origem");
         harness.get_by_label(
-            "Backup diário: atual · fonte: backup_runs + backup_manifests.run_id · concluído em: 29/12/2026 12:00 UTC · idade: 1.5 dias",
+            "Backup diário: atual · concluído em: 29/12/2026 12:00 UTC · idade: 1.5 dias",
         );
         harness.get_by_label(
-            "Verificação integral: ausente · fonte: backup_runs[source=vault,mode=verify_full] · concluído em: não registrado · idade: não disponível",
+            "Verificação integral: ausente · nenhuma verificação registrada · concluído em: não registrado · idade: não disponível",
         );
         harness.get_by_label(
-            "Réplica: falhou · fonte: replica_status manifest · concluído em: não registrado · idade: não disponível",
+            "Réplica: falhou · a última réplica não terminou corretamente · concluído em: não registrado · idade: não disponível",
         );
         harness.get_by_label(
-            "Teste de restauração: desconhecido · fonte: durable restore-drill record · concluído em: 29/12/2026 13:00 UTC · idade: não disponível",
+            "Teste de restauração: desconhecido · resultado sintético não conta como restauração real · concluído em: 29/12/2026 13:00 UTC · idade: não disponível",
         );
-        harness.get_by_label("Lacunas de frescor");
-        harness.get_by_label("Verificação integral: ausente — verification_run_missing");
-        harness.get_by_label("Réplica: falhou — replica_manifest_failed");
+        assert!(harness.query_by_label("Lacunas de frescor").is_none());
+        assert!(
+            harness
+                .query_by_label(
+                    "Backup diário: atual · fonte: backup_runs + backup_manifests.run_id · concluído em: 29/12/2026 12:00 UTC · idade: 1.5 dias"
+                )
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_label("Verificação integral: ausente — verification_run_missing")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_label("Réplica: falhou — replica_manifest_failed")
+                .is_none()
+        );
         harness.get_by_label(
             "Teste de restauração real: desconhecido · resultado sintético não conta como restauração real.",
         );
         harness.get_by_label("Execuções incompletas ou sinalizadas");
         harness.get_by_label(
-            "localvault · daily_backup · failed · início: 29/12/2026 12:00 UTC · conclusão: 29/12/2026 12:05 UTC · falhas: 3",
+            "Cofre local · backup diário · falhou · início: 29/12/2026 12:00 UTC · conclusão: 29/12/2026 12:05 UTC · falhas: 3",
         );
         harness.get_by_label(
-            "Teste sintético: ok em 29/12/2026 12:10 UTC · não é evidência de restauração real.",
+            "Teste sintético: concluído em 29/12/2026 12:10 UTC · não é evidência de restauração real.",
         );
 
         harness
@@ -911,6 +1036,120 @@ mod tests {
                 .is_none()
         );
         harness.get_by_label("Teste de restauração real: aprovado · 2 arquivo(s) verificado(s).");
+    }
+
+    #[test]
+    fn recovery_rows_translate_reasons_failures_and_run_codes() {
+        use crate::resilience::{
+            IncompleteRun, RecoverySource, RestoreDrillSummary, SyntheticTest,
+        };
+
+        let source =
+            |status: &str, reason: &str, timestamp: Option<&str>, age_days: Option<f64>| {
+                RecoverySource {
+                    status: status.to_owned(),
+                    evidence_source: "raw-source-name".to_owned(),
+                    timestamp: timestamp.map(str::to_owned),
+                    max_age_days: 30,
+                    age_days,
+                    reason: reason.to_owned(),
+                }
+            };
+        assert_eq!(
+            super::recovery_source_row(
+                "Backup diário",
+                &source(
+                    "current",
+                    "evidence_current",
+                    Some("2026-12-29T12:00:00+00:00"),
+                    Some(1.5),
+                ),
+            ),
+            "Backup diário: atual · concluído em: 29/12/2026 12:00 UTC · idade: 1.5 dias"
+        );
+        assert_eq!(
+            super::recovery_source_row(
+                "Verificação integral",
+                &source("missing", "verification_run_missing", None, None),
+            ),
+            "Verificação integral: ausente · nenhuma verificação registrada · concluído em: não registrado · idade: não disponível"
+        );
+        assert_eq!(
+            super::recovery_source_row(
+                "Réplica",
+                &source("failed", "replica_manifest_failed", None, None),
+            ),
+            "Réplica: falhou · a última réplica não terminou corretamente · concluído em: não registrado · idade: não disponível"
+        );
+        assert_eq!(
+            super::recovery_source_row(
+                "Teste de restauração",
+                &source("unknown", "restore_status_unrecognized", None, None),
+            ),
+            "Teste de restauração: desconhecido · resultado do teste desconhecido · concluído em: não registrado · idade: não disponível"
+        );
+        assert_eq!(
+            super::recovery_source_row("Réplica", &source("failed", "raw_reason_code", None, None),),
+            "Réplica: falhou · concluído em: não registrado · idade: não disponível"
+        );
+        assert!(
+            super::recovery_source_row(
+                "Teste de restauração",
+                &source("failed", "restore_drill_failed", None, None),
+            )
+            .starts_with("Teste de restauração: falhou · o último teste não foi bem-sucedido")
+        );
+        assert_eq!(
+            super::restore_failure_label("Failed stage: restore (photo)").as_deref(),
+            Some("falhou na etapa de restauração de fotos.")
+        );
+        assert_eq!(
+            super::restore_failure_label("Failed stage: verification").as_deref(),
+            Some("falhou na etapa de verificação.")
+        );
+        assert_eq!(
+            super::restore_failure_label("Failed stage: restore (unknown-class)").as_deref(),
+            Some("falhou na etapa de restauração.")
+        );
+        assert_eq!(super::restore_failure_label("raw failure"), None);
+        assert_eq!(
+            super::restore_drill_label(&RestoreDrillSummary {
+                status: "failed".to_owned(),
+                verified_count: 0,
+                failure_summary: Some("Failed stage: restore (photo)".to_owned()),
+                synthetic: false,
+            }),
+            "falhou na etapa de restauração de fotos."
+        );
+        assert_eq!(
+            super::incomplete_run_label(&IncompleteRun {
+                source: "localvault".to_owned(),
+                mode: "daily_backup".to_owned(),
+                status: "failed".to_owned(),
+                started_at: "2026-12-29T12:00:00+00:00".to_owned(),
+                finished_at: Some("2026-12-29T12:05:00+00:00".to_owned()),
+                failed_count: 3,
+            }),
+            "Cofre local · backup diário · falhou · início: 29/12/2026 12:00 UTC · conclusão: 29/12/2026 12:05 UTC · falhas: 3"
+        );
+        assert_eq!(
+            super::incomplete_run_label(&IncompleteRun {
+                source: "google_takeout".to_owned(),
+                mode: "ingest_all_dry_run".to_owned(),
+                status: "warning".to_owned(),
+                started_at: "2026-12-29T12:00:00+00:00".to_owned(),
+                finished_at: None,
+                failed_count: 1,
+            }),
+            "Google Takeout · importação do inbox (simulação) · com avisos · início: 29/12/2026 12:00 UTC · conclusão: não concluída · falhas: 1"
+        );
+        assert_eq!(
+            super::synthetic_test_label(&SyntheticTest {
+                status: "ok".to_owned(),
+                finished_at: Some("2026-12-29T12:10:00+00:00".to_owned()),
+            }),
+            "Teste sintético: concluído em 29/12/2026 12:10 UTC · não é evidência de restauração real."
+        );
     }
 
     #[test]

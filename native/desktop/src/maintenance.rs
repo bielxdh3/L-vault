@@ -42,7 +42,7 @@ const MEDIA: &str = "Fotos, vídeos e busca";
 const AUTOMATION: &str = "Tarefas agendadas";
 
 /// In screen order; the tasks of a group are together.
-pub const TASKS: [Task; 17] = [
+pub const TASKS: [Task; 18] = [
     task(INTEGRITY, "Testar recuperação do cofre", "recovery-drill"),
     Task {
         rootless: true,
@@ -68,6 +68,7 @@ pub const TASKS: [Task; 17] = [
         "Importar Takeout de fotos e Gmail",
         "ingest-takeout",
     ),
+    task(SOURCES, "Importar inbox", "ingest-all"),
     task(SOURCES, "Abrir as caixas de entrada", "open-inboxes"),
     task(GMAIL, "Auditar duplicados do Gmail", "gmail-dedupe-audit"),
     task(GMAIL, "Renomear arquivos de e-mail", "rename-gmail-files"),
