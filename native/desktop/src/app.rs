@@ -661,8 +661,8 @@ impl DesktopApp {
             self.open_message(id);
             ui.ctx().request_repaint();
         }
-        if let Some(stored) = remove {
-            self.ask_email_removal(ui.ctx(), stored);
+        if let Some((stored, target)) = remove {
+            self.ask_email_removal(ui.ctx(), stored, target);
             ui.ctx().request_repaint();
         }
     }
@@ -712,8 +712,8 @@ impl DesktopApp {
             self.actions.request_save_copy(root, source);
             ui.ctx().request_repaint();
         }
-        if let Some(stored) = remove {
-            self.ask_email_removal(ui.ctx(), stored);
+        if let Some((stored, target)) = remove {
+            self.ask_email_removal(ui.ctx(), stored, target);
         }
         if back.clicked() {
             self.actions.removal.dismiss();
@@ -2681,13 +2681,13 @@ fn or_else<'a>(text: &'a str, fallback: &'a str) -> &'a str {
     if text.is_empty() { fallback } else { text }
 }
 
-// Returns the message the user asked to open and the stored path of the one to delete.
+// Returns the message the user asked to open, and the stored path and name of the one to delete.
 fn gmail_list(
     ui: &mut egui::Ui,
     data: &GmailData,
     focus: &mut Option<i64>,
     removable: bool,
-) -> (Option<i64>, Option<String>) {
+) -> (Option<i64>, Option<(String, String)>) {
     if data.items.is_empty() {
         ui.label("Nenhum e-mail encontrado com esses filtros.");
         return (None, None);
@@ -2734,7 +2734,7 @@ fn gmail_list(
                         if let Some(path) = &item.path
                             && item_view::delete_button(ui, &name, removable)
                         {
-                            remove = Some(path.clone());
+                            remove = Some((path.clone(), name));
                         }
                     });
                 });
@@ -2759,13 +2759,13 @@ const CUT_NOTICE: &str = "O arquivo é grande demais e só o começo foi lido; o
                           incompleto ou faltar. Confira o original.";
 const UNREAD_NOTICE: &str = "Não foi possível ler o arquivo desta mensagem.";
 
-// Returns the file the user asked to open or save and the stored path of the one to delete.
+// Returns the file the user asked to open or save and the stored path and name of the one to delete.
 fn render_message(
     ui: &mut egui::Ui,
     message: &GmailMessage,
     removable: bool,
     save_enabled: bool,
-) -> (Option<PathBuf>, Option<PathBuf>, Option<String>) {
+) -> (Option<PathBuf>, Option<PathBuf>, Option<(String, String)>) {
     let (mut open, mut save, mut remove) = (None, None, None);
     egui::ScrollArea::vertical()
         .id_salt(("gmail-message", message.id))
@@ -2802,7 +2802,8 @@ fn render_message(
             if let Some(stored) = &message.path
                 && item_view::delete_button(ui, "arquivo do e-mail", removable)
             {
-                remove = Some(stored.clone());
+                let sender = or_else(&message.sender, "(remetente desconhecido)");
+                remove = Some((stored.clone(), format!("{subject}, de {sender}")));
             }
             if !message.attachments.is_empty() {
                 ui.add_space(12.0);
@@ -4391,7 +4392,11 @@ pub(super) mod tests {
         }
         harness.step();
 
-        harness.get_by_role_and_label(Role::Heading, "Excluir a cópia local deste e-mail?");
+        harness.get_by_role_and_label(
+            Role::Heading,
+            "Excluir a cópia local deste e-mail? Orçamento sintético, de Ana <ana@example.invalid>",
+        );
+        harness.get_by_label("Orçamento sintético, de Ana <ana@example.invalid>");
         harness.get_by_label(
             "Apaga só a cópia local: o texto, o HTML e os anexos não compartilhados. \
              Compartilhados permanecem.",
@@ -4438,6 +4443,75 @@ pub(super) mod tests {
         );
         let result = format!("Arquivo: {stored} — Resultado: terminou com erro (código 1).");
         harness.get_by_role_and_label(Role::Status, &result);
+    }
+
+    #[test]
+    fn gmail_list_confirmation_names_the_chosen_row() {
+        let mut app = gmail_app();
+        app.program = || Some(PathBuf::from("synthetic-localvault"));
+        let second_path = "C:/synthetic-vault/vault/segundo.eml";
+        let list = app.gmail.as_mut().expect("list");
+        list.items.push(gmail::GmailSummary {
+            id: 8,
+            sender: "Caio <caio@example.invalid>".to_owned(),
+            subject: "Contrato sintético".to_owned(),
+            snippet: "Assinado".to_owned(),
+            date: "Sat, 7 Feb 2026 11:00:00 -0300".to_owned(),
+            path: Some(second_path.to_owned()),
+            ..list.items[0].clone()
+        });
+        list.total = 2;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        app.actions.removal.runner = Arc::new(move |_, _, task, arguments| {
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect();
+            seen.lock().expect("calls").push((task.command, arguments));
+            Ok(crate::maintenance::Outcome {
+                code: Some(1),
+                output: "synthetic answer".to_owned(),
+                log: PathBuf::from("synthetic.log"),
+            })
+        });
+        let mut harness = harness_for(app);
+        harness.step();
+
+        let target = "Contrato sintético, de Caio <caio@example.invalid>";
+        harness
+            .get_by_role_and_label(Role::Button, &format!("Excluir do cofre: {target}"))
+            .click();
+        for _ in 0..500 {
+            harness.step();
+            if harness.state().actions.removal.settled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        harness.step();
+
+        harness.get_by_role_and_label(
+            Role::Heading,
+            &format!("Excluir a cópia local deste e-mail? {target}"),
+        );
+        harness.get_by_label(target);
+        harness
+            .get_by_role_and_label(Role::Button, "Excluir")
+            .click();
+        for _ in 0..500 {
+            harness.step();
+            if harness.state().actions.removal.idle() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        harness.step();
+
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            [("delete-file", vec!["--".to_owned(), second_path.to_owned()])]
+        );
     }
 
     #[test]

@@ -28,6 +28,8 @@ struct Job {
     // What was chosen on the screen, and how the question names it.
     arguments: Vec<OsString>,
     subject: Option<String>,
+    // Names the e-mail on the short deletion question, so a list row cannot be confused.
+    target: Option<String>,
     warning: Option<&'static str>,
     phase: Phase,
 }
@@ -153,6 +155,7 @@ impl Upkeep {
         root: PathBuf,
         arguments: Vec<OsString>,
         subject: Option<String>,
+        target: Option<String>,
         program: impl FnOnce() -> Option<PathBuf> + Send + 'static,
     ) {
         self.search.start(move || Ok(program()));
@@ -170,6 +173,7 @@ impl Upkeep {
             root,
             arguments,
             subject,
+            target,
             warning,
             phase,
         });
@@ -199,6 +203,11 @@ impl Upkeep {
                 } else {
                     format!("Executar: {}?", job.task.label)
                 };
+                let target = if short { job.target.as_deref() } else { None };
+                let accessible = match target {
+                    Some(target) => format!("{question} {target}"),
+                    None => question.clone(),
+                };
                 let confirm = if short {
                     "Excluir"
                 } else {
@@ -207,8 +216,11 @@ impl Upkeep {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     let response = ui.heading(&question);
-                    response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &question));
+                    response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &accessible));
                     if short {
+                        if let Some(target) = target {
+                            ui.label(target);
+                        }
                         if let Some(warning) = job.warning {
                             ui.label(warning);
                         }
@@ -373,7 +385,7 @@ impl DesktopApp {
         }
 
         if let Some(task) = asked {
-            self.upkeep.ask(task, root, Vec::new(), None, program);
+            self.upkeep.ask(task, root, Vec::new(), None, None, program);
             ui.ctx().request_repaint();
         } else {
             self.upkeep.answer(ui.ctx(), reply);

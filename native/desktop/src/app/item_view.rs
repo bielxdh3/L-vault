@@ -795,18 +795,28 @@ impl DesktopApp {
             let subject = Some(subject(&stored));
             self.actions
                 .removal
-                .ask(&DELETE, root, arguments, subject, self.program);
+                .ask(&DELETE, root, arguments, subject, None, self.program);
             context.request_repaint();
         }
     }
 
-    pub(super) fn ask_email_removal(&mut self, context: &egui::Context, stored: String) {
+    pub(super) fn ask_email_removal(
+        &mut self,
+        context: &egui::Context,
+        stored: String,
+        target: String,
+    ) {
         if let Some(root) = self.dashboard_root.clone() {
             let arguments = delete_arguments(&stored);
             let subject = Some(subject(&stored));
-            self.actions
-                .removal
-                .ask(&DELETE_EMAIL, root, arguments, subject, self.program);
+            self.actions.removal.ask(
+                &DELETE_EMAIL,
+                root,
+                arguments,
+                subject,
+                Some(target),
+                self.program,
+            );
             context.request_repaint();
         }
     }
@@ -838,9 +848,14 @@ impl DesktopApp {
                 Ok(arguments) => {
                     actions.problem = None;
                     let subject = Some(format!("Backup número {}", actions.run.trim()));
-                    actions
-                        .verify
-                        .ask(&VERIFY, root.clone(), arguments, subject, self.program);
+                    actions.verify.ask(
+                        &VERIFY,
+                        root.clone(),
+                        arguments,
+                        subject,
+                        None,
+                        self.program,
+                    );
                     ui.ctx().request_repaint();
                 }
                 Err(problem) => actions.problem = Some(problem),
@@ -1723,7 +1738,11 @@ mod tests {
         harness.step();
 
         press(&mut harness, "Excluir do cofre: arquivo do e-mail");
-        harness.get_by_role_and_label(Role::Heading, "Excluir a cópia local deste e-mail?");
+        harness.get_by_role_and_label(
+            Role::Heading,
+            "Excluir a cópia local deste e-mail? \
+             Orçamento sintético, de (remetente desconhecido)",
+        );
         harness.get_by_label(
             "Apaga só a cópia local: o texto, o HTML e os anexos não compartilhados. \
              Compartilhados permanecem.",
