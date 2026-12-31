@@ -2195,7 +2195,13 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     } else {
         "Desativada"
     };
-    setting_row(ui, "indexação de texto", "Indexação de texto", text_index, "");
+    setting_row(
+        ui,
+        "indexação de texto",
+        "Indexação de texto",
+        text_index,
+        "",
+    );
 
     ui.add_space(20.0);
     heading(ui, "Agendamento configurado");

@@ -283,7 +283,11 @@ mod tests {
         assert!(harness.state().dashboard_root.is_none());
         press(&mut harness, "Fechar");
         harness.step();
-        assert!(harness.query_by_label("Não foi possível criar o cofre.").is_none());
+        assert!(
+            harness
+                .query_by_label("Não foi possível criar o cofre.")
+                .is_none()
+        );
         assert!(
             harness
                 .get_by_role_and_label(Role::Button, "Criar cofre")
