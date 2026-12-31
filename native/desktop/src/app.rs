@@ -3264,6 +3264,62 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn dashboard_recovery_center_has_a_1280_pixel_render() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280, 800), (900, 620)] {
+                let mut app = DesktopApp::default();
+                app.dashboard_root = Some(PathBuf::from("C:/synthetic-vault"));
+                app.dashboard = DashboardState::Loaded(DashboardData::default());
+                app.resilience.data = Some(resilience_view::fixture());
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(width as f32, height as f32))
+                    .with_theme(theme)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        app,
+                    );
+                harness.run();
+                harness
+                    .get_by_label("Centro de recuperação · Requer atenção")
+                    .click();
+                harness.step();
+
+                if width == 1280 {
+                    for label in [
+                        "Espaço livre: 10.0 GB · mínimo: 20.0 GB",
+                        "Frescor por origem",
+                        "Teste sintético: ok em 29/12/2026 12:10 UTC · não é evidência de restauração real.",
+                    ] {
+                        let shown = harness.get_by_label(label).rect();
+                        assert!(
+                            shown.bottom() <= height as f32,
+                            "{label} is below the recovery center viewport at {width}x{height}: {shown:?}"
+                        );
+                        assert!(
+                            shown.right() <= width as f32,
+                            "{label} extends past the recovery center viewport at {width}x{height}: {shown:?}"
+                        );
+                    }
+                }
+
+                let image = harness
+                    .render()
+                    .expect("render the dashboard recovery center");
+                assert_eq!(image.dimensions(), (width as u32, height as u32));
+                if let Some(path) = evidence_path(&format!(
+                    "dashboard-recovery-{shade}-{width}x{height}.png"
+                )) {
+                    image
+                        .save(path)
+                        .expect("save dashboard recovery screenshot evidence");
+                }
+            }
+        }
+    }
+
     fn synthetic_health() -> HealthData {
         HealthData {
             free_bytes: Some(120 * 1_073_741_824),

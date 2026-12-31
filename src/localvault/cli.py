@@ -721,8 +721,11 @@ def dashboard_resilience(root: Path = root_option()):
 
     data = recovery_dashboard_data(paths(root))
     score = data["resilience_score"]
+    freshness = data["freshness"]
+    filesystem = data["filesystem"]
+    synthetic_test = data["latest_synthetic_test"]
     payload = {
-        "schema": 1,
+        "schema": 2,
         "score": score.score,
         "topology": {"score": score.topology.score, "max_score": score.topology.max_score},
         "backup_evidence": {
@@ -750,6 +753,66 @@ def dashboard_resilience(root: Path = root_option()):
             for item in score.deductions
         ],
         "advisory_note": score.advisory_note,
+        "recovery": {
+            "freshness": {
+                "healthy": bool(freshness["healthy"]),
+                "sources": {
+                    key: {
+                        field: freshness["sources"][key].get(field)
+                        for field in (
+                            "status",
+                            "evidence_source",
+                            "timestamp",
+                            "max_age_days",
+                            "age_days",
+                            "reason",
+                        )
+                    }
+                    for key in ("daily_backup", "full_verification", "replica", "restore_drill")
+                },
+                "gaps": [
+                    {
+                        "source": gap["source"],
+                        "status": gap["status"],
+                        "reason": gap["reason"],
+                    }
+                    for gap in freshness["gaps"]
+                ],
+            },
+            "filesystem": {
+                "free_bytes": filesystem["free_bytes"],
+                "minimum_free_bytes": filesystem["minimum_free_bytes"],
+                "low_space": bool(filesystem["low_space"]),
+            },
+            "minimum_free_gb": data["minimum_free_gb"],
+            "stale_interrupted_run_count": data["stale_interrupted_run_count"],
+            "incomplete_runs": [
+                {
+                    field: run.get(field)
+                    for field in (
+                        "source",
+                        "mode",
+                        "status",
+                        "started_at",
+                        "finished_at",
+                        "failed_count",
+                    )
+                }
+                for run in data["incomplete_runs"]
+            ],
+            "latest_synthetic_test": (
+                {
+                    "status": synthetic_test["status"],
+                    "finished_at": synthetic_test["finished_at"],
+                }
+                if synthetic_test is not None
+                else None
+            ),
+            "restore_drill": {
+                field: data["restore_drill"].get(field)
+                for field in ("status", "verified_count", "failure_summary", "synthetic")
+            },
+        },
     }
     print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
