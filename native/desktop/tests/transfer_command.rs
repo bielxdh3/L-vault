@@ -107,6 +107,6 @@ fn an_incomplete_plan_without_errors_says_what_was_left_behind() {
     assert!(
         report
             .status_text()
-            .contains(".localvault_replica_staging_")
+            .is_some_and(|status| status.contains(".localvault_replica_staging_"))
     );
 }

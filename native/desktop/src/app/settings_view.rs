@@ -25,7 +25,7 @@ pub(super) struct SettingsView {
     config_save: Reader<()>,
     password_save: Reader<()>,
     pub(super) oauth_save: Reader<()>,
-    notice: Option<(&'static str, bool)>,
+    notice: Option<&'static str>,
 }
 
 impl Default for SettingsView {
@@ -70,10 +70,10 @@ impl SettingsView {
         if let Some(result) = self.config_save.poll(context) {
             if result.is_ok() {
                 self.draft = None;
-                self.notice = Some(("Configurações salvas.", true));
+                self.notice = None;
                 refresh = true;
             } else {
-                self.notice = Some(("Não foi possível salvar as configurações.", false));
+                self.notice = Some("Não foi possível salvar as configurações.");
             }
         }
         if let Some(result) = self.password_save.poll(context) {
@@ -81,27 +81,21 @@ impl SettingsView {
             self.password_confirmation.clear();
             if result.is_ok() {
                 self.password_open = false;
-                self.notice = Some((
-                    "Senha alterada. As sessões do painel web foram invalidadas.",
-                    true,
-                ));
+                self.notice = None;
                 refresh = true;
             } else {
-                self.notice = Some(("Não foi possível salvar a senha.", false));
+                self.notice = Some("Não foi possível salvar a senha.");
             }
         }
         if let Some(result) = self.oauth_save.poll(context) {
             if result.is_ok() {
                 self.oauth_open = false;
                 self.oauth = OAuthDraft::default();
-                self.notice = Some(("Credenciais OAuth do Gmail salvas.", true));
+                self.notice = None;
                 refresh = true;
             } else {
                 self.oauth.client_secret.clear();
-                self.notice = Some((
-                    "Não foi possível salvar as credenciais OAuth do Gmail.",
-                    false,
-                ));
+                self.notice = Some("Não foi possível salvar as credenciais OAuth do Gmail.");
             }
         }
         refresh
@@ -193,12 +187,9 @@ impl SettingsView {
         if self.oauth_save.pending() {
             announced(ui, "Salvando credenciais OAuth…");
         }
-        if let Some((message, success)) = self.notice {
+        if let Some(message) = self.notice {
             let response = ui.label(message);
             response.widget_info(|| WidgetInfo::labeled(Role::Status, true, message));
-            if success {
-                ui.add_space(4.0);
-            }
         }
 
         let mut save_password = false;
@@ -297,7 +288,7 @@ impl SettingsView {
 
     fn start_oauth_save(&mut self, root: PathBuf, program: fn() -> Option<PathBuf>) {
         if let Some(problem) = self.oauth.problem() {
-            self.notice = Some((problem, false));
+            self.notice = Some(problem);
             return;
         }
         let draft = self.oauth.clone();
@@ -319,7 +310,7 @@ impl SettingsView {
         let input = match draft.to_json() {
             Ok(input) => input,
             Err(error) => {
-                self.notice = Some((error, false));
+                self.notice = Some(error);
                 return;
             }
         };
@@ -330,7 +321,7 @@ impl SettingsView {
 
     fn start_password_save(&mut self, root: PathBuf, program: fn() -> Option<PathBuf>) {
         if self.password != self.password_confirmation {
-            self.notice = Some(("As senhas não conferem.", false));
+            self.notice = Some("As senhas não conferem.");
             return;
         }
         let mut input = std::mem::take(&mut self.password);
@@ -374,6 +365,15 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
     text_field(ui, "Porta", &mut draft.port, false);
     ui.checkbox(&mut draft.tls_enabled, "Habilitar TLS");
     ui.checkbox(&mut draft.allow_lan, "Permitir acesso pela rede local");
+    if !matches!(draft.host.as_str(), "127.0.0.1" | "localhost") {
+        if !draft.allow_lan {
+            ui.label(
+                "Atenção: a linha de comando recusa exposição não-loopback sem permitir a rede local.",
+            );
+        } else if !draft.tls_enabled {
+            ui.label("Atenção: exposição não-loopback sem TLS será recusada.");
+        }
+    }
     file_path_field(
         ui,
         "Certificado TLS",
@@ -392,7 +392,6 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
     ui.add_space(16.0);
     heading(ui, "Gmail");
     ui.checkbox(&mut draft.gmail_api_enabled, "Habilitar API do Gmail");
-    ui.label("O conteúdo dos arquivos de credenciais e token nunca é lido nesta tela.");
     file_path_field(
         ui,
         "Arquivo de credenciais Gmail",
@@ -509,7 +508,7 @@ fn oauth_form(ui: &mut egui::Ui, draft: &mut OAuthDraft) {
 fn password_form(ui: &mut egui::Ui, password: &mut String, confirmation: &mut String) {
     ui.add_space(16.0);
     heading(ui, "Alterar senha do painel web");
-    ui.label("A senha atual nunca é exibida. As sessões existentes serão invalidadas.");
+    ui.label("As sessões existentes serão invalidadas.");
     text_field(ui, "Nova senha", password, true);
     text_field(ui, "Confirmar senha", confirmation, true);
 }

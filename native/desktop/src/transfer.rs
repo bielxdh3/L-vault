@@ -116,22 +116,23 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn status_text(&self) -> &'static str {
+    pub fn status_text(&self) -> Option<&'static str> {
         match self.status.as_str() {
             // A replica plan is also incomplete, with no error, over what a failed copy left.
-            "incomplete" if self.errors.is_empty() => {
+            "incomplete" if self.errors.is_empty() => Some(
                 "Uma cópia anterior que falhou deixou uma pasta temporária \
-                 (.localvault_replica_staging_…) ao lado do destino."
+                     (.localvault_replica_staging_…) ao lado do destino.",
+            ),
+            "planned" | "completed" => None,
+            "stale" => {
+                Some("Há itens que sumiram da origem; as cópias no destino são preservadas.")
             }
-            "planned" => "Plano pronto. Nada foi copiado.",
-            "stale" => "Há itens que sumiram da origem; as cópias no destino são preservadas.",
-            "completed" => "Concluído e verificado.",
-            "partial" => "Concluído em parte: há itens com erro.",
-            "incomplete" => "Incompleto: veja os erros.",
-            "rejected" => "Recusado pelas proteções da linha de comando.",
-            "low_space" => "Sem espaço livre suficiente no destino.",
-            "lock_conflict" => "Há um backup em andamento neste cofre.",
-            _ => "Situação desconhecida.",
+            "partial" => Some("Concluído em parte: há itens com erro."),
+            "incomplete" => Some("Incompleto: veja os erros."),
+            "rejected" => Some("Recusado pelas proteções da linha de comando."),
+            "low_space" => Some("Sem espaço livre suficiente no destino."),
+            "lock_conflict" => Some("Há um backup em andamento neste cofre."),
+            _ => Some("Situação desconhecida."),
         }
     }
 }
@@ -220,6 +221,31 @@ pub fn parse(kind: Kind, execute: bool, output: &str) -> Option<Report> {
         errors,
         executable,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Report;
+
+    #[test]
+    fn planned_and_completed_copies_have_no_normal_status_text() {
+        for status in ["planned", "completed"] {
+            let report = Report {
+                status: status.to_owned(),
+                ..Report::default()
+            };
+
+            assert_eq!(report.status_text(), None);
+        }
+        let blocked = Report {
+            status: "low_space".to_owned(),
+            ..Report::default()
+        };
+        assert_eq!(
+            blocked.status_text(),
+            Some("Sem espaço livre suficiente no destino.")
+        );
+    }
 }
 
 /// Runs one step and waits for it. The output goes to a file in the vault's logs, so closing the

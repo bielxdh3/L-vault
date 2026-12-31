@@ -274,7 +274,7 @@ impl DesktopApp {
     }
 
     pub(super) fn photos_content(&mut self, ui: &mut egui::Ui) {
-        self.header(ui, "Fotos e vídeos", "Mídias guardadas no cofre.");
+        self.header(ui, "Fotos e vídeos");
         if self.photos.opened.is_some() {
             self.photo_content(ui);
             return;
@@ -726,9 +726,7 @@ fn item_detail(
                     picture(ui, texture, name, egui::vec2(width, 360.0));
                 }
                 None if reading => loading_card(ui),
-                None if item.video => {
-                    ui.label("Para assistir, abra o vídeo no aplicativo padrão.");
-                }
+                None if item.video => {}
                 None => {
                     ui.label("Prévia indisponível.");
                 }

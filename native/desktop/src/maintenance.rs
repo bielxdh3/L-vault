@@ -17,23 +17,18 @@ const MISMATCHES_SHOWN: usize = 20;
 pub struct Task {
     pub group: &'static str,
     pub label: &'static str,
-    pub detail: &'static str,
+    pub warning: Option<&'static str>,
     pub command: &'static str,
     pub flags: &'static [&'static str],
     /// The command line takes no `--root` for it.
     pub rootless: bool,
 }
 
-const fn task(
-    group: &'static str,
-    label: &'static str,
-    command: &'static str,
-    detail: &'static str,
-) -> Task {
+const fn task(group: &'static str, label: &'static str, command: &'static str) -> Task {
     Task {
         group,
         label,
-        detail,
+        warning: None,
         command,
         flags: &[],
         rootless: false,
@@ -48,117 +43,52 @@ const AUTOMATION: &str = "Tarefas agendadas";
 
 /// In screen order; the tasks of a group are together.
 pub const TASKS: [Task; 17] = [
-    task(
-        INTEGRITY,
-        "Testar recuperação do cofre",
-        "recovery-drill",
-        "Restaura uma amostra do cofre em uma pasta temporária e confere os arquivos.",
-    ),
+    task(INTEGRITY, "Testar recuperação do cofre", "recovery-drill"),
     Task {
         rootless: true,
         ..task(
             INTEGRITY,
             "Testar o mecanismo de recuperação",
             "recovery-test",
-            "Ensaio com arquivos de exemplo; não lê o cofre.",
         )
     },
-    task(
-        INTEGRITY,
-        "Limpar o índice de arquivos ausentes",
-        "repair-index",
-        "Remove do índice o que não está mais no disco. Confira antes se os discos estão ligados.",
-    ),
-    task(
-        INTEGRITY,
-        "Relatar duplicados",
-        "dedupe",
-        "Gera o relatório de arquivos repetidos. Não apaga nada.",
-    ),
-    task(
-        SOURCES,
-        "Copiar das fontes configuradas",
-        "sync-sources",
-        "Copia os arquivos reconhecidos das pastas de origem.",
-    ),
-    task(
-        SOURCES,
-        "Buscar Takeout nas fontes",
-        "auto-takeout",
-        "Move os ZIPs válidos do Google Takeout das fontes e importa cada um uma vez.",
-    ),
+    Task {
+        warning: Some("Confira antes se os discos estão ligados."),
+        ..task(
+            INTEGRITY,
+            "Limpar o índice de arquivos ausentes",
+            "repair-index",
+        )
+    },
+    task(INTEGRITY, "Relatar duplicados", "dedupe"),
+    task(SOURCES, "Copiar das fontes configuradas", "sync-sources"),
+    task(SOURCES, "Buscar Takeout nas fontes", "auto-takeout"),
     task(
         SOURCES,
         "Importar Takeout de fotos e Gmail",
         "ingest-takeout",
-        "Importa o que está na caixa de entrada do Takeout.",
     ),
-    task(
-        SOURCES,
-        "Abrir as caixas de entrada",
-        "open-inboxes",
-        "Abre no Explorador as pastas onde colocar arquivos para importar.",
-    ),
-    task(
-        GMAIL,
-        "Auditar duplicados do Gmail",
-        "gmail-dedupe-audit",
-        "Gera um relatório de mensagens repetidas e órfãs. Não apaga nada.",
-    ),
-    task(
-        GMAIL,
-        "Renomear arquivos de e-mail",
-        "rename-gmail-files",
-        "Dá nomes legíveis aos arquivos .eml já importados.",
-    ),
+    task(SOURCES, "Abrir as caixas de entrada", "open-inboxes"),
+    task(GMAIL, "Auditar duplicados do Gmail", "gmail-dedupe-audit"),
+    task(GMAIL, "Renomear arquivos de e-mail", "rename-gmail-files"),
     task(
         GMAIL,
         "Encerrar execuções travadas do Gmail",
         "gmail-repair-runs",
-        "Marca como aviso as execuções paradas há mais de seis horas.",
     ),
-    task(
-        MEDIA,
-        "Indexar mídia já presente",
-        "scan-media",
-        "Registra fotos e vídeos que já estão nas pastas do cofre.",
-    ),
-    task(
-        MEDIA,
-        "Atualizar o índice de busca",
-        "semantic-index",
-        "Reconstrói os índices de texto, OCR e transcrição habilitados na configuração.",
-    ),
-    task(
-        AUTOMATION,
-        "Listar tarefas agendadas",
-        "schedule-list",
-        "Mostra as tarefas do L-Vault registradas no Windows.",
-    ),
-    task(
-        AUTOMATION,
-        "Gerar os scripts de agendamento",
-        "schedule",
-        "Escreve os scripts no cofre para revisão; não registra nada.",
-    ),
+    task(MEDIA, "Indexar mídia já presente", "scan-media"),
+    task(MEDIA, "Atualizar o índice de busca", "semantic-index"),
+    task(AUTOMATION, "Listar tarefas agendadas", "schedule-list"),
+    task(AUTOMATION, "Gerar os scripts de agendamento", "schedule"),
     Task {
         flags: &["--yes"],
-        ..task(
-            AUTOMATION,
-            "Instalar tarefas agendadas",
-            "schedule-install",
-            "Registra no Windows as tarefas da configuração. Exige abrir o L-Vault como \
-             administrador.",
-        )
+        warning: Some("Exige abrir o L-Vault como administrador."),
+        ..task(AUTOMATION, "Instalar tarefas agendadas", "schedule-install")
     },
     Task {
         flags: &["--yes"],
-        ..task(
-            AUTOMATION,
-            "Remover tarefas agendadas",
-            "schedule-remove",
-            "Retira do Windows as tarefas do L-Vault. Pode exigir abrir como administrador.",
-        )
+        warning: Some("Pode exigir abrir como administrador."),
+        ..task(AUTOMATION, "Remover tarefas agendadas", "schedule-remove")
     },
 ];
 
@@ -167,12 +97,11 @@ pub const TASKS: [Task; 17] = [
 /// Deletes one stored file; `delete_arguments` names it.
 pub const DELETE: Task = Task {
     flags: &["--yes"],
-    ..task(
-        MEDIA,
-        "Excluir arquivo do cofre",
-        "delete-file",
-        "Apaga o arquivo selecionado e o retira do índice. Para um e-mail, também apaga o texto, o HTML e os anexos não compartilhados. Arquivos compartilhados permanecem. Não há como desfazer.",
-    )
+    warning: Some(
+        "Apaga o arquivo selecionado e o retira do índice. Para um e-mail, também apaga o texto, o HTML e os anexos não compartilhados. \
+         Arquivos compartilhados permanecem. Não há como desfazer.",
+    ),
+    ..task(MEDIA, "Excluir arquivo do cofre", "delete-file")
 };
 
 /// Checks what one daily backup sealed; `verify_arguments` names the run.
@@ -180,7 +109,6 @@ pub const VERIFY: Task = task(
     INTEGRITY,
     "Verificar manifesto do backup",
     "verify-backup-manifest",
-    "Confere os arquivos registrados naquele backup. Não altera nada.",
 );
 
 // A manifest with thousands of mismatches answers in one long line.
@@ -323,7 +251,7 @@ mod tests {
         let task = Task {
             group: "Clone de dados",
             label: "Operação do clone de dados",
-            detail: "Consulta de estado",
+            warning: None,
             command: "data-clone-status",
             flags: &[],
             rootless: false,
