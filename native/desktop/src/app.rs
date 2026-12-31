@@ -4408,6 +4408,8 @@ pub(super) mod tests {
             .click();
         harness.step();
         assert!(calls.lock().expect("calls").is_empty());
+        // Let the next frame lay the list out without the dismissed card before clicking again.
+        harness.step();
 
         harness.get_by_role_and_label(Role::Button, delete).click();
         for _ in 0..500 {
