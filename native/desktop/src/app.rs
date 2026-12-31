@@ -6881,7 +6881,7 @@ pub(super) mod tests {
             harness
                 .get_by_role_and_label(Role::TextInput, label)
                 .value(),
-            Some("syntheticx".to_owned())
+            Some("127.0.0.1x".to_owned())
         );
 
         press(&mut harness, "Alterar senha");
