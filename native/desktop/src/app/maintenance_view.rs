@@ -184,7 +184,7 @@ impl Upkeep {
                 &subject_heading(subject, "Executando… Fechar a janela não interrompe."),
             ),
             Phase::Done(answer) => {
-                render_outcome(ui, &subject_heading(subject, "Resultado"), answer)
+                render_outcome(ui, &subject_heading(subject, "Resultado"), answer, false)
             }
             Phase::Asking { program, focus } => {
                 let question = format!("Executar: {}?", job.task.label);
@@ -234,7 +234,7 @@ impl Upkeep {
                         job.subject.as_deref(),
                         &format!("{} em {}", job.task.label, job.root.display()),
                     );
-                    render_outcome(ui, &heading, answer);
+                    render_outcome(ui, &heading, answer, true);
                 }
                 _ => announced(
                     ui,
@@ -321,7 +321,7 @@ impl DesktopApp {
                         job.subject.as_deref(),
                         &format!("{} em {}", job.task.label, job.root.display()),
                     );
-                    render_outcome(ui, &heading, answer);
+                    render_outcome(ui, &heading, answer, true);
                 }
                 _ => announced(
                     ui,
@@ -370,7 +370,12 @@ fn confirm_label(task: &Task) -> &'static str {
     }
 }
 
-fn render_outcome(ui: &mut egui::Ui, heading: &str, answer: &Result<Outcome, String>) {
+fn render_outcome(
+    ui: &mut egui::Ui,
+    heading: &str,
+    answer: &Result<Outcome, String>,
+    show_heading: bool,
+) {
     let outcome = match answer {
         Ok(outcome) => outcome,
         Err(error) => return announced(ui, &format!("{heading}: {error}")),
@@ -389,6 +394,10 @@ fn render_outcome(ui: &mut egui::Ui, heading: &str, answer: &Result<Outcome, Str
     }
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
+        if show_heading {
+            let response = ui.heading(heading);
+            response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, heading));
+        }
         if !outcome.output.is_empty() {
             ui.add(egui::Label::new(egui::RichText::new(&outcome.output).monospace()).wrap());
         }
@@ -527,6 +536,32 @@ mod tests {
                 .query_by_label("Resultado: terminou. Confira a resposta abaixo.")
                 .is_none()
         );
+        harness.get_by_label("synthetic answer");
+    }
+
+    #[test]
+    fn a_successful_routine_from_another_vault_keeps_its_name_and_root() {
+        let (mut app, _) = app();
+        app.upkeep.runner = Arc::new(|_, _, _, _| {
+            Ok(Outcome {
+                code: Some(0),
+                output: "synthetic answer".to_owned(),
+                log: PathBuf::from("synthetic.log"),
+            })
+        });
+        let mut harness = harness(app, 1160.0, 760.0, egui::Theme::Dark);
+        harness.step();
+        press(&mut harness, "Testar recuperação do cofre");
+        press(&mut harness, "Executar");
+
+        let source = PathBuf::from("C:/synthetic-vault");
+        let heading = format!("Testar recuperação do cofre em {}", source.display());
+        harness
+            .state_mut()
+            .load_root(PathBuf::from("C:/another-vault"));
+        harness.step();
+
+        harness.get_by_role_and_label(Role::Heading, &heading);
         harness.get_by_label("synthetic answer");
     }
 
