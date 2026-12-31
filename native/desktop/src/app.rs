@@ -390,7 +390,7 @@ impl DesktopApp {
     }
 
     // Title and vault actions shared by all screens.
-    fn header(&mut self, ui: &mut egui::Ui, title: &'static str, subtitle: &str) {
+    fn header(&mut self, ui: &mut egui::Ui, title: &'static str) {
         self.poll_reads(ui.ctx());
         // Each screen waits only for the read it shows.
         let loading = match self.screen {
@@ -408,13 +408,7 @@ impl DesktopApp {
         };
 
         ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                heading(ui, title);
-                if !subtitle.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(subtitle);
-                }
-            });
+            heading(ui, title);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if self.dashboard_root.is_some()
@@ -464,11 +458,7 @@ impl DesktopApp {
     }
 
     fn health_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Saúde local",
-            "Integridade, recuperação e espaço disponível.",
-        );
+        self.header(ui, "Saúde local");
         if self.health_loading() {
             loading_card(ui);
             return;
@@ -489,11 +479,7 @@ impl DesktopApp {
     }
 
     fn backups_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Backups",
-            "Inicie rotinas locais e acompanhe as execuções.",
-        );
+        self.header(ui, "Backups");
         self.backup_actions(ui, &BackupChoice::ALL);
         self.manifest_check(ui);
         if let Some(history) = self.history_or_card(ui) {
@@ -502,22 +488,14 @@ impl DesktopApp {
     }
 
     fn reports_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Relatórios",
-            "Histórico limitado de execuções e erros locais.",
-        );
+        self.header(ui, "Relatórios");
         if let Some(history) = self.history_or_card(ui) {
             render_reports(ui, history);
         }
     }
 
     fn settings_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Configuração",
-            "Edite fontes, caminhos, credenciais e preferências do cofre.",
-        );
+        self.header(ui, "Configuração");
         if self.settings_loading() {
             loading_card(ui);
             return;
@@ -564,11 +542,7 @@ impl DesktopApp {
     }
 
     fn timeline_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Linha do tempo",
-            "Grupos por dia; horários confirmados usam UTC; filtros usam o dia escrito na data original da origem.",
-        );
+        self.header(ui, "Linha do tempo");
         let loading = self.timeline_loading();
         let Some(data) = &self.timeline else {
             if loading {
@@ -617,11 +591,7 @@ impl DesktopApp {
     }
 
     fn gmail_content(&mut self, ui: &mut egui::Ui) {
-        self.header(
-            ui,
-            "Gmail",
-            "E-mails guardados no cofre. O conteúdo é exibido como texto.",
-        );
+        self.header(ui, "Gmail");
         if self.opened.is_none() {
             self.removal_card(ui, None);
         }
@@ -804,7 +774,7 @@ impl DesktopApp {
     }
 
     fn dashboard_content(&mut self, ui: &mut egui::Ui) {
-        self.header(ui, "Visão geral", "");
+        self.header(ui, "Visão geral");
         self.backup_actions(ui, &BackupChoice::DASHBOARD);
         self.dashboard_removal_card(ui);
         let has_vault = self.dashboard_root.is_some();
@@ -1083,18 +1053,18 @@ impl DesktopApp {
                 let label = running.choice.label();
                 // The command line also exits with success when the run records failures.
                 let notice = match code {
-                    Some(0) => format!("{label} terminou. Confira a situação nas execuções."),
-                    Some(code) => format!(
+                    Some(0) => None,
+                    Some(code) => Some(format!(
                         "{label} terminou com erro (código {code}). Veja o registro na pasta logs."
-                    ),
-                    None => format!("{label} terminou sem informar o resultado."),
+                    )),
+                    None => Some(format!("{label} terminou sem informar o resultado.")),
                 };
                 let root = running.root.clone();
                 self.running = None;
                 // Look at once; what the run changed is found by its version.
                 let now = Instant::now();
                 self.followed_at = now.checked_sub(FOLLOW_INTERVAL).unwrap_or(now);
-                self.notice = Some((root, notice));
+                self.notice = notice.map(|notice| (root, notice));
                 context.request_repaint();
                 return;
             }
@@ -1984,7 +1954,7 @@ fn render_replica(ui: &mut egui::Ui, replica: &Replica) {
         } => (
             destination.clone(),
             format!(
-                "Registrada como: {situation}, {}. Os arquivos não são conferidos nesta tela.",
+                "Registrada como: {situation}, {}.",
                 date.as_ref().map_or_else(
                     || "sem data legível".to_owned(),
                     |date| format!("em {date} (UTC ou fuso registrado)")
@@ -2008,10 +1978,16 @@ fn setting_row(ui: &mut egui::Ui, id: &str, name: &str, value: &str, note: &str)
         .iter()
         .any(|text| text.contains('…') && text.chars().count() > TEXT_LIMIT);
     let warning = if cut { CUT_TEXT } else { "" };
-    let spoken = format!("{title}: {shown}. {note}{warning}");
+    let spoken = if note.is_empty() {
+        format!("{title}: {shown}{warning}")
+    } else {
+        format!("{title}: {shown}. {note}{warning}")
+    };
     focusable_row(ui, &title, &spoken, |ui| {
         ui.label(&shown);
-        ui.label(note);
+        if !note.is_empty() {
+            ui.label(note);
+        }
         if cut {
             ui.label(CUT_TEXT);
         }
@@ -2053,7 +2029,7 @@ fn render_settings(ui: &mut egui::Ui, settings: &SettingsData) {
                 Some(false) => "Configuração manual necessária",
                 None => "Não verificado",
             };
-            setting_row(ui, "senha", "Senha", password, "A senha nunca é exibida.");
+            setting_row(ui, "senha", "Senha", password, "");
             if let Some(config) = &settings.config {
                 render_config(ui, config);
             } else {
@@ -2073,20 +2049,8 @@ fn render_settings(ui: &mut egui::Ui, settings: &SettingsData) {
 }
 
 fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
-    let local = matches!(config.host.as_str(), "127.0.0.1" | "localhost");
-    let network = if local && config.tls_enabled {
-        "Loopback local com TLS indicado na configuração: use HTTPS."
-    } else if local {
-        "Loopback local em HTTP por padrão."
-    } else if !config.allow_lan {
-        "Atenção: a linha de comando recusa exposição não-loopback sem permitir a rede local."
-    } else if config.tls_enabled {
-        "LAN com TLS indicado na configuração; a linha de comando valida certificado e chave."
-    } else {
-        "Atenção: exposição não-loopback sem TLS será recusada."
-    };
     let address = format!("{}:{}", config.host, config.port);
-    setting_row(ui, "rede", "Rede", &address, network);
+    setting_row(ui, "rede", "Rede", &address, "");
     let lan = if config.allow_lan {
         "Permitida"
     } else {
@@ -2108,7 +2072,7 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
         } else {
             &config.tls_certfile
         },
-        "O arquivo não é lido nesta tela.",
+        "",
     );
     setting_row(
         ui,
@@ -2119,7 +2083,7 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
         } else {
             &config.tls_keyfile
         },
-        "O arquivo não é lido nesta tela.",
+        "",
     );
 
     ui.add_space(20.0);
@@ -2130,26 +2094,20 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     } else {
         "API desabilitada"
     };
-    setting_row(
-        ui,
-        "Gmail",
-        "API do Gmail",
-        gmail,
-        "O conteúdo dos arquivos de credenciais e token não é lido nesta tela.",
-    );
+    setting_row(ui, "Gmail", "API do Gmail", gmail, "");
     setting_row(
         ui,
         "credenciais Gmail",
         "Arquivo de credenciais Gmail",
         &config.gmail_credentials_file,
-        "O conteúdo do arquivo não é lido nesta tela.",
+        "",
     );
     setting_row(
         ui,
         "token Gmail",
         "Arquivo de token Gmail",
         &config.gmail_token_file,
-        "O conteúdo do arquivo não é lido nesta tela.",
+        "",
     );
 
     ui.add_space(20.0);
@@ -2184,7 +2142,6 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
     ui.add_space(20.0);
     heading(ui, "Agendamento configurado");
     ui.add_space(8.0);
-    ui.label("Esta tela não consulta nem instala tarefas do Windows.");
     let enabled_tasks = config.tasks.iter().filter(|task| task.enabled);
     if !config.tasks.iter().any(|task| task.enabled) {
         ui.label("Nenhuma tarefa habilitada na configuração.");
@@ -3425,7 +3382,7 @@ pub(super) mod tests {
         );
         harness.get_by_role_and_label(
             Role::Label,
-            "Situação da réplica: E:\\Replica. Registrada como: Concluída, em 2026-01-02 (UTC ou fuso registrado). Os arquivos não são conferidos nesta tela.",
+            "Situação da réplica: E:\\Replica. Registrada como: Concluída, em 2026-01-02 (UTC ou fuso registrado).",
         );
     }
 
@@ -3725,10 +3682,11 @@ pub(super) mod tests {
         let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
 
         harness.get_by_role_and_label(Role::Heading, "2026-01-02 UTC");
-        harness.get_by_role_and_label(
-            Role::Label,
-            "Grupos por dia; horários confirmados usam UTC; filtros usam o dia escrito na data original da origem.",
-        );
+        assert!(harness
+            .query_by_label(
+                "Grupos por dia; horários confirmados usam UTC; filtros usam o dia escrito na data original da origem."
+            )
+            .is_none());
     }
 
     #[test]
@@ -5613,7 +5571,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn status_messages_are_announced_politely() {
+    fn active_and_error_status_messages_are_announced_politely() {
         use egui::accesskit::Live;
 
         let announced = |harness: &Harness<'_, DesktopApp>, text: &str| {
@@ -5635,11 +5593,17 @@ pub(super) mod tests {
             "Em execução: Somente Gmail. Fechar a janela não interrompe.",
         );
 
-        // Finished, with or without an error, and any other notice.
+        // A failed run remains visible as an error.
         harness.state_mut().running = None;
-        harness.state_mut().notice = Some((root.clone(), "Somente Gmail terminou.".to_owned()));
+        harness.state_mut().notice = Some((
+            root.clone(),
+            "Somente Gmail terminou com erro (código 1). Veja o registro na pasta logs.".to_owned(),
+        ));
         harness.step();
-        announced(&harness, "Somente Gmail terminou.");
+        announced(
+            &harness,
+            "Somente Gmail terminou com erro (código 1). Veja o registro na pasta logs.",
+        );
 
         harness.state_mut().busy = true;
         harness.step();
@@ -5657,6 +5621,24 @@ pub(super) mod tests {
         app.timeline_draft.date_from = "ontem".to_owned();
         announced(&harness_for(app), "Use datas no formato AAAA-MM-DD.");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn successful_backup_runs_do_not_leave_a_normal_status_notice() {
+        let (mut app, _, _) = vault_app(Screen::Backups, "success-notice");
+        let root = app.dashboard_root.clone().expect("synthetic root");
+        let (sender, done) = std::sync::mpsc::channel();
+        app.running = Some(Running {
+            choice: BackupChoice::Gmail,
+            root,
+            done,
+        });
+        sender.send(Some(0)).expect("finish the run");
+
+        app.follow_runs(&egui::Context::default());
+
+        assert!(app.running.is_none());
+        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -6552,20 +6534,41 @@ pub(super) mod tests {
         "Inbox Google Takeout: C:/synthetic-vault/inbox/google_takeout. Ausente";
 
     #[test]
-    fn settings_screen_speaks_each_value_with_its_note() {
+    fn settings_screen_shows_values_without_explanatory_notes() {
         let harness = harness_for(settings_app(synthetic_settings()));
 
         for row in [
-            "Senha: Configurado. A senha nunca é exibida.",
-            "Rede: 127.0.0.1:8787. Loopback local em HTTP por padrão.",
-            "Certificado TLS: Não configurado. O arquivo não é lido nesta tela.",
-            "Chave TLS: Não configurado. O arquivo não é lido nesta tela.",
+            "Senha: Configurado",
+            "Rede: 127.0.0.1:8787",
+            "Certificado TLS: Não configurado",
+            "Chave TLS: Não configurado",
             "Fonte 1: C:/synthetic/Downloads. Encontrada",
-            "Daily Backup: daily às 02:00. ",
+            "Daily Backup: daily às 02:00",
             INBOX_ROW,
         ] {
             harness.get_by_role_and_label(Role::Label, row);
         }
+        assert!(harness.query_by_label("A senha nunca é exibida.").is_none());
+        assert!(
+            harness
+                .query_by_label("Edite fontes, caminhos, credenciais e preferências do cofre.")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn network_warning_is_shown_in_the_configuration_editor_at_the_choice() {
+        let mut settings = synthetic_settings();
+        let config = settings.config.as_mut().expect("synthetic config");
+        config.host = "0.0.0.0".to_owned();
+        config.allow_lan = true;
+        config.tls_enabled = false;
+        let mut harness = harness_for(settings_app(settings));
+        let warning = "Atenção: exposição não-loopback sem TLS será recusada.";
+
+        assert!(harness.query_by_label(warning).is_none());
+        press(&mut harness, "Editar configuração");
+        harness.get_by_label(warning);
     }
 
     #[test]
@@ -6811,7 +6814,11 @@ pub(super) mod tests {
         );
         assert_eq!(calls[0].2.client_secret, "GOCSPX-synthetic-client-secret");
         drop(calls);
-        harness.get_by_role_and_label(Role::Status, "Credenciais OAuth do Gmail salvas.");
+        assert!(
+            harness
+                .query_by_label("Credenciais OAuth do Gmail salvas.")
+                .is_none()
+        );
         assert!(
             harness
                 .state()

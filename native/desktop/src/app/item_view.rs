@@ -203,7 +203,7 @@ impl OpenCopy {
 
         if cancel {
             self.dismiss_confirmation();
-            self.notice = Some("Abertura cancelada.".to_owned());
+            self.notice = None;
         } else if confirm {
             return self.confirmation.take();
         }
@@ -593,10 +593,7 @@ impl SaveCopy {
             }
         };
         self.receiver = None;
-        self.result = Some(match result {
-            Ok(destination) => format!("Cópia salva em {}.", destination.display()),
-            Err(error) => error,
-        });
+        self.result = result.err();
         context.request_repaint();
     }
 
@@ -1396,10 +1393,7 @@ mod tests {
             cancel_focused,
             "Enter must focus the safe cancel action first"
         );
-        assert_eq!(
-            harness.state().actions.open.notice.as_deref(),
-            Some("Abertura cancelada.")
-        );
+        assert_eq!(harness.state().actions.open.notice.as_deref(), None);
         assert!(
             std::fs::read_dir(&session)
                 .expect("read temporary session")
@@ -1432,10 +1426,7 @@ mod tests {
                 .query_by_label("Abrir uma cópia sem criptografia?")
                 .is_none()
         );
-        assert_eq!(
-            harness.state().actions.open.notice.as_deref(),
-            Some("Abertura cancelada.")
-        );
+        assert_eq!(harness.state().actions.open.notice.as_deref(), None);
     }
 
     #[test]
@@ -1507,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    fn save_copy_runs_in_the_background_and_announces_its_destination() {
+    fn save_copy_runs_in_the_background_without_a_normal_success_status() {
         let root = CopyRoot::new();
         let source = root.0.join("vault/manual/notas.txt");
         std::fs::create_dir_all(source.parent().expect("source parent"))
@@ -1527,27 +1518,19 @@ mod tests {
         let request = app.actions.take_save_request().expect("save request");
         app.actions.start_save_copy(request, destination.clone());
         let context = egui::Context::default();
-        let status = format!("Cópia salva em {}.", destination.display());
-
         for _ in 0..200 {
             app.actions.poll(&context);
-            if app.actions.save.result.as_deref() == Some(status.as_str()) {
+            if app.actions.save.receiver.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(app.actions.save.result.as_deref(), Some(status.as_str()));
-
-        let rendered_status = app
-            .actions
-            .save
-            .result
-            .take()
-            .expect("copy completion notice");
+        assert!(app.actions.save.receiver.is_none());
+        assert!(app.actions.save.result.is_none());
+        let status = format!("Cópia salva em {}.", destination.display());
         let mut harness = harness(app, 1160.0, 760.0);
-        harness.state_mut().actions.action_notice(rendered_status);
         harness.step();
-        harness.get_by_role_and_label(Role::Status, &status);
+        assert!(harness.query_by_label(&status).is_none());
         assert_eq!(
             std::fs::read(&destination).expect("read saved copy"),
             b"nota sintetica"
@@ -1562,7 +1545,7 @@ mod tests {
     #[test]
     fn file_action_notice_persists_until_another_file_action() {
         let (mut app, _) = app(Screen::Dashboard);
-        let notice = "A cópia foi salva.".to_owned();
+        let notice = "Não foi possível abrir o arquivo no aplicativo padrão.".to_owned();
         app.actions.action_notice(notice.clone());
         let mut harness = harness(app, 1160.0, 760.0);
         harness.step();
@@ -1580,9 +1563,10 @@ mod tests {
     }
 
     #[test]
-    fn open_copy_notice_persists_without_disabling_actions_and_clears_on_navigation() {
+    fn open_copy_error_notice_persists_without_disabling_actions_and_clears_on_navigation() {
         let (mut app, _) = app(Screen::Dashboard);
-        let notice = "Abertura cancelada.".to_owned();
+        let notice = "Não foi possível preparar a pasta privada temporária: erro sintético. Use Salvar cópia."
+            .to_owned();
         app.actions.open.notice = Some(notice.clone());
         let mut harness = harness(app, 1160.0, 760.0);
         harness.step();

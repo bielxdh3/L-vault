@@ -161,17 +161,11 @@ impl Transfers {
 
 impl DesktopApp {
     pub(super) fn transfer_content(&mut self, ui: &mut egui::Ui, kind: Kind) {
-        let (title, subtitle) = match kind {
-            Kind::Restore => (
-                "Restaurar",
-                "Copie arquivos do cofre para outra pasta. Simule antes de restaurar.",
-            ),
-            Kind::Replica => (
-                "Réplica de arquivos",
-                "Cópia incremental e verificada do cofre em um destino separado.",
-            ),
+        let title = match kind {
+            Kind::Restore => "Restaurar",
+            Kind::Replica => "Réplica de arquivos",
         };
-        self.header(ui, title, subtitle);
+        self.header(ui, title);
         let Some(root) = self.dashboard_root.clone() else {
             message_card(ui, "Nenhum cofre aberto", "Abra um cofre para continuar.");
             return;
@@ -373,7 +367,7 @@ fn options(ui: &mut egui::Ui, label: &str, value: &mut String, choices: &[(&str,
         .labelled_by(label.id);
 }
 
-// The end of a real copy whose form is no longer on screen. A failure is said as much as a success.
+// A failure from a real copy whose form is no longer on screen remains visible.
 fn render_copy(ui: &mut egui::Ui, heading: &str, answer: &Result<Report, String>) {
     match answer {
         Ok(report) => render_report(ui, heading, report),
@@ -387,7 +381,9 @@ fn render_report(ui: &mut egui::Ui, heading: &str, report: &Report) {
         ui.set_min_width(ui.available_width());
         let response = ui.heading(heading);
         response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, heading));
-        announced(ui, report.status_text());
+        if let Some(status) = report.status_text() {
+            announced(ui, status);
+        }
         if let Some(destination) = &report.destination {
             ui.label(format!("Destino: {destination}"));
         }

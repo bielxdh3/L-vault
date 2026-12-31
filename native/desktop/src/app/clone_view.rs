@@ -387,14 +387,15 @@ impl DataCloneView {
         }
         if start_pending {
             announced(ui, "Iniciando clonagem…");
-            ui.label("O preparo pode demorar na primeira execução.");
             if cancel_pending {
                 announced(ui, "Solicitando cancelamento…");
             }
         } else if let Some(status) = &self.status {
             let message = state_label(&status.state);
-            announced(ui, &message);
-            ui.label(format!("Etapa: {}", phase_label(&status.phase)));
+            if !matches!(status.state.as_str(), "ready" | "complete") {
+                announced(ui, &message);
+                ui.label(format!("Etapa: {}", phase_label(&status.phase)));
+            }
             if status.progress.expected_files > 0 || status.progress.files > 0 {
                 ui.label(format!(
                     "Arquivos: {} de {}",
@@ -418,9 +419,7 @@ impl DataCloneView {
                 );
             }
             if let Some(verified) = status.verified {
-                if verified {
-                    ui.label("A verificação do resultado passou.");
-                } else {
+                if !verified {
                     announced(ui, "A verificação do resultado não passou.");
                 }
             }
@@ -440,7 +439,6 @@ impl DataCloneView {
         }
 
         ui.add_space(12.0);
-        ui.label("Esta operação apaga o disco de destino. A clonagem de dados não cria um disco inicializável.");
         if let Some(preflight) = &self.preflight {
             role_line(ui, "Origem", preflight.source.as_ref());
             role_line(ui, "Destino", preflight.target.as_ref());
@@ -553,6 +551,9 @@ impl DataCloneView {
             let heading = "Apagar o destino e iniciar a clonagem?";
             let response = ui.heading(heading);
             response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, heading));
+            ui.label(
+                "Esta operação apaga o disco de destino. A clonagem de dados não cria um disco inicializável.",
+            );
             if let Some(target) = self
                 .preflight
                 .as_ref()
@@ -593,20 +594,12 @@ impl DataCloneView {
 impl DesktopApp {
     pub(super) fn data_clone_content(&mut self, ui: &mut egui::Ui) {
         let Some(root) = self.dashboard_root.clone() else {
-            self.header(
-                ui,
-                "Clone de dados",
-                "Clone protegido entre discos Windows.",
-            );
+            self.header(ui, "Clone de dados");
             message_card(ui, "Nenhum cofre aberto", "Abra um cofre para continuar.");
             return;
         };
         self.data_clone.open(&root, self.program, ui.ctx());
-        self.header(
-            ui,
-            "Clone de dados",
-            "Clone protegido entre discos Windows.",
-        );
+        self.header(ui, "Clone de dados");
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| self.data_clone.show(ui, &root));
@@ -698,7 +691,7 @@ fn run(
     let task = Task {
         group: "Clone de dados",
         label: "Operação do clone de dados",
-        detail: "O provedor protegido mantém as verificações de identidade e segurança.",
+        warning: None,
         command,
         flags: &[],
         rootless: false,
@@ -908,11 +901,14 @@ mod tests {
         let (app, calls) = app();
         let mut harness = harness(app, 900.0, 620.0);
         harness.step();
+        let warning = "Esta operação apaga o disco de destino. A clonagem de dados não cria um disco inicializável.";
+        assert!(harness.query_by_label(warning).is_none());
 
         harness
             .get_by_role_and_label(Role::Button, "Preparar clonagem…")
             .click();
         harness.step();
+        harness.get_by_label(warning);
         assert!(
             harness
                 .get_by_role_and_label(Role::Button, "Cancelar")
@@ -936,6 +932,24 @@ mod tests {
         );
         click(&mut harness, "Cancelar");
         assert!(calls.lock().expect("calls").is_empty());
+    }
+
+    #[test]
+    fn a_completed_clone_does_not_show_normal_success_statuses() {
+        let (mut app, _) = app();
+        let mut complete = status("complete", "COMPLETE");
+        complete.verified = Some(true);
+        app.data_clone.status = Some(complete);
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+
+        assert!(harness.query_by_label("Clonagem concluída.").is_none());
+        assert!(harness.query_by_label("Etapa: concluída").is_none());
+        assert!(
+            harness
+                .query_by_label("A verificação do resultado passou.")
+                .is_none()
+        );
     }
 
     #[test]
