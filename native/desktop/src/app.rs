@@ -1512,7 +1512,7 @@ impl DesktopApp {
             self.actions.dismiss_notices();
             self.data_clone.forget_question();
             if self.screen == Screen::Settings {
-                self.settings_editor.forget_question();
+                self.settings_editor.lock_secrets();
             }
         }
         self.screen = screen;
@@ -6820,6 +6820,83 @@ pub(super) mod tests {
                 .client_secret
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn settings_oauth_is_closed_while_configuration_is_being_edited() {
+        let mut app = settings_app(synthetic_editor_settings());
+        app.program = || Some(PathBuf::from("synthetic-localvault"));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        press(&mut harness, "Editar configuração");
+        assert!(disabled(&harness, "Configurar OAuth do Gmail"));
+
+        press(&mut harness, "Cancelar edição");
+        assert!(!disabled(&harness, "Configurar OAuth do Gmail"));
+
+        press(&mut harness, "Configurar OAuth do Gmail");
+        harness.state_mut().settings_editor.oauth = crate::oauth::OAuthDraft {
+            client_id: "synthetic-client.apps.googleusercontent.com".to_owned(),
+            client_secret: "GOCSPX-synthetic-client-secret".to_owned(),
+            project_id: String::new(),
+        };
+        harness.step();
+        press(&mut harness, "Editar configuração");
+        assert!(
+            harness
+                .state()
+                .settings_editor
+                .oauth
+                .client_secret
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn settings_draft_survives_leaving_the_screen_and_secrets_are_dropped() {
+        let mut app = settings_app(synthetic_editor_settings());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 1400.0))
+            .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
+
+        press(&mut harness, "Editar configuração");
+        let label = "Endereço do painel";
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .focus();
+        harness.step();
+        harness.key_press(egui::Key::End);
+        harness.step();
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .type_text("x");
+        harness.step();
+        harness.step();
+        press(&mut harness, "Dashboard");
+        press(&mut harness, "Configuração");
+
+        assert_eq!(
+            harness
+                .get_by_role_and_label(Role::TextInput, label)
+                .value(),
+            Some("syntheticx".to_owned())
+        );
+
+        press(&mut harness, "Alterar senha");
+        harness
+            .get_by_role_and_label(Role::PasswordInput, "Nova senha")
+            .type_text("GOCSPX-secret-must-not-remain");
+        harness.step();
+        press(&mut harness, "Dashboard");
+        press(&mut harness, "Configuração");
+        assert!(
+            harness
+                .query_by_role_and_label(Role::PasswordInput, "Nova senha")
+                .is_none()
+        );
+        assert!(harness.state().settings_editor.password.is_empty());
     }
 
     #[test]

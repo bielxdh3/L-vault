@@ -47,8 +47,8 @@ impl Default for SettingsView {
 }
 
 impl SettingsView {
-    pub(super) fn forget_question(&mut self) {
-        self.draft = None;
+    /// Drops secrets typed on the screen without touching an open configuration draft.
+    pub(super) fn lock_secrets(&mut self) {
         self.password_open = false;
         self.password.clear();
         self.password_confirmation.clear();
@@ -58,7 +58,8 @@ impl SettingsView {
     }
 
     pub(super) fn forget(&mut self) {
-        self.forget_question();
+        self.draft = None;
+        self.lock_secrets();
         self.config_save = Reader::new(self.config_save.name);
         self.password_save = Reader::new(self.password_save.name);
         self.oauth_save = Reader::new(self.oauth_save.name);
@@ -151,7 +152,10 @@ impl SettingsView {
             }
             if ui
                 .add_enabled(
-                    settings.config.is_some() && !busy && !self.password_open,
+                    settings.config.is_some()
+                        && self.draft.is_none()
+                        && !busy
+                        && !self.password_open,
                     egui::Button::new("Configurar OAuth do Gmail"),
                 )
                 .clicked()
@@ -163,6 +167,7 @@ impl SettingsView {
             if let Some(config) = settings.config.as_ref() {
                 self.draft = Some(SettingsDraft::from_config(config, root));
                 self.oauth_open = false;
+                self.oauth = OAuthDraft::default();
                 self.notice = None;
             }
         }
