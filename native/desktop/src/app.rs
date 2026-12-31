@@ -3316,6 +3316,44 @@ pub(super) mod tests {
                         .save(path)
                         .expect("save dashboard recovery screenshot evidence");
                 }
+
+                if width == 900 && shade == "dark" {
+                    let last = "Teste sintético: ok em 29/12/2026 12:10 UTC · não é evidência de restauração real.";
+                    harness
+                        .get_by_label("Centro de recuperação · Requer atenção")
+                        .focus();
+                    harness.step();
+                    for _ in 0..30 {
+                        if harness
+                            .query_by_label(last)
+                            .is_some_and(|label| label.is_focused())
+                        {
+                            break;
+                        }
+                        harness.key_press(egui::Key::Tab);
+                        harness.run();
+                    }
+                    let label = harness.get_by_label(last);
+                    assert!(
+                        label.is_focused(),
+                        "the last recovery item should be reachable by Tab"
+                    );
+                    assert!(
+                        label.rect().top() >= 0.0,
+                        "the focused recovery item should be scrolled into view: {:?}",
+                        label.rect()
+                    );
+                    assert!(
+                        label.rect().bottom() <= height as f32,
+                        "the focused recovery item should be scrolled into view: {:?}",
+                        label.rect()
+                    );
+                    assert!(
+                        label.rect().right() <= width as f32,
+                        "the focused recovery item should not overflow: {:?}",
+                        label.rect()
+                    );
+                }
             }
         }
     }

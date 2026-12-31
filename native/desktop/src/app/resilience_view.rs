@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::{Reader, Stamp, announced};
 use crate::dashboard::DashboardError;
@@ -155,23 +155,32 @@ fn show_recovery(ui: &mut egui::Ui, recovery: &RecoveryData) {
         .id_salt("recovery-details")
         .max_height(max_height)
         .show(ui, |ui| {
-            ui.label(format!(
-                "Espaço livre: {:.1} GB · mínimo: {:.1} GB",
-                gib(recovery.free_bytes),
-                recovery.minimum_free_gb
-            ));
+            focusable_recovery_label(
+                ui,
+                format!(
+                    "Espaço livre: {:.1} GB · mínimo: {:.1} GB",
+                    gib(recovery.free_bytes),
+                    recovery.minimum_free_gb
+                ),
+            );
             if recovery.low_space {
-                ui.label("Abaixo do mínimo configurado.");
+                focusable_recovery_label(ui, "Abaixo do mínimo configurado.".to_owned());
             }
-            ui.label(format!(
-                "Execuções incompletas: {} · interrupções antigas: {}",
-                recovery.incomplete_runs.len(),
-                recovery.stale_interrupted_run_count
-            ));
+            focusable_recovery_label(
+                ui,
+                format!(
+                    "Execuções incompletas: {} · interrupções antigas: {}",
+                    recovery.incomplete_runs.len(),
+                    recovery.stale_interrupted_run_count
+                ),
+            );
             if recovery.restore_drill.synthetic {
-                ui.label("Resultado sintético não conta como restauração real.");
+                focusable_recovery_label(
+                    ui,
+                    "Resultado sintético não conta como restauração real.".to_owned(),
+                );
             } else if recovery.restore_drill.status == "unknown" {
-                ui.label("Sem evidência durável de restauração.");
+                focusable_recovery_label(ui, "Sem evidência durável de restauração.".to_owned());
             }
 
             ui.add_space(8.0);
@@ -186,46 +195,66 @@ fn show_recovery(ui: &mut egui::Ui, recovery: &RecoveryData) {
                     Some(days) if days.is_finite() => format!("{days} dias"),
                     _ => "não disponível".to_owned(),
                 };
-                ui.add(
-                    egui::Label::new(format!(
+                focusable_recovery_label(
+                    ui,
+                    format!(
                         "{label}: {} · fonte: {} · concluído em: {timestamp} · idade: {age}",
                         state_label(&source.status),
                         source.evidence_source
-                    ))
-                    .wrap(),
+                    ),
                 );
             }
             if !recovery.gaps.is_empty() {
                 ui.label("Lacunas de frescor");
                 for gap in &recovery.gaps {
-                    ui.add(
-                        egui::Label::new(format!(
+                    focusable_recovery_label(
+                        ui,
+                        format!(
                             "{}: {} — {}",
                             recovery_source_label(&gap.source),
                             state_label(&gap.status),
                             gap.reason
-                        ))
-                        .wrap(),
+                        ),
                     );
                 }
             }
-            ui.add(
-                egui::Label::new(format!(
+            focusable_recovery_label(
+                ui,
+                format!(
                     "Teste de restauração real: {}",
                     restore_drill_label(&recovery.restore_drill)
-                ))
-                .wrap(),
+                ),
             );
             if !recovery.incomplete_runs.is_empty() {
                 ui.label("Execuções incompletas ou sinalizadas");
                 for run in &recovery.incomplete_runs {
-                    ui.add(egui::Label::new(incomplete_run_label(run)).wrap());
+                    focusable_recovery_label(ui, incomplete_run_label(run));
                 }
             }
             if let Some(test) = &recovery.latest_synthetic_test {
-                ui.add(egui::Label::new(synthetic_test_label(test)).wrap());
+                focusable_recovery_label(ui, synthetic_test_label(test));
             }
         });
+}
+
+fn focusable_recovery_label(ui: &mut egui::Ui, text: String) {
+    let response = ui.add(
+        egui::Label::new(text.clone())
+            .wrap()
+            .sense(egui::Sense::focusable_noninteractive()),
+    );
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            ui.visuals().widgets.noninteractive.corner_radius,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 fn recovery_sources(recovery: &RecoveryData) -> [(&'static str, &RecoverySource); 4] {
