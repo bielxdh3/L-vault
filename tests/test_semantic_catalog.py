@@ -195,6 +195,21 @@ def test_search_reports_when_the_index_is_disabled_or_not_yet_prepared(tmp_path:
     assert missing_report.index_status == "missing"
 
 
+def test_search_reports_an_unreadable_index_instead_of_no_results(tmp_path: Path):
+    assert search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    index_dir = tmp_path / "index" / "semantic"
+    index_dir.mkdir(parents=True)
+    _make_private_directory(index_dir)
+    (index_dir / "text.sqlite").write_bytes(b"not a sqlite index")
+    options = default_config(tmp_path)["semantic_archive"] | {"text_index_enabled": True}
+
+    report = search_semantic_indexes(tmp_path, "gato", options=options)
+
+    assert report.results == ()
+    assert report.index_status == "unavailable"
+    assert "semantic_index_unavailable" in report.warnings
+
+
 def test_search_uses_lexical_fallback_when_local_adapter_changes(tmp_path: Path, monkeypatch):
     assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
     vault, index_dir = _catalog_root(tmp_path)

@@ -26,6 +26,7 @@ pub(crate) enum SearchIndex {
     Ready,
     Missing,
     Disabled,
+    Unavailable,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -70,6 +71,7 @@ pub(crate) fn parse_search_payload(payload: &str) -> Result<SearchData, String> 
         Some("ready") => SearchIndex::Ready,
         Some("missing") => SearchIndex::Missing,
         Some("disabled") => SearchIndex::Disabled,
+        Some("unavailable") => SearchIndex::Unavailable,
         _ => return Err("A resposta da busca não diz se o índice está pronto.".to_owned()),
     };
     let results = value["results"]
@@ -176,6 +178,7 @@ mod tests {
             ("ready", SearchIndex::Ready),
             ("disabled", SearchIndex::Disabled),
             ("missing", SearchIndex::Missing),
+            ("unavailable", SearchIndex::Unavailable),
         ] {
             let data = parse_search_payload(&format!(
                 r#"{{"status":"no_results","index_status":"{status}","results":[]}}"#
@@ -193,6 +196,7 @@ mod tests {
             r#"{"status":"no_results","index_status":"unknown","results":[]}"#,
             r#"{"status":"results","index_status":"disabled","results":[{"source_ref":"file:1","text":"x"}]}"#,
             r#"{"status":"results","index_status":"missing","results":[{"source_ref":"file:1","text":"x"}]}"#,
+            r#"{"status":"results","index_status":"unavailable","results":[{"source_ref":"file:1","text":"x"}]}"#,
             r#"{"status":"results","index_status":"ready","results":[]}"#,
             r#"{"status":"no_results","index_status":"ready","results":[{"source_ref":"file:1","text":"x"}]}"#,
             r#"{"status":"done","index_status":"ready","results":[]}"#,

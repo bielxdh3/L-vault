@@ -63,6 +63,29 @@ def test_semantic_search_cli_distinguishes_a_disabled_index_from_no_matches(tmp_
     assert payload["results"] == []
 
 
+def test_semantic_search_cli_reports_an_unreadable_index(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        cli,
+        "search_semantic_indexes",
+        lambda *_args, **_kwargs: SemanticSearchReport(
+            (),
+            "disabled",
+            "",
+            ("semantic_index_unavailable",),
+            index_status="unavailable",
+        ),
+    )
+    monkeypatch.setattr(cli, "load_config", lambda _root: {"semantic_archive": {"text_index_enabled": True}})
+
+    result = CliRunner().invoke(cli.app, ["semantic-search", "feline", "--root", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "no_results"
+    assert payload["index_status"] == "unavailable"
+    assert payload["results"] == []
+
+
 def test_semantic_search_cli_reports_a_missing_index_when_indexing_is_enabled(tmp_path, monkeypatch):
     monkeypatch.setattr(
         cli,

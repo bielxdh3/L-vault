@@ -248,7 +248,7 @@ jobs:
               test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
             done
             for shade in dark light; do
-              for state in empty error disabled missing; do
+              for state in empty error disabled missing unavailable; do
                 test -f "$RUNNER_TEMP/screens/semantic-search-$state-$shade-$size.png" || { echo "Missing render: semantic search $state $shade $size" >&2; exit 1; }
               done
             done

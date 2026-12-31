@@ -48,8 +48,9 @@ class SemanticSearchReport:
     embedding_status: str
     fallback_reason: str = ""
     warnings: tuple[str, ...] = ()
-    # "ready" when an index file exists; otherwise "missing" when a content
-    # processor is enabled, or "disabled" when nothing is configured to index.
+    # "ready" when an index file exists and could be searched; "unavailable"
+    # when index files exist but none could be read; otherwise "missing" when a
+    # content processor is enabled, or "disabled" when nothing is configured.
     index_status: str = "ready"
 
 
@@ -384,6 +385,7 @@ def search_semantic_indexes(
             fallback_reason = embedded.reason
 
     results: list[SearchResult] = []
+    readable_indexes = 0
     for path in paths:
         try:
             archive = SemanticArchive(path)
@@ -400,6 +402,7 @@ def search_semantic_indexes(
                     raise
                 results.extend(archive.search(query, top_k=top_k))
                 warnings.append("semantic_vector_unavailable")
+            readable_indexes += 1
         except (OSError, ValueError, sqlite3.Error):
             warnings.append("semantic_index_unavailable")
     results.sort(key=_search_key)
@@ -408,5 +411,5 @@ def search_semantic_indexes(
         embedding_status,
         fallback_reason,
         tuple(sorted(set(warnings))),
-        "ready",
+        "ready" if readable_indexes else "unavailable",
     )

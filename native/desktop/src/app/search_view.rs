@@ -172,6 +172,15 @@ impl SearchView {
                 );
                 return;
             }
+            SearchIndex::Unavailable => {
+                message_card(
+                    ui,
+                    "Busca indisponível",
+                    "Não foi possível ler o índice de busca. Use Atualizar o índice de busca na \
+                     Manutenção.",
+                );
+                return;
+            }
             SearchIndex::Ready => {}
         }
         if data.hits.is_empty() {
@@ -375,6 +384,11 @@ mod tests {
                 "Busca não preparada",
                 "Use Atualizar o índice de busca na Manutenção.",
             ),
+            (
+                SearchIndex::Unavailable,
+                "Busca indisponível",
+                "Não foi possível ler o índice de busca. Use Atualizar o índice de busca na Manutenção.",
+            ),
         ];
         for (index, title, guidance) in cases {
             let calls: Calls = Arc::default();
@@ -508,7 +522,7 @@ mod tests {
     fn each_semantic_search_state_has_a_1280_pixel_render() {
         for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
             for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
-                for state in ["empty", "error", "disabled", "missing"] {
+                for state in ["empty", "error", "disabled", "missing", "unavailable"] {
                     let calls: Calls = Arc::default();
                     let mut app = app(calls);
                     app.search.open = true;
@@ -518,10 +532,10 @@ mod tests {
                     } else if state == "error" {
                         app.search.failed = true;
                     } else {
-                        let index = if state == "disabled" {
-                            SearchIndex::Disabled
-                        } else {
-                            SearchIndex::Missing
+                        let index = match state {
+                            "disabled" => SearchIndex::Disabled,
+                            "missing" => SearchIndex::Missing,
+                            _ => SearchIndex::Unavailable,
                         };
                         app.search.data = Some(SearchData {
                             hits: Vec::new(),
