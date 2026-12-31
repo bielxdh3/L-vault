@@ -3304,7 +3304,7 @@ pub(super) mod tests {
                         "Backup diário: atual · 29/12/2026 12:00 UTC",
                         "Verificação integral: nunca feita",
                         "Réplica: falhou",
-                        "Teste de restauração: resultado sintético · 29/12/2026 13:00 UTC",
+                        "Teste de restauração: falhou · 29/12/2026 13:00 UTC",
                     ] {
                         let shown = harness.get_by_label(label).rect();
                         assert!(
