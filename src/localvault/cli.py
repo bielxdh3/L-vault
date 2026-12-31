@@ -493,8 +493,26 @@ def write_gmail_oauth(
     client_id: Optional[str] = typer.Option(None, "--client-id", help="Google OAuth desktop client id."),
     client_secret: Optional[str] = typer.Option(None, "--client-secret", help="Google OAuth client secret. Prefer pasting at the prompt instead of command history."),
     project_id: str = typer.Option("", "--project-id", help="Google Cloud project id, optional."),
+    from_stdin: bool = typer.Option(False, "--from-stdin", help="Read a bounded JSON object with client_id, client_secret and optional project_id from stdin."),
 ):
     """Write the Gmail OAuth desktop-client JSON expected by LocalVault."""
+    if from_stdin:
+        if client_id is not None or client_secret is not None or project_id:
+            raise typer.BadParameter("Use --from-stdin without the credential options.")
+        raw = sys.stdin.read(64 * 1024 + 1)
+        if len(raw) > 64 * 1024:
+            raise typer.BadParameter("Gmail OAuth input is too large.")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            raise typer.BadParameter("Gmail OAuth input is not valid JSON.") from None
+        if type(payload) is not dict or not {"client_id", "client_secret"} <= set(payload) or set(payload) - {"client_id", "client_secret", "project_id"}:
+            raise typer.BadParameter("Gmail OAuth input has invalid fields.")
+        client_id = payload["client_id"]
+        client_secret = payload["client_secret"]
+        project_id = payload.get("project_id", "")
+        if type(client_id) is not str or type(client_secret) is not str or type(project_id) is not str:
+            raise typer.BadParameter("Gmail OAuth input has invalid values.")
     p = prepare(root)
     if not client_id:
         client_id = typer.prompt("Client ID")
@@ -504,6 +522,8 @@ def write_gmail_oauth(
     client_id = client_id.strip()
     client_secret = client_secret.strip()
     project_id = project_id.strip()
+    if len(client_id) > 4096 or len(client_secret) > 4096 or len(project_id) > 4096:
+        raise typer.BadParameter("Gmail OAuth values are too long.")
     if not client_id.endswith(".apps.googleusercontent.com"):
         raise typer.BadParameter("Client ID parece incorreto. Ele deve terminar com .apps.googleusercontent.com")
     if len(client_secret) < 20 or not client_secret.startswith("GOCSPX-"):

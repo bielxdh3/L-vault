@@ -234,6 +234,11 @@ jobs:
             test -f "$RUNNER_TEMP/screens/$render.png" || { echo "Missing render: $render" >&2; exit 1; }
           done
           for size in 1280x800 900x620; do
+            for shade in dark light; do
+              test -f "$RUNNER_TEMP/screens/settings-oauth-$shade-$size.png" || { echo "Missing render: settings oauth $shade $size" >&2; exit 1; }
+            done
+          done
+          for size in 1280x800 900x620; do
             for render in gmail-dark gmail-message-light; do
               test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
             done
