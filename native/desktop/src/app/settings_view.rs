@@ -451,6 +451,10 @@ fn edit_form(ui: &mut egui::Ui, draft: &mut SettingsDraft, root: &Path) {
     }
 
     ui.add_space(16.0);
+    heading(ui, "Busca no conteúdo");
+    ui.checkbox(&mut draft.text_index_enabled, "Indexar textos para busca");
+
+    ui.add_space(16.0);
     heading(ui, "Agendamento");
     for task in &mut draft.tasks {
         egui::Frame::group(ui.style()).show(ui, |ui| {

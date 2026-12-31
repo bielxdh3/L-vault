@@ -48,6 +48,9 @@ class SemanticSearchReport:
     embedding_status: str
     fallback_reason: str = ""
     warnings: tuple[str, ...] = ()
+    # "ready" when an index file exists; otherwise "missing" when a content
+    # processor is enabled, or "disabled" when nothing is configured to index.
+    index_status: str = "ready"
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,7 +352,15 @@ def search_semantic_indexes(
             paths.append(path)
     if not paths:
         status = "unavailable" if options.get("semantic_enabled") is True else "disabled"
-        return SemanticSearchReport((), status, "semantic_index_missing" if status == "unavailable" else "")
+        enabled = any(
+            options.get(kind) is True for kind in ("text_index_enabled", "ocr_enabled", "transcription_enabled")
+        )
+        return SemanticSearchReport(
+            (),
+            status,
+            "semantic_index_missing" if status == "unavailable" else "",
+            index_status="missing" if enabled else "disabled",
+        )
 
     embedding_status = "disabled"
     fallback_reason = ""
@@ -392,4 +403,10 @@ def search_semantic_indexes(
         except (OSError, ValueError, sqlite3.Error):
             warnings.append("semantic_index_unavailable")
     results.sort(key=_search_key)
-    return SemanticSearchReport(tuple(results[:top_k]), embedding_status, fallback_reason, tuple(sorted(set(warnings))))
+    return SemanticSearchReport(
+        tuple(results[:top_k]),
+        embedding_status,
+        fallback_reason,
+        tuple(sorted(set(warnings))),
+        "ready",
+    )

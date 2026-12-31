@@ -167,6 +167,7 @@ def test_local_vectors_find_related_catalog_text_and_report_search_signals(tmp_p
     found = search_semantic_indexes(tmp_path, "cat", options=options, top_k=3)
 
     assert indexed.published is True
+    assert found.index_status == "ready"
     assert found.embedding_status == "embedded"
     assert found.results[0].source_ref == "file:1"
     assert found.results[0].lexical_score is None
@@ -178,6 +179,20 @@ def test_local_vectors_find_related_catalog_text_and_report_search_signals(tmp_p
         "A sailboat crosses a quiet ocean.",
         "cat",
     ]
+
+
+def test_search_reports_when_the_index_is_disabled_or_not_yet_prepared(tmp_path: Path):
+    assert search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    disabled = default_config(tmp_path)["semantic_archive"]
+    missing = disabled | {"text_index_enabled": True}
+
+    disabled_report = search_semantic_indexes(tmp_path, "gato", options=disabled)
+    missing_report = search_semantic_indexes(tmp_path, "gato", options=missing)
+
+    assert disabled_report.results == ()
+    assert disabled_report.index_status == "disabled"
+    assert missing_report.results == ()
+    assert missing_report.index_status == "missing"
 
 
 def test_search_uses_lexical_fallback_when_local_adapter_changes(tmp_path: Path, monkeypatch):

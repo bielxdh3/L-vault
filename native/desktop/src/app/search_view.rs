@@ -6,7 +6,7 @@ use std::sync::Arc;
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::{DashboardError, Reader, announced, excerpt, heading, message_card};
-use crate::semantic::{self, SearchData, SearchHit};
+use crate::semantic::{self, SearchData, SearchHit, SearchIndex};
 
 const MAX_QUERY_CHARS: usize = 4096;
 
@@ -106,8 +106,12 @@ impl SearchView {
             if focus {
                 response.request_focus();
             }
-            submitted |=
-                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter {
+                self.focus_query = true;
+                ui.ctx().request_repaint();
+            }
+            submitted |= enter;
             let query = self.query.trim();
             let ready = !query.is_empty() && query.chars().count() <= MAX_QUERY_CHARS && !busy;
             submitted |= ui.add_enabled(ready, egui::Button::new("Buscar")).clicked();
@@ -150,6 +154,26 @@ impl SearchView {
         let Some(data) = &self.data else {
             return;
         };
+        match data.index {
+            SearchIndex::Disabled => {
+                message_card(
+                    ui,
+                    "Busca desativada",
+                    "Ative a indexação de texto na Configuração e use Atualizar o índice de \
+                     busca na Manutenção.",
+                );
+                return;
+            }
+            SearchIndex::Missing => {
+                message_card(
+                    ui,
+                    "Busca não preparada",
+                    "Use Atualizar o índice de busca na Manutenção.",
+                );
+                return;
+            }
+            SearchIndex::Ready => {}
+        }
         if data.hits.is_empty() {
             ui.label("Nenhum resultado.");
             return;
@@ -220,7 +244,7 @@ mod tests {
 
     fn fixture() -> SearchData {
         semantic::parse_search_payload(
-            r#"{"status":"results","results":[
+            r#"{"status":"results","index_status":"ready","results":[
                 {"source_ref":"file:17","text":"A domestic feline rests near the window.","metadata":{"filename":"notes.txt"}},
                 {"source_ref":"gmail:abc","text":"Assunto do e-mail","metadata":{"subject":"Fatura de março"}}
             ]}"#,
@@ -339,6 +363,69 @@ mod tests {
     }
 
     #[test]
+    fn an_unprepared_index_is_not_reported_as_no_results() {
+        let cases = [
+            (
+                SearchIndex::Disabled,
+                "Busca desativada",
+                "Ative a indexação de texto na Configuração e use Atualizar o índice de busca na Manutenção.",
+            ),
+            (
+                SearchIndex::Missing,
+                "Busca não preparada",
+                "Use Atualizar o índice de busca na Manutenção.",
+            ),
+        ];
+        for (index, title, guidance) in cases {
+            let calls: Calls = Arc::default();
+            let mut app = app(calls);
+            app.search.runner = Arc::new(move |_, _, _| {
+                Ok(SearchData {
+                    hits: Vec::new(),
+                    index,
+                })
+            });
+            let mut harness = harness(app);
+            harness.state_mut().search.begin();
+            harness.state_mut().search.query = "gato".to_owned();
+            harness.step();
+            press(&mut harness, "Buscar");
+            wait(&mut harness, |app| !app.search.read.pending());
+            harness.step();
+            harness.get_by_role_and_label(Role::Heading, title);
+            harness.get_by_label(guidance);
+            assert!(harness.query_by_label("Nenhum resultado.").is_none());
+        }
+    }
+
+    #[test]
+    fn submitting_with_enter_keeps_focus_in_the_query_field() {
+        let calls: Calls = Arc::default();
+        let mut harness = harness(app(calls.clone()));
+        harness.step();
+        press(&mut harness, "Buscar no conteúdo");
+        harness
+            .get_by_role_and_label(Role::TextInput, "Termo")
+            .focus();
+        harness.step();
+        harness
+            .get_by_role_and_label(Role::TextInput, "Termo")
+            .type_text("gato");
+        harness.step();
+        harness.key_press(egui::Key::Enter);
+        harness.step();
+        wait(&mut harness, |app| !app.search.read.pending());
+        harness.step();
+        harness.step();
+        assert!(
+            harness
+                .get_by_role_and_label(Role::TextInput, "Termo")
+                .is_focused()
+        );
+        assert_eq!(calls.lock().expect("calls").len(), 1);
+    }
+
+    #[test]
     fn a_search_in_progress_has_a_status_and_returns_to_the_gallery() {
         let calls: Calls = Arc::default();
         let mut app = app(calls);
@@ -360,7 +447,13 @@ mod tests {
         harness.step();
 
         press(&mut harness, "Voltar para fotos");
+        harness.step();
         harness.get_by_role_and_label(Role::Heading, "Fotos e vídeos");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Buscar no conteúdo")
+                .is_focused()
+        );
     }
 
     #[test]
@@ -380,31 +473,79 @@ mod tests {
 
     #[test]
     fn semantic_search_has_a_1280_pixel_render() {
-        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
-            let calls: Calls = Arc::default();
-            let mut app = app(calls);
-            app.search.open = true;
-            app.search.query = "gato".to_owned();
-            app.search.data = Some(fixture());
-            let mut harness = Harness::builder()
-                .with_size(egui::vec2(f32::from(width), f32::from(height)))
-                .with_theme(egui::Theme::Dark)
-                .build_ui_state(
-                    |ui, app: &mut DesktopApp| {
-                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
-                    },
-                    app,
-                );
-            harness.step();
-            harness.get_by_role_and_label(Role::Heading, "Busca no conteúdo");
-            harness.get_by_role_and_label(Role::Label, "notes.txt");
-            let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
-            assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
-            let image = harness.render().expect("render the content search");
-            assert_eq!(image.dimensions(), (width.into(), height.into()));
-            let name = format!("semantic-search-dark-{width}x{height}.png");
-            if let Some(path) = super::super::tests::evidence_path(&name) {
-                image.save(path).expect("save desktop screenshot evidence");
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                let calls: Calls = Arc::default();
+                let mut app = app(calls);
+                app.search.open = true;
+                app.search.query = "gato".to_owned();
+                app.search.data = Some(fixture());
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(f32::from(width), f32::from(height)))
+                    .with_theme(theme)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        app,
+                    );
+                harness.step();
+                harness.get_by_role_and_label(Role::Heading, "Busca no conteúdo");
+                harness.get_by_role_and_label(Role::Label, "notes.txt");
+                let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
+                assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
+                let image = harness.render().expect("render the content search");
+                assert_eq!(image.dimensions(), (width.into(), height.into()));
+                let name = format!("semantic-search-{shade}-{width}x{height}.png");
+                if let Some(path) = super::super::tests::evidence_path(&name) {
+                    image.save(path).expect("save desktop screenshot evidence");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_semantic_search_state_has_a_1280_pixel_render() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                for state in ["empty", "error", "disabled", "missing"] {
+                    let calls: Calls = Arc::default();
+                    let mut app = app(calls);
+                    app.search.open = true;
+                    app.search.query = "gato".to_owned();
+                    if state == "empty" {
+                        app.search.data = Some(SearchData::default());
+                    } else if state == "error" {
+                        app.search.failed = true;
+                    } else {
+                        let index = if state == "disabled" {
+                            SearchIndex::Disabled
+                        } else {
+                            SearchIndex::Missing
+                        };
+                        app.search.data = Some(SearchData {
+                            hits: Vec::new(),
+                            index,
+                        });
+                    }
+                    let mut harness = Harness::builder()
+                        .with_size(egui::vec2(f32::from(width), f32::from(height)))
+                        .with_theme(theme)
+                        .build_ui_state(
+                            |ui, app: &mut DesktopApp| {
+                                egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                            },
+                            app,
+                        );
+                    harness.step();
+                    harness.get_by_role_and_label(Role::Heading, "Busca no conteúdo");
+                    let image = harness.render().expect("render a content search state");
+                    assert_eq!(image.dimensions(), (width.into(), height.into()));
+                    let name = format!("semantic-search-{state}-{shade}-{width}x{height}.png");
+                    if let Some(path) = super::super::tests::evidence_path(&name) {
+                        image.save(path).expect("save desktop screenshot evidence");
+                    }
+                }
             }
         }
     }

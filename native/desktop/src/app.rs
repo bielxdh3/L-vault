@@ -437,10 +437,12 @@ impl DesktopApp {
                 if ui.add_enabled(!loading, egui::Button::new(label)).clicked() {
                     self.open_requested = true;
                 }
-                if ui
-                    .add_enabled(!self.creation.busy(), egui::Button::new("Criar cofre"))
-                    .clicked()
-                {
+                let create =
+                    ui.add_enabled(!self.creation.busy(), egui::Button::new("Criar cofre"));
+                if self.creation.take_focus_return() {
+                    create.request_focus();
+                }
+                if create.clicked() {
                     self.create_requested = true;
                 }
             });
@@ -2184,6 +2186,16 @@ fn render_config(ui: &mut egui::Ui, config: &ConfigData) {
             config.more_sources
         ));
     }
+
+    ui.add_space(20.0);
+    heading(ui, "Busca no conteúdo");
+    ui.add_space(8.0);
+    let text_index = if config.text_index_enabled {
+        "Ativada"
+    } else {
+        "Desativada"
+    };
+    setting_row(ui, "indexação de texto", "Indexação de texto", text_index, "");
 
     ui.add_space(20.0);
     heading(ui, "Agendamento configurado");
@@ -7014,6 +7026,7 @@ pub(super) mod tests {
                     .to_owned(),
                 gmail_token_file: "C:/synthetic-vault/config/gmail_token.json".to_owned(),
                 source_sync_enabled: true,
+                text_index_enabled: false,
                 sources: vec![folder("C:/synthetic/Downloads", FolderState::Found)],
                 more_sources: 0,
                 more_tasks: 0,
@@ -7079,6 +7092,7 @@ pub(super) mod tests {
             "Certificado TLS: Não configurado",
             "Chave TLS: Não configurado",
             "Fonte 1: C:/synthetic/Downloads. Encontrada",
+            "Indexação de texto: Desativada",
             "Daily Backup: daily às 02:00",
             INBOX_ROW,
         ] {
@@ -7113,6 +7127,7 @@ pub(super) mod tests {
         }
         harness.get_by_label("Habilitar Daily Backup");
         harness.get_by_label("Habilitar Legacy Bootable Disk Clone");
+        harness.get_by_label("Indexar textos para busca");
         harness.get_by_role_and_label(Role::TextInput, "Dias da semana: Weekly Takeout Import");
 
         press(&mut harness, "Alterar senha");

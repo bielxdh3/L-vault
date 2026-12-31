@@ -35,6 +35,8 @@ pub(super) struct Photos {
     requested: bool,
     // The page asked for could not be read, so "Filtrar" takes the keyboard.
     refocus: bool,
+    // The content search button gets the keyboard back after the search closes.
+    search_focus: bool,
     // The filters in the form, and the ones last applied to the gallery.
     pub(super) draft: PhotoQuery,
     pub(super) query: PhotoQuery,
@@ -63,6 +65,7 @@ impl Default for Photos {
             failed: false,
             requested: false,
             refocus: false,
+            search_focus: false,
             draft: PhotoQuery::default(),
             query: PhotoQuery::default(),
             opened: None,
@@ -94,6 +97,7 @@ impl Photos {
         self.failed = false;
         self.requested = false;
         self.refocus = false;
+        self.search_focus = false;
         self.stamp = Stamp::default();
         self.thumbnails.clear();
         self.incoming = None;
@@ -107,6 +111,7 @@ impl Photos {
         self.failed = false;
         self.requested = false;
         self.refocus = false;
+        self.search_focus = false;
         self.stamp = Stamp::default();
         self.thumbnails.clear();
         self.incoming = None;
@@ -279,6 +284,9 @@ impl DesktopApp {
             let program = self.program;
             self.search
                 .show(ui, self.dashboard_root.as_deref(), program);
+            if !self.search.open {
+                self.photos.search_focus = true;
+            }
             return;
         }
         if self.photos.opened.is_some() {
@@ -298,7 +306,11 @@ impl DesktopApp {
         let mut search = false;
         if self.dashboard_root.is_some() {
             ui.horizontal(|ui| {
-                search = ui.button("Buscar no conteúdo").clicked();
+                let button = ui.button("Buscar no conteúdo");
+                if std::mem::take(&mut self.photos.search_focus) {
+                    button.request_focus();
+                }
+                search = button.clicked();
             });
             ui.add_space(8.0);
         }

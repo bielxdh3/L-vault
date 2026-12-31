@@ -20,9 +20,18 @@ pub(crate) struct SearchHit {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SearchIndex {
+    #[default]
+    Ready,
+    Missing,
+    Disabled,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SearchData {
     pub hits: Vec<SearchHit>,
+    pub index: SearchIndex,
 }
 
 pub(crate) fn search_arguments(query: &str) -> Vec<OsString> {
@@ -57,6 +66,12 @@ pub(crate) fn parse_search_payload(payload: &str) -> Result<SearchData, String> 
     if !matches!(status, "results" | "no_results") {
         return Err("A situação da busca não é conhecida.".to_owned());
     }
+    let index = match value["index_status"].as_str() {
+        Some("ready") => SearchIndex::Ready,
+        Some("missing") => SearchIndex::Missing,
+        Some("disabled") => SearchIndex::Disabled,
+        _ => return Err("A resposta da busca não diz se o índice está pronto.".to_owned()),
+    };
     let results = value["results"]
         .as_vec()
         .ok_or_else(|| "A resposta da busca não contém resultados.".to_owned())?;
@@ -66,11 +81,14 @@ pub(crate) fn parse_search_payload(payload: &str) -> Result<SearchData, String> 
     if (status == "results") != !results.is_empty() {
         return Err("A resposta da busca contradiz a própria situação.".to_owned());
     }
+    if !results.is_empty() && index != SearchIndex::Ready {
+        return Err("A resposta da busca traz resultados sem um índice pronto.".to_owned());
+    }
     let hits = results
         .iter()
         .map(search_hit)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(SearchData { hits })
+    Ok(SearchData { hits, index })
 }
 
 fn search_hit(value: &Yaml) -> Result<SearchHit, String> {
@@ -122,7 +140,7 @@ fn hit_kind(source_ref: &str, metadata: &Yaml) -> &'static str {
 mod tests {
     use super::*;
 
-    const FIXTURE: &str = r#"{"status":"results","embedding_status":"disabled","fallback_reason":"","warnings":[],"results":[
+    const FIXTURE: &str = r#"{"status":"results","embedding_status":"disabled","index_status":"ready","fallback_reason":"","warnings":[],"results":[
         {"source_ref":"file:17","chunk_id":"chunk-000002","score":0.84,"evidence":"lexical","lexical_score":0.5,"vector_score":null,"text":"A domestic feline rests near the window.","metadata":{"filename":"notes.txt","source_kind":"file"}},
         {"source_ref":"gmail:abc","chunk_id":"chunk-000000","score":0.4,"evidence":"lexical","text":"Assunto do e-mail","metadata":{"subject":"Fatura de março"}},
         {"source_ref":"photos://4","chunk_id":"chunk-000000","score":0.3,"evidence":"lexical","text":"Texto reconhecido na foto","metadata":{"media_type":"video"}}
@@ -132,6 +150,7 @@ mod tests {
     fn search_payload_keeps_only_plain_titles_and_text() {
         let data = parse_search_payload(FIXTURE).expect("valid search payload");
 
+        assert_eq!(data.index, SearchIndex::Ready);
         assert_eq!(data.hits.len(), 3);
         assert_eq!(
             (
@@ -153,19 +172,34 @@ mod tests {
             (&data.hits[2].title[..], data.hits[2].kind),
             ("Vídeo", "Vídeo")
         );
-        assert!(parse_search_payload(r#"{"status":"no_results","results":[]}"#).is_ok());
+        for (status, index) in [
+            ("ready", SearchIndex::Ready),
+            ("disabled", SearchIndex::Disabled),
+            ("missing", SearchIndex::Missing),
+        ] {
+            let data = parse_search_payload(&format!(
+                r#"{{"status":"no_results","index_status":"{status}","results":[]}}"#
+            ))
+            .expect("valid index status payload");
+            assert!(data.hits.is_empty());
+            assert_eq!(data.index, index);
+        }
     }
 
     #[test]
     fn search_payload_rejects_contradictions_and_malformed_entries() {
         for payload in [
-            r#"{"status":"results","results":[]}"#,
-            r#"{"status":"no_results","results":[{"source_ref":"file:1","text":"x"}]}"#,
-            r#"{"status":"done","results":[]}"#,
-            r#"{"status":"results","results":{}}"#,
-            r#"{"status":"results","results":[{"source_ref":"file:1","text":1}]}"#,
-            r#"{"status":"results","results":[{"source_ref":"","text":"x"}]}"#,
-            r#"{"status":"results","results":[{"source_ref":"file:1"}]}"#,
+            r#"{"status":"no_results","results":[]}"#,
+            r#"{"status":"no_results","index_status":"unknown","results":[]}"#,
+            r#"{"status":"results","index_status":"disabled","results":[{"source_ref":"file:1","text":"x"}]}"#,
+            r#"{"status":"results","index_status":"missing","results":[{"source_ref":"file:1","text":"x"}]}"#,
+            r#"{"status":"results","index_status":"ready","results":[]}"#,
+            r#"{"status":"no_results","index_status":"ready","results":[{"source_ref":"file:1","text":"x"}]}"#,
+            r#"{"status":"done","index_status":"ready","results":[]}"#,
+            r#"{"status":"results","index_status":"ready","results":{}}"#,
+            r#"{"status":"results","index_status":"ready","results":[{"source_ref":"file:1","text":1}]}"#,
+            r#"{"status":"results","index_status":"ready","results":[{"source_ref":"","text":"x"}]}"#,
+            r#"{"status":"results","index_status":"ready","results":[{"source_ref":"file:1"}]}"#,
         ] {
             assert!(
                 parse_search_payload(payload).is_err(),

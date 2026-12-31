@@ -23,6 +23,7 @@ pub(super) struct CreateVault {
     stage: Stage,
     root: Option<PathBuf>,
     focus_cancel: bool,
+    focus_create: bool,
     read: Reader<()>,
     pub(super) runner: Runner,
 }
@@ -33,6 +34,7 @@ impl Default for CreateVault {
             stage: Stage::Idle,
             root: None,
             focus_cancel: false,
+            focus_create: false,
             read: Reader::new("lvault-vault-create"),
             runner: Arc::new(|program, root| {
                 runner::init_vault(program, root)
@@ -50,6 +52,7 @@ impl CreateVault {
         self.stage = Stage::Confirm;
         self.root = Some(root);
         self.focus_cancel = true;
+        self.focus_create = false;
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -60,7 +63,12 @@ impl CreateVault {
         self.stage = Stage::Idle;
         self.root = None;
         self.focus_cancel = false;
+        self.focus_create = false;
         self.read = Reader::new(self.read.name);
+    }
+
+    pub(super) fn take_focus_return(&mut self) -> bool {
+        std::mem::take(&mut self.focus_create)
     }
 
     /// The new vault's folder once `init` succeeded.
@@ -111,6 +119,7 @@ impl CreateVault {
                     Some(false) => {
                         self.stage = Stage::Idle;
                         self.root = None;
+                        self.focus_create = true;
                     }
                     Some(true) => self.start(program),
                     None => {}
@@ -133,6 +142,7 @@ impl CreateVault {
                 if dismiss {
                     self.stage = Stage::Idle;
                     self.root = None;
+                    self.focus_create = true;
                 }
             }
         }
@@ -225,8 +235,14 @@ mod tests {
                 .is_focused()
         );
         press(&mut harness, "Cancelar");
+        harness.step();
         assert!(calls.lock().expect("calls").is_empty());
         assert!(harness.query_by_label("Criar cofre nesta pasta?").is_none());
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Criar cofre")
+                .is_focused()
+        );
 
         harness.state_mut().creation.choose(root.clone());
         harness.step();
@@ -266,10 +282,12 @@ mod tests {
         harness.get_by_role_and_label(Role::Status, "Não foi possível criar o cofre.");
         assert!(harness.state().dashboard_root.is_none());
         press(&mut harness, "Fechar");
+        harness.step();
+        assert!(harness.query_by_label("Não foi possível criar o cofre.").is_none());
         assert!(
             harness
-                .query_by_label("Não foi possível criar o cofre.")
-                .is_none()
+                .get_by_role_and_label(Role::Button, "Criar cofre")
+                .is_focused()
         );
     }
 
@@ -311,32 +329,62 @@ mod tests {
 
     #[test]
     fn create_vault_has_a_1280_pixel_render() {
-        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
-            let mut app = DesktopApp::default();
-            app.creation
-                .choose(PathBuf::from("C:/synthetic-vault/novo-cofre"));
-            let mut harness = Harness::builder()
-                .with_size(egui::vec2(f32::from(width), f32::from(height)))
-                .with_theme(egui::Theme::Dark)
-                .build_ui_state(
-                    |ui, app: &mut DesktopApp| {
-                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
-                    },
-                    app,
-                );
-            harness.step();
-            harness.step();
-            harness.get_by_role_and_label(Role::Heading, "Criar cofre nesta pasta?");
-            harness.get_by_label("C:/synthetic-vault/novo-cofre");
-            let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
-            assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
-            let image = harness
-                .render()
-                .expect("render the vault creation confirmation");
-            assert_eq!(image.dimensions(), (width.into(), height.into()));
-            let name = format!("create-vault-confirm-dark-{width}x{height}.png");
-            if let Some(path) = evidence_path(&name) {
-                image.save(path).expect("save desktop screenshot evidence");
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                let mut app = DesktopApp::default();
+                app.creation
+                    .choose(PathBuf::from("C:/synthetic-vault/novo-cofre"));
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(f32::from(width), f32::from(height)))
+                    .with_theme(theme)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        app,
+                    );
+                harness.step();
+                harness.step();
+                harness.get_by_role_and_label(Role::Heading, "Criar cofre nesta pasta?");
+                harness.get_by_label("C:/synthetic-vault/novo-cofre");
+                let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
+                assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
+                let image = harness
+                    .render()
+                    .expect("render the vault creation confirmation");
+                assert_eq!(image.dimensions(), (width.into(), height.into()));
+                let name = format!("create-vault-confirm-{shade}-{width}x{height}.png");
+                if let Some(path) = evidence_path(&name) {
+                    image.save(path).expect("save desktop screenshot evidence");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn create_vault_failure_has_a_1280_pixel_render() {
+        for (theme, shade) in [(egui::Theme::Dark, "dark"), (egui::Theme::Light, "light")] {
+            for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+                let mut app = DesktopApp::default();
+                app.creation.stage = Stage::Failed;
+                let mut harness = Harness::builder()
+                    .with_size(egui::vec2(f32::from(width), f32::from(height)))
+                    .with_theme(theme)
+                    .build_ui_state(
+                        |ui, app: &mut DesktopApp| {
+                            egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                        },
+                        app,
+                    );
+                harness.step();
+                harness.step();
+                harness.get_by_role_and_label(Role::Status, "Não foi possível criar o cofre.");
+                let image = harness.render().expect("render the vault creation failure");
+                assert_eq!(image.dimensions(), (width.into(), height.into()));
+                let name = format!("create-vault-error-{shade}-{width}x{height}.png");
+                if let Some(path) = evidence_path(&name) {
+                    image.save(path).expect("save desktop screenshot evidence");
+                }
             }
         }
     }
