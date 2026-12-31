@@ -5952,7 +5952,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(root.join("config")).expect("synthetic config folder");
         std::fs::write(&config, "viewer: {port: 9000}").expect("write synthetic config");
         let mut harness = harness_for(app);
-        let row = "Rede: 127.0.0.1:9000. Loopback local em HTTP por padrão.";
+        let row = "Rede: 127.0.0.1:9000";
         harness.state_mut().followed_at = Instant::now() - FOLLOW_INTERVAL;
         step_until(&mut harness, |app| app.settings.is_some());
         harness.step();
@@ -5996,10 +5996,7 @@ pub(super) mod tests {
         harness.step();
 
         harness.get_by_role_and_label(Role::Status, NOT_UPDATED);
-        harness.get_by_role_and_label(
-            Role::Label,
-            "Rede: 127.0.0.1:9000. Loopback local em HTTP por padrão.",
-        );
+        harness.get_by_role_and_label(Role::Label, "Rede: 127.0.0.1:9000");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -6028,56 +6025,42 @@ pub(super) mod tests {
         step_until(&mut harness, |app| !app.settings_read.pending());
         harness.step();
 
-        harness.get_by_role_and_label(
-            Role::Label,
-            "Rede: 127.0.0.1:9100. Loopback local em HTTP por padrão.",
-        );
+        harness.get_by_role_and_label(Role::Label, "Rede: 127.0.0.1:9100");
         drop(index);
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn the_network_line_says_what_the_command_line_will_do() {
-        for (host, tls_enabled, allow_lan, note) in [
-            (
-                "127.0.0.1",
-                false,
-                false,
-                "Loopback local em HTTP por padrão.",
-            ),
-            (
-                "localhost",
-                true,
-                false,
-                "Loopback local com TLS indicado na configuração: use HTTPS.",
-            ),
-            (
-                "0.0.0.0",
-                true,
-                false,
-                "Atenção: a linha de comando recusa exposição não-loopback sem permitir a rede local.",
-            ),
-            (
-                "0.0.0.0",
-                true,
-                true,
-                "LAN com TLS indicado na configuração; a linha de comando valida certificado e chave.",
-            ),
-            (
-                "0.0.0.0",
-                false,
-                true,
-                "Atenção: exposição não-loopback sem TLS será recusada.",
-            ),
+    fn network_warnings_are_shown_only_in_the_configuration_editor() {
+        let warnings = [
+            "Atenção: a linha de comando recusa exposição não-loopback sem permitir a rede local.",
+            "Atenção: exposição não-loopback sem TLS será recusada.",
+        ];
+        for (host, tls_enabled, allow_lan, warning) in [
+            ("127.0.0.1", false, false, None),
+            ("localhost", true, false, None),
+            ("0.0.0.0", true, false, Some(warnings[0])),
+            ("0.0.0.0", true, true, None),
+            ("0.0.0.0", false, true, Some(warnings[1])),
         ] {
             let mut settings = synthetic_settings();
             let config = settings.config.as_mut().expect("config");
             config.host = host.to_owned();
             config.tls_enabled = tls_enabled;
             config.allow_lan = allow_lan;
-            let harness = harness_for(settings_app(settings));
+            let mut harness = harness_for(settings_app(settings));
 
-            harness.get_by_role_and_label(Role::Label, &format!("Rede: {host}:8787. {note}"));
+            harness.get_by_role_and_label(Role::Label, &format!("Rede: {host}:8787"));
+            for warning in warnings {
+                assert!(harness.query_by_label(warning).is_none());
+            }
+            press(&mut harness, "Editar configuração");
+            for candidate in warnings {
+                assert_eq!(
+                    harness.query_by_label(candidate).is_some(),
+                    warning == Some(candidate)
+                );
+            }
         }
     }
 
@@ -6554,21 +6537,6 @@ pub(super) mod tests {
                 .query_by_label("Edite fontes, caminhos, credenciais e preferências do cofre.")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn network_warning_is_shown_in_the_configuration_editor_at_the_choice() {
-        let mut settings = synthetic_settings();
-        let config = settings.config.as_mut().expect("synthetic config");
-        config.host = "0.0.0.0".to_owned();
-        config.allow_lan = true;
-        config.tls_enabled = false;
-        let mut harness = harness_for(settings_app(settings));
-        let warning = "Atenção: exposição não-loopback sem TLS será recusada.";
-
-        assert!(harness.query_by_label(warning).is_none());
-        press(&mut harness, "Editar configuração");
-        harness.get_by_label(warning);
     }
 
     #[test]
