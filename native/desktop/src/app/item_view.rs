@@ -1741,7 +1741,7 @@ mod tests {
         harness.get_by_role_and_label(
             Role::Heading,
             "Excluir a cópia local deste e-mail? \
-             Orçamento sintético, de (remetente desconhecido)",
+             Orçamento sintético, de (remetente desconhecido), Data não identificada",
         );
         harness.get_by_label(
             "Apaga só a cópia local: o texto, o HTML e os anexos não compartilhados. \

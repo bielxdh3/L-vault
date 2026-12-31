@@ -2681,6 +2681,16 @@ fn or_else<'a>(text: &'a str, fallback: &'a str) -> &'a str {
     if text.is_empty() { fallback } else { text }
 }
 
+// Names one e-mail for deletion, so repeated subjects and senders still tell messages apart.
+fn email_name(subject: &str, sender: &str, date: &str) -> String {
+    format!(
+        "{}, de {}, {}",
+        or_else(subject, "(sem assunto)"),
+        or_else(sender, "(remetente desconhecido)"),
+        or_else(date, "Data não identificada")
+    )
+}
+
 // Returns the message the user asked to open, and the stored path and name of the one to delete.
 fn gmail_list(
     ui: &mut egui::Ui,
@@ -2730,7 +2740,7 @@ fn gmail_list(
                         if button.clicked() {
                             open = Some(item.id);
                         }
-                        let name = format!("{subject}, de {sender}");
+                        let name = email_name(&item.subject, &item.sender, &item.date);
                         if let Some(path) = &item.path
                             && item_view::delete_button(ui, &name, removable)
                         {
@@ -2802,8 +2812,8 @@ fn render_message(
             if let Some(stored) = &message.path
                 && item_view::delete_button(ui, "arquivo do e-mail", removable)
             {
-                let sender = or_else(&message.sender, "(remetente desconhecido)");
-                remove = Some((stored.clone(), format!("{subject}, de {sender}")));
+                let target = email_name(&message.subject, &message.sender, &message.date);
+                remove = Some((stored.clone(), target));
             }
             if !message.attachments.is_empty() {
                 ui.add_space(12.0);
@@ -4354,7 +4364,7 @@ pub(super) mod tests {
         );
         harness.get_by_role_and_label(
             Role::Button,
-            "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>",
+            "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>, Fri, 6 Feb 2026 10:00:00 -0300",
         );
     }
 
@@ -4381,7 +4391,7 @@ pub(super) mod tests {
         let mut harness = harness_for(app);
         harness.step();
 
-        let delete = "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>";
+        let delete = "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>, Fri, 6 Feb 2026 10:00:00 -0300";
         harness.get_by_role_and_label(Role::Button, delete).click();
         for _ in 0..500 {
             harness.step();
@@ -4394,9 +4404,14 @@ pub(super) mod tests {
 
         harness.get_by_role_and_label(
             Role::Heading,
-            "Excluir a cópia local deste e-mail? Orçamento sintético, de Ana <ana@example.invalid>",
+            "Excluir a cópia local deste e-mail? \
+             Orçamento sintético, de Ana <ana@example.invalid>, \
+             Fri, 6 Feb 2026 10:00:00 -0300",
         );
-        harness.get_by_label("Orçamento sintético, de Ana <ana@example.invalid>");
+        harness.get_by_label(
+            "Orçamento sintético, de Ana <ana@example.invalid>, \
+             Fri, 6 Feb 2026 10:00:00 -0300",
+        );
         harness.get_by_label(
             "Apaga só a cópia local: o texto, o HTML e os anexos não compartilhados. \
              Compartilhados permanecem.",
@@ -4478,7 +4493,8 @@ pub(super) mod tests {
         let mut harness = harness_for(app);
         harness.step();
 
-        let target = "Contrato sintético, de Caio <caio@example.invalid>";
+        let target = "Contrato sintético, de Caio <caio@example.invalid>, \
+                      Sat, 7 Feb 2026 11:00:00 -0300";
         harness
             .get_by_role_and_label(Role::Button, &format!("Excluir do cofre: {target}"))
             .click();
@@ -4557,7 +4573,7 @@ pub(super) mod tests {
 
         let mut harness = harness_for(app);
         harness.step();
-        let delete = "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>";
+        let delete = "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>, Fri, 6 Feb 2026 10:00:00 -0300";
         harness.get_by_role_and_label(Role::Button, delete).click();
         for _ in 0..500 {
             harness.step();
@@ -4604,7 +4620,7 @@ pub(super) mod tests {
             harness
                 .query_by_role_and_label(
                     Role::Button,
-                    "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>",
+                    "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>, Fri, 6 Feb 2026 10:00:00 -0300",
                 )
                 .is_none()
         );
@@ -4761,7 +4777,7 @@ pub(super) mod tests {
                     app,
                 );
             harness.step();
-            let delete = "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>";
+            let delete = "Excluir do cofre: Orçamento sintético, de Ana <ana@example.invalid>, Fri, 6 Feb 2026 10:00:00 -0300";
             harness.get_by_role_and_label(Role::Button, delete).click();
             for _ in 0..500 {
                 harness.step();
@@ -4832,8 +4848,12 @@ pub(super) mod tests {
                  Fri, 6 Feb 2026 10:00:00 -0300 · 1 anexo(s)"
             )
         };
-        let delete =
-            |subject: &str| format!("Excluir do cofre: {subject}, de Ana <ana@example.invalid>");
+        let delete = |subject: &str| {
+            format!(
+                "Excluir do cofre: {subject}, de Ana <ana@example.invalid>, \
+                 Fri, 6 Feb 2026 10:00:00 -0300"
+            )
+        };
         let mut harness = harness_for(app);
         harness.step();
 
