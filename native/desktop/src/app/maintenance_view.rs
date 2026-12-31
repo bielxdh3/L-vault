@@ -28,6 +28,7 @@ struct Job {
     // What was chosen on the screen, and how the question names it.
     arguments: Vec<OsString>,
     subject: Option<String>,
+    warning: Option<&'static str>,
     phase: Phase,
 }
 
@@ -160,11 +161,16 @@ impl Upkeep {
         } else {
             Phase::Done(Err("Não foi possível iniciar a tarefa.".to_owned()))
         };
+        let warning = task.warning.or_else(|| {
+            (task.command == "auto-takeout" && crate::settings::takeout_moves_sources(&root))
+                .then_some(maintenance::TAKEOUT_MOVE_WARNING)
+        });
         self.job = Some(Job {
             task,
             root,
             arguments,
             subject,
+            warning,
             phase,
         });
     }
@@ -195,7 +201,7 @@ impl Upkeep {
                     if let Some(subject) = &job.subject {
                         ui.label(subject);
                     }
-                    if let Some(warning) = job.task.warning {
+                    if let Some(warning) = job.warning {
                         ui.label(warning);
                     }
                     ui.label(format!("Cofre: {}", job.root.display()));
@@ -514,6 +520,44 @@ mod tests {
         press(&mut harness, "Limpar o índice de arquivos ausentes");
 
         harness.get_by_label(warning);
+    }
+
+    #[test]
+    fn the_takeout_move_warning_appears_only_in_the_confirmation_when_zip_sources_move() {
+        let root =
+            std::env::temp_dir().join(format!("lvault-maintenance-takeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config")).expect("create synthetic config folder");
+        let config = root.join("config/config.yaml");
+        let warning = "Move os ZIPs do Takeout das pastas de origem.";
+        let (mut app, _) = app();
+        app.dashboard_root = Some(root.clone());
+        let mut harness = harness(app, 1160.0, 760.0, egui::Theme::Dark);
+        harness.step();
+
+        press(&mut harness, "Buscar Takeout nas fontes");
+        assert!(harness.query_by_label(warning).is_none());
+        press(&mut harness, "Cancelar");
+
+        std::fs::write(&config, "safety:\n  never_delete_sources: true\n")
+            .expect("write copy configuration");
+        press(&mut harness, "Buscar Takeout nas fontes");
+        assert!(harness.query_by_label(warning).is_none());
+        press(&mut harness, "Cancelar");
+
+        std::fs::write(&config, "safety:\n  never_delete_sources: false\n")
+            .expect("write move configuration");
+        assert!(harness.query_by_label(warning).is_none());
+        press(&mut harness, "Copiar das fontes configuradas");
+        assert!(harness.query_by_label(warning).is_none());
+        press(&mut harness, "Cancelar");
+        assert!(harness.query_by_label(warning).is_none());
+        press(&mut harness, "Buscar Takeout nas fontes");
+        harness.get_by_label(warning);
+        press(&mut harness, "Cancelar");
+        assert!(harness.query_by_label(warning).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
