@@ -4361,6 +4361,7 @@ pub(super) mod tests {
     fn gmail_list_deletes_only_the_local_copy_after_a_short_confirmation() {
         let stored = "C:/synthetic-vault/vault/./mensagem.eml";
         let mut app = gmail_app();
+        app.program = || Some(PathBuf::from("synthetic-localvault"));
         app.gmail.as_mut().expect("list").items[0].path = Some(stored.to_owned());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
