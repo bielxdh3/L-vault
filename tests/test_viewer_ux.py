@@ -149,7 +149,7 @@ def test_dashboard_scores_explicit_copy_domains_and_shows_their_evidence(tmp_pat
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
-    assert payload["schema"] == 1
+    assert payload["schema"] == 2
     assert payload["score"] == 33
     assert payload["topology"] == {"score": 26, "max_score": 30}
     assert payload["backup_evidence"] == {"score": 7, "max_score": 20}
@@ -371,3 +371,109 @@ def test_dashboard_separates_incomplete_runs_and_synthetic_restore_tests(tmp_pat
     assert finished_at in response.text
     assert "teste sintetico" in response.text.casefold()
     assert "Sem evidencia duravel de restauracao" in response.text
+
+
+def test_dashboard_resilience_cli_exposes_recovery_center_evidence(tmp_path: Path, monkeypatch):
+    _client(tmp_path)
+    p = ensure_directories(tmp_path / "vault")
+    finished_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    config = p.config / "config.yaml"
+    config.write_text(yaml.safe_dump({"safety": {"minimum_free_gb": 999999}}), encoding="utf-8")
+    digest = "a" * 64
+    monkeypatch.setattr(
+        "localvault.health.replica_status",
+        lambda _p: {
+            "status": "completed",
+            "configured": True,
+            "schema_version": 2,
+            "manifest_sha256": digest,
+            "manifest_verification": {"status": "verified", "manifest_sha256": digest},
+            "manifest": {"operation": {"completed_at": finished_at}},
+        },
+    )
+    _write_restore_drill_fixture(
+        p,
+        status="failed",
+        synthetic=False,
+        failures=[{"stage": "restore", "file_class": "photo", "item_path": "private-photo.jpg", "error": "copy failed"}],
+    )
+    with db.connect(p.db) as conn:
+        daily_id = _insert_run(conn, "localvault", "daily_backup", "ok", finished_at, finished_at)
+        conn.execute("INSERT INTO backup_manifests (run_id,payload,sha256) VALUES (?,?,?)", (daily_id, "{}", "hash"))
+        _insert_run(conn, "vault", "verify_full", "ok", finished_at, finished_at)
+        _insert_run(conn, "localvault", "failed_backup", "failed", finished_at, finished_at)
+        _insert_run(conn, "synthetic", "recovery", "ok", finished_at, finished_at)
+
+    from typer.testing import CliRunner
+    from localvault.cli import app as cli_app
+
+    result = CliRunner().invoke(
+        cli_app,
+        ["dashboard-resilience", "--root", str(p.root)],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["schema"] == 2
+    recovery = payload["recovery"]
+    assert recovery["freshness"]["healthy"] is False
+    sources = recovery["freshness"]["sources"]
+    assert list(sources) == ["daily_backup", "full_verification", "replica", "restore_drill"]
+    assert sources["daily_backup"]["status"] == "current"
+    assert sources["daily_backup"]["evidence_source"] == "backup_runs + backup_manifests.run_id"
+    assert sources["daily_backup"]["age_days"] is not None
+    assert sources["full_verification"]["status"] == "current"
+    assert sources["replica"]["status"] == "current"
+    assert sources["restore_drill"]["status"] == "failed"
+    assert recovery["freshness"]["gaps"] == [
+        {"source": "restore_drill", "status": "failed", "reason": "restore_drill_failed"}
+    ]
+    assert "evidence" not in sources["daily_backup"]
+    assert recovery["filesystem"]["low_space"] is True
+    assert recovery["filesystem"]["minimum_free_bytes"] == int(999999 * 1024 ** 3)
+    assert recovery["minimum_free_gb"] == 999999.0
+    assert recovery["stale_interrupted_run_count"] == 0
+    assert recovery["incomplete_runs"] == [
+        {
+            "source": "localvault",
+            "mode": "failed_backup",
+            "status": "failed",
+            "started_at": finished_at,
+            "finished_at": finished_at,
+            "failed_count": 0,
+        }
+    ]
+    assert recovery["latest_synthetic_test"] == {"status": "ok", "finished_at": finished_at}
+    assert recovery["restore_drill"] == {
+        "status": "failed",
+        "verified_count": 0,
+        "failure_summary": "Failed stage: restore (photo)",
+        "synthetic": False,
+    }
+    assert "private-photo.jpg" not in result.output
+    assert "copy failed" not in result.output
+
+
+def test_dashboard_resilience_cli_never_reports_synthetic_restore_as_real(tmp_path: Path):
+    _client(tmp_path)
+    p = ensure_directories(tmp_path / "vault")
+    _write_restore_drill_fixture(p, status="passed", synthetic=True)
+
+    from typer.testing import CliRunner
+    from localvault.cli import app as cli_app
+
+    result = CliRunner().invoke(
+        cli_app,
+        ["dashboard-resilience", "--root", str(p.root)],
+    )
+
+    assert result.exit_code == 0, result.output
+    recovery = json.loads(result.output)["recovery"]
+    assert recovery["freshness"]["sources"]["restore_drill"]["status"] == "unknown"
+    assert recovery["freshness"]["sources"]["restore_drill"]["evidence_source"] == "synthetic recovery-test output"
+    assert recovery["restore_drill"] == {
+        "status": "unknown",
+        "verified_count": 0,
+        "failure_summary": None,
+        "synthetic": True,
+    }
