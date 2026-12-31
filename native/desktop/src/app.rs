@@ -3299,13 +3299,30 @@ pub(super) mod tests {
                             "{label} extends past the viewport at {width}x{height}: {shown:?}"
                         );
                     }
+                    let single_line = harness.get_by_label("Réplica: falhou").rect().height();
+                    for label in [
+                        "Backup diário: atual · 29/12/2026 12:00 UTC",
+                        "Verificação integral: nunca feita",
+                        "Réplica: falhou",
+                        "Teste de restauração: falhou · 29/12/2026 13:00 UTC",
+                    ] {
+                        let shown = harness.get_by_label(label).rect();
+                        assert!(
+                            shown.right() <= width as f32,
+                            "{label} extends past the viewport at {width}x{height}: {shown:?}"
+                        );
+                        assert!(
+                            shown.height() <= single_line + 0.5,
+                            "{label} wraps past one line at {width}x{height}: {shown:?}"
+                        );
+                    }
                 }
 
                 if width == 1280 {
                     for label in [
                         "Espaço livre: 10.0 GB · mínimo: 20.0 GB",
                         "Frescor por origem",
-                        "Teste sintético: ok em 29/12/2026 12:10 UTC · não é evidência de restauração real.",
+                        "Teste sintético: concluído em 29/12/2026 12:10 UTC · não é evidência de restauração real.",
                     ] {
                         let shown = harness.get_by_label(label).rect();
                         assert!(
@@ -3332,7 +3349,7 @@ pub(super) mod tests {
                 }
 
                 if width == 900 && shade == "dark" {
-                    let last = "Teste sintético: ok em 29/12/2026 12:10 UTC · não é evidência de restauração real.";
+                    let last = "Teste sintético: concluído em 29/12/2026 12:10 UTC · não é evidência de restauração real.";
                     harness
                         .get_by_label("Centro de recuperação · Requer atenção")
                         .focus();

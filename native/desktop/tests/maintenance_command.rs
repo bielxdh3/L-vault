@@ -16,6 +16,19 @@ fn only_the_scheduled_task_changes_skip_the_script_prompt() {
 }
 
 #[test]
+fn inbox_import_is_the_web_ingest_all_routine_under_sources() {
+    let task = TASKS
+        .iter()
+        .find(|task| task.label == "Importar inbox")
+        .expect("inbox import routine");
+
+    assert_eq!(task.command, "ingest-all");
+    assert_eq!(task.group, "Fontes e importação");
+    assert!(task.flags.is_empty());
+    assert!(!task.rootless);
+}
+
+#[test]
 fn every_routine_can_be_told_apart_and_each_group_is_listed_once() {
     let labels: HashSet<&str> = TASKS.iter().map(|task| task.label).collect();
     assert_eq!(labels.len(), TASKS.len());

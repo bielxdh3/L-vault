@@ -530,6 +530,20 @@ mod tests {
     }
 
     #[test]
+    fn inbox_import_confirms_and_runs_ingest_all() {
+        let (app, calls) = app();
+        let mut harness = harness(app, 1160.0, 760.0, egui::Theme::Dark);
+        harness.step();
+
+        press(&mut harness, "Importar inbox");
+        harness.get_by_role_and_label(Role::Heading, "Executar: Importar inbox?");
+        assert!(calls.lock().expect("calls").is_empty());
+        press(&mut harness, "Executar");
+
+        assert_eq!(*calls.lock().expect("calls"), ["ingest-all"]);
+    }
+
+    #[test]
     fn a_maintenance_warning_appears_only_after_the_task_is_chosen() {
         let (app, _) = app();
         let mut harness = harness(app, 1160.0, 760.0, egui::Theme::Dark);
