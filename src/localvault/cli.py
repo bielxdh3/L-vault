@@ -1054,7 +1054,7 @@ def disk_clone_status(root: Path = root_option()):
     p = prepare(root)
     status = disk_clone_dashboard_data(p)
     status["offline_runtime"] = OfflineRuntimeValidator().validate().payload()
-    console.print_json(json.dumps(status, ensure_ascii=False, default=str))
+    typer.echo(json.dumps(status, ensure_ascii=False, separators=(",", ":"), default=str))
 
 
 @app.command("disk-clone-check")
@@ -1064,11 +1064,11 @@ def disk_clone_check(root: Path = root_option()):
     try:
         result = CloneService(p).preflight(perform_activity=False, require_enabled=False)
     except DiskCloneBlocked as exc:
-        console.print(f"State: {exc.state}\nReason: {exc.reason}")
+        typer.echo(f"State: {exc.state}\nReason: {exc.reason}")
         raise typer.Exit(1)
-    console.print(f"State: {result.state}\nReason: {result.reason}")
+    typer.echo(f"State: {result.state}\nReason: {result.reason}")
     if result.details:
-        console.print_json(json.dumps(result.details, ensure_ascii=False, default=str))
+        typer.echo(json.dumps(result.details, ensure_ascii=False, separators=(",", ":"), default=str))
     if not result.ok:
         raise typer.Exit(1)
 
@@ -1078,7 +1078,7 @@ def disk_clone_simulate(root: Path = root_option()):
     """Exercise the fake offline Clonezilla round trip without touching host disks."""
     with tempfile.TemporaryDirectory(prefix="localvault-clone-sim-") as temp_root:
         result = simulate_offline_round_trip(Path(temp_root))
-    console.print_json(json.dumps(result, ensure_ascii=False, default=str))
+    typer.echo(json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str))
     if result.get("state") != "offline_simulation_completed":
         raise typer.Exit(1)
 
@@ -1089,7 +1089,7 @@ def disk_clone_virtual_roundtrip(root: Path = root_option()):
     prepare(root)
     with tempfile.TemporaryDirectory(prefix="localvault-clone-virtual-") as temp_root:
         result = simulate_virtual_offline_round_trip(Path(temp_root))
-    console.print_json(json.dumps(result, ensure_ascii=False, default=str))
+    typer.echo(json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str))
     if result.get("state") != "consumed":
         raise typer.Exit(1)
 
@@ -1195,7 +1195,7 @@ def disk_clone_artifact_status(cache: Path = _artifact_cache_option()):
         path = Path(cache) / name
         safe = path.is_file() and not path.is_symlink()
         result.append({"filename": name, "present": safe, "size": path.stat().st_size if safe else 0})
-    console.print_json(json.dumps({"state": "artifact_cache_status", "artifacts": result}, ensure_ascii=False))
+    typer.echo(json.dumps({"state": "artifact_cache_status", "artifacts": result}, ensure_ascii=False, separators=(",", ":")))
 
 
 @app.command("disk-clone-attestor-status")
@@ -1259,7 +1259,7 @@ def disk_clone_run(root: Path = root_option()):
     """Report the deferred offline handoff; never starts a Windows clone."""
     config = validated_disk_clone_config(root)
     if not config["enabled"]:
-        console.print_json(json.dumps({"state": "blocked_configuration", "reason": "A clonagem esta desativada por configuracao."}, ensure_ascii=False))
+        typer.echo(json.dumps({"state": "blocked_configuration", "reason": "A clonagem esta desativada por configuracao."}, ensure_ascii=False, separators=(",", ":")))
         raise typer.Exit(1)
     prepare(root)
     result = {
@@ -1267,7 +1267,7 @@ def disk_clone_run(root: Path = root_option()):
         "reason": "Clonezilla Live boot handoff is not configured; no reboot or storage mutation is permitted in this phase.",
         "boot_tested": False,
     }
-    console.print_json(json.dumps(result, ensure_ascii=False, default=str))
+    typer.echo(json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str))
     if result.get("state") not in {"success", "skipped_not_due", "skipped_outside_window", "skipped_window_expired_before_start", "skipped_no_interactive_session", "skipped_target_missing", "skipped_high_source_activity"}:
         raise typer.Exit(1)
 

@@ -199,6 +199,17 @@ pub(crate) fn run_capture(
     command.args(options).output()
 }
 
+/// As `run_capture`, for the few read-only commands that take no `--root`.
+pub(crate) fn run_capture_rootless(
+    program: &Path,
+    root: &Path,
+    name: &str,
+    options: &[OsString],
+) -> io::Result<Output> {
+    let mut command = plain_command(program, root, name);
+    command.args(options).output()
+}
+
 /// Prepares a vault folder: creates its directories, configuration and empty index when missing,
 /// while `init` keeps any configuration already present.
 pub(crate) fn init_vault(program: &Path, root: &Path) -> io::Result<()> {
