@@ -1012,7 +1012,8 @@ def test_disk_clone_run_is_blocked_when_disabled(tmp_path: Path):
 
 
 def test_legacy_clone_commands_emit_compact_single_line_json(tmp_path: Path):
-    root = ensure_directories(tmp_path / "vault")
+    root = tmp_path / "vault"
+    ensure_directories(root)
     commands = [
         (["disk-clone-status", "--root", str(root)], 0, None),
         (["disk-clone-run", "--root", str(root)], 1, "blocked_configuration"),
@@ -1034,7 +1035,8 @@ def test_legacy_clone_commands_emit_compact_single_line_json(tmp_path: Path):
 
 
 def test_disk_clone_check_emits_unwrapped_state_and_reason(tmp_path: Path):
-    root = ensure_directories(tmp_path / "vault")
+    root = tmp_path / "vault"
+    ensure_directories(root)
     result = runner.invoke(app, ["disk-clone-check", "--root", str(root)])
     lines = result.output.strip().splitlines()
     assert len(lines) >= 2, result.output
