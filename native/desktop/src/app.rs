@@ -4885,6 +4885,45 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn timeline_expanded_copy_has_a_1280_pixel_render() {
+        for (theme, name) in [
+            (egui::Theme::Light, "timeline-copy-light-1280x800.png"),
+            (egui::Theme::Dark, "timeline-copy-dark-1280x800.png"),
+        ] {
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1280.0, 800.0))
+                .with_theme(theme)
+                .build_ui_state(
+                    |ui, app: &mut DesktopApp| {
+                        egui::Frame::central_panel(ui.style()).show(ui, |ui| app.ui(ui));
+                    },
+                    timeline_app(),
+                );
+            harness.step();
+            harness.get_by_label("Outras cópias arquivadas (1)").click();
+            harness.run();
+
+            let image = harness.render().expect("render the expanded copy");
+            assert_eq!(image.dimensions(), (1280, 800));
+            if let Some(path) = evidence_path(name) {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_message_detail_has_a_1280_pixel_render() {
+        for (theme, name) in [
+            (egui::Theme::Light, "timeline-message-light-1280x800.png"),
+            (egui::Theme::Dark, "timeline-message-dark-1280x800.png"),
+        ] {
+            let mut app = open_message_app();
+            app.message_origin = Some(TimelineDetail::Gmail(7));
+            render_evidence(app, theme, (1280, 800), 0, name);
+        }
+    }
+
     fn gmail_app() -> DesktopApp {
         DesktopApp {
             screen: Screen::Gmail,
