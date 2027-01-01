@@ -28,9 +28,6 @@ enum Operation {
 enum LegacyOperation {
     Status,
     Check,
-    Run,
-    Simulate,
-    Virtual,
     Artifacts,
 }
 
@@ -39,43 +36,31 @@ impl LegacyOperation {
         match self {
             Self::Status => "disk-clone-status",
             Self::Check => "disk-clone-check",
-            Self::Run => "disk-clone-run",
-            Self::Simulate => "disk-clone-simulate",
-            Self::Virtual => "disk-clone-virtual-roundtrip",
             Self::Artifacts => "disk-clone-artifact-status",
         }
     }
 
     fn button(self) -> &'static str {
         match self {
-            Self::Status => "Verificar estado legado",
-            Self::Check => "Verificar discos legados",
-            Self::Run => "Verificar execução legada",
-            Self::Simulate => "Simular cópia legada",
-            Self::Virtual => "Validar retorno virtual",
-            Self::Artifacts => "Verificar arquivos legados",
+            Self::Status => "Verificar estado",
+            Self::Check => "Conferir discos",
+            Self::Artifacts => "Verificar arquivos",
         }
     }
 
     fn busy(self) -> &'static str {
         match self {
-            Self::Status => "Consultando o estado do clone legado…",
-            Self::Check => "Verificando os discos legados…",
-            Self::Run => "Verificando a execução legada…",
-            Self::Simulate => "Simulando a cópia legada…",
-            Self::Virtual => "Validando o retorno virtual…",
-            Self::Artifacts => "Verificando os arquivos legados…",
+            Self::Status => "Consultando o estado…",
+            Self::Check => "Conferindo os discos…",
+            Self::Artifacts => "Verificando os arquivos…",
         }
     }
 
     fn failure(self) -> &'static str {
         match self {
-            Self::Status => "Não foi possível consultar o estado do clone legado.",
-            Self::Check => "Não foi possível verificar os discos legados.",
-            Self::Run => "Não foi possível verificar a execução legada.",
-            Self::Simulate => "Não foi possível simular a cópia legada.",
-            Self::Virtual => "Não foi possível validar o retorno virtual.",
-            Self::Artifacts => "Não foi possível verificar os arquivos legados.",
+            Self::Status => "Não foi possível consultar o estado.",
+            Self::Check => "Não foi possível conferir os discos.",
+            Self::Artifacts => "Não foi possível verificar os arquivos.",
         }
     }
 }
@@ -84,12 +69,14 @@ impl LegacyOperation {
 struct LegacyReport {
     operation: LegacyOperation,
     rows: Vec<String>,
+    enabled: bool,
 }
 
 struct LegacyPending {
     root: PathBuf,
     operation: LegacyOperation,
     receiver: Receiver<Result<LegacyReport, String>>,
+    probe: bool,
 }
 
 type LegacyRunner =
@@ -196,6 +183,8 @@ pub(super) struct DataCloneView {
     legacy_pending: Option<LegacyPending>,
     legacy_result: Option<LegacyReport>,
     legacy_error: Option<String>,
+    legacy_enabled: bool,
+    legacy_probed_root: Option<PathBuf>,
     legacy_runner: LegacyRunner,
     program: Option<fn() -> Option<PathBuf>>,
     runner: Runner,
@@ -217,6 +206,8 @@ impl Default for DataCloneView {
             legacy_pending: None,
             legacy_result: None,
             legacy_error: None,
+            legacy_enabled: false,
+            legacy_probed_root: None,
             legacy_runner: Arc::new(run_legacy),
             program: None,
             runner: Arc::new(run),
@@ -255,6 +246,8 @@ impl DataCloneView {
             self.error = None;
             self.legacy_result = None;
             self.legacy_error = None;
+            self.legacy_enabled = false;
+            self.legacy_probed_root = None;
             self.forget_question();
         }
         if self.status.is_none()
@@ -262,6 +255,10 @@ impl DataCloneView {
             && self.status_error_root.as_deref() != Some(root)
         {
             self.start(root.to_owned(), Operation::Status, String::new(), context);
+        }
+        if self.legacy_probed_root.as_deref() != Some(root) {
+            self.legacy_probed_root = Some(root.to_owned());
+            self.probe_legacy(root.to_owned(), context);
         }
     }
 
@@ -271,22 +268,29 @@ impl DataCloneView {
             match pending.receiver.try_recv() {
                 Ok(result) => {
                     completed_any = true;
-                    match result {
-                        Ok(report) => {
-                            self.legacy_result = Some(report);
-                            self.legacy_error = None;
+                    if pending.probe {
+                        if let Ok(report) = result {
+                            self.legacy_enabled = report.enabled;
                         }
-                        Err(error) => {
-                            self.legacy_result = None;
-                            self.legacy_error = Some(error);
+                    } else {
+                        match result {
+                            Ok(report) => {
+                                self.legacy_result = Some(report);
+                                self.legacy_error = None;
+                            }
+                            Err(error) => {
+                                self.legacy_result = None;
+                                self.legacy_error = Some(error);
+                            }
                         }
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
                     completed_any = true;
-                    self.legacy_result = None;
-                    self.legacy_error =
-                        Some("A consulta do clone legado terminou sem resposta.".to_owned());
+                    if !pending.probe {
+                        self.legacy_result = None;
+                        self.legacy_error = Some("A consulta terminou sem resposta.".to_owned());
+                    }
                 }
                 Err(TryRecvError::Empty) => self.legacy_pending = Some(pending),
             }
@@ -453,13 +457,35 @@ impl DataCloneView {
     }
 
     fn start_legacy(&mut self, root: PathBuf, operation: LegacyOperation, context: &egui::Context) {
+        self.start_legacy_worker(root, operation, false, context);
+    }
+
+    fn probe_legacy(&mut self, root: PathBuf, context: &egui::Context) {
+        if self.legacy_pending.is_some() {
+            return;
+        }
+        if self.program.is_none() {
+            return;
+        }
+        self.start_legacy_worker(root, LegacyOperation::Status, true, context);
+    }
+
+    fn start_legacy_worker(
+        &mut self,
+        root: PathBuf,
+        operation: LegacyOperation,
+        probe: bool,
+        context: &egui::Context,
+    ) {
         if self.legacy_pending.is_some() {
             return;
         }
         let Some(program) = self.program else {
-            self.legacy_result = None;
-            self.legacy_error =
-                Some("Não foi possível encontrar a linha de comando do L-Vault.".to_owned());
+            if !probe {
+                self.legacy_result = None;
+                self.legacy_error =
+                    Some("Não foi possível encontrar a linha de comando do L-Vault.".to_owned());
+            }
             return;
         };
         let runner = self.legacy_runner.clone();
@@ -483,14 +509,18 @@ impl DataCloneView {
                     root,
                     operation,
                     receiver,
+                    probe,
                 });
-                self.legacy_result = None;
-                self.legacy_error = None;
+                if !probe {
+                    self.legacy_result = None;
+                    self.legacy_error = None;
+                }
             }
             Err(_) => {
-                self.legacy_result = None;
-                self.legacy_error =
-                    Some("Não foi possível iniciar a consulta do clone legado.".to_owned());
+                if !probe {
+                    self.legacy_result = None;
+                    self.legacy_error = Some("Não foi possível iniciar a consulta.".to_owned());
+                }
             }
         }
     }
@@ -501,11 +531,13 @@ impl DataCloneView {
         waiting: bool,
         status_pending: bool,
     ) -> Option<LegacyOperation> {
+        if !self.legacy_enabled {
+            return None;
+        }
         ui.add_space(16.0);
         let title = "Clone legado (opcional)";
         let heading = ui.heading(title);
         heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, title));
-        ui.label("Inicialização offline não configurada; nenhum clone real é executado.");
         let active = self.status.as_ref().is_some_and(Status::active);
         let enabled = !waiting && !status_pending && !active && self.legacy_pending.is_none();
         let mut chosen = None;
@@ -513,9 +545,6 @@ impl DataCloneView {
             for operation in [
                 LegacyOperation::Status,
                 LegacyOperation::Check,
-                LegacyOperation::Run,
-                LegacyOperation::Simulate,
-                LegacyOperation::Virtual,
                 LegacyOperation::Artifacts,
             ] {
                 if ui
@@ -535,7 +564,9 @@ impl DataCloneView {
         if let Some(report) = &self.legacy_result {
             let _ = report.operation;
             for row in &report.rows {
-                announced(ui, row);
+                if !legacy_row_is_negative(row) {
+                    announced(ui, row);
+                }
             }
         }
         chosen
@@ -1024,15 +1055,6 @@ fn run_legacy(
         LegacyOperation::Status => {
             parse_legacy_status(&json_value(&stdout).map_err(|_| operation.failure().to_owned())?)
         }
-        LegacyOperation::Run => {
-            parse_legacy_run(&json_value(&stdout).map_err(|_| operation.failure().to_owned())?)
-        }
-        LegacyOperation::Simulate => {
-            parse_legacy_simulate(&json_value(&stdout).map_err(|_| operation.failure().to_owned())?)
-        }
-        LegacyOperation::Virtual => {
-            parse_legacy_virtual(&json_value(&stdout).map_err(|_| operation.failure().to_owned())?)
-        }
         LegacyOperation::Artifacts => parse_legacy_artifacts(
             &json_value(&stdout).map_err(|_| operation.failure().to_owned())?,
         ),
@@ -1041,6 +1063,27 @@ fn run_legacy(
 
 fn yes_no(value: bool) -> &'static str {
     if value { "sim" } else { "não" }
+}
+
+fn legacy_row_is_negative(row: &str) -> bool {
+    let value = row.split_once(':').map_or(row, |(_, value)| value).trim();
+    let lowered = value.to_lowercase();
+    [
+        "não",
+        "nao",
+        "ausente",
+        "bloquead",
+        "indispon",
+        "interromp",
+        "falhou",
+        "nenhum",
+        "desativad",
+        "reinscri",
+        "obrigat",
+        "erro",
+    ]
+    .iter()
+    .any(|word| lowered.contains(word))
 }
 
 fn legacy_state_label(state: &str) -> &'static str {
@@ -1118,6 +1161,7 @@ fn parse_legacy_status(value: &Yaml) -> Result<LegacyReport, String> {
         return Err("A resposta do estado legado não foi reconhecida.".to_owned());
     }
     let runtime_state = value["offline_runtime"]["state"].as_str().unwrap_or("");
+    let enabled = value["enabled"].as_bool().unwrap_or(false);
     let rows = vec![
         format!(
             "Clone legado: {}",
@@ -1144,6 +1188,7 @@ fn parse_legacy_status(value: &Yaml) -> Result<LegacyReport, String> {
     Ok(LegacyReport {
         operation: LegacyOperation::Status,
         rows,
+        enabled,
     })
 }
 
@@ -1192,96 +1237,7 @@ fn parse_legacy_check(output: &str) -> Result<LegacyReport, String> {
     Ok(LegacyReport {
         operation: LegacyOperation::Check,
         rows: vec![row.to_owned()],
-    })
-}
-
-fn parse_legacy_run(value: &Yaml) -> Result<LegacyReport, String> {
-    let state = value["state"]
-        .as_str()
-        .ok_or_else(|| "A resposta da execução legada não foi reconhecida.".to_owned())?;
-    let row = match state {
-        "blocked_configuration" => "Execução legada: desativada por configuração.",
-        "offline_boot_not_configured" => {
-            "Execução legada: inicialização offline não configurada; nenhum clone real é executado."
-        }
-        "awaiting_offline_boot" => {
-            "Execução legada: aguardando inicialização offline manual; nenhum clone real é executado."
-        }
-        "success" => "Execução legada: cópia concluída; inicialização não testada.",
-        state if state.starts_with("skipped_") => "Execução legada: adiada; nada foi alterado.",
-        _ => "Execução legada: situação indisponível.",
-    };
-    let mut rows = vec![row.to_owned()];
-    if let Some(boot_tested) = value["boot_tested"].as_bool() {
-        rows.push(format!("Inicialização testada: {}", yes_no(boot_tested)));
-    }
-    Ok(LegacyReport {
-        operation: LegacyOperation::Run,
-        rows,
-    })
-}
-
-fn parse_legacy_simulate(value: &Yaml) -> Result<LegacyReport, String> {
-    let state = value["state"]
-        .as_str()
-        .ok_or_else(|| "A resposta da simulação legada não foi reconhecida.".to_owned())?;
-    let first = if state == "offline_simulation_completed" {
-        "Simulação legada: nenhum clone real executado"
-    } else {
-        "Simulação legada: não concluída"
-    };
-    let rows = vec![
-        first.to_owned(),
-        format!(
-            "Comando executado: {}",
-            yes_no(value["command_executed"].as_bool() == Some(true))
-        ),
-        format!(
-            "Programa externo chamado: {}",
-            yes_no(value["subprocess_called"].as_bool() == Some(true))
-        ),
-        format!(
-            "Disco do computador alterado: {}",
-            yes_no(value["host_disk_touched"].as_bool() == Some(true))
-        ),
-        format!(
-            "Inicialização testada: {}",
-            yes_no(value["boot_tested"].as_bool() == Some(true))
-        ),
-    ];
-    Ok(LegacyReport {
-        operation: LegacyOperation::Simulate,
-        rows,
-    })
-}
-
-fn parse_legacy_virtual(value: &Yaml) -> Result<LegacyReport, String> {
-    let state = value["state"]
-        .as_str()
-        .ok_or_else(|| "A resposta do retorno virtual não foi reconhecida.".to_owned())?;
-    let mut rows = Vec::new();
-    if state != "consumed" {
-        rows.push("Retorno virtual: interrompido".to_owned());
-    }
-    rows.push(format!(
-        "Retorno após reinício: {}",
-        yes_no(value["durable_return_round_trip"].as_bool() == Some(true))
-    ));
-    rows.push(format!(
-        "Estado preservado após reinício: {}",
-        yes_no(value["replay_after_restart"].as_bool() == Some(true))
-    ));
-    rows.push(format!(
-        "Disco físico alterado: {}",
-        yes_no(value["physical_disk_touched"].as_bool() == Some(true))
-    ));
-    rows.push(format!(
-        "Inicialização física testada: {}",
-        yes_no(value["physical_boot_tested"].as_bool() == Some(true))
-    ));
-    Ok(LegacyReport {
-        operation: LegacyOperation::Virtual,
-        rows,
+        enabled: false,
     })
 }
 
@@ -1312,6 +1268,7 @@ fn parse_legacy_artifacts(value: &Yaml) -> Result<LegacyReport, String> {
     Ok(LegacyReport {
         operation: LegacyOperation::Artifacts,
         rows,
+        enabled: false,
     })
 }
 
@@ -1413,6 +1370,13 @@ mod tests {
                 _ => Ok(Answer::Status(status("precheck", "PRECHECK"))),
             }
         });
+        app.data_clone.legacy_runner = Arc::new(|_, _, operation| {
+            Ok(LegacyReport {
+                operation,
+                rows: Vec::new(),
+                enabled: false,
+            })
+        });
         (app, calls)
     }
 
@@ -1426,6 +1390,20 @@ mod tests {
                 },
                 app,
             )
+    }
+
+    fn settle_legacy_probe(harness: &mut Harness<'_, DesktopApp>) {
+        harness.step();
+        for _ in 0..500 {
+            if harness.state().data_clone.legacy_probed_root.is_some()
+                && harness.state().data_clone.legacy_pending.is_none()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            harness.step();
+        }
+        harness.step();
     }
 
     fn click(harness: &mut Harness<'_, DesktopApp>, label: &str) {
@@ -1786,6 +1764,7 @@ mod tests {
     }
 
     fn click_legacy(harness: &mut Harness<'_, DesktopApp>, label: &str) {
+        settle_legacy_probe(harness);
         harness.get_by_role_and_label(Role::Button, label).click();
         for _ in 0..500 {
             harness.step();
@@ -1811,6 +1790,7 @@ mod tests {
     fn legacy_status_reports_plain_state_without_technical_codes_or_paths() {
         let report = legacy_status_report();
         assert_eq!(report.operation, LegacyOperation::Status);
+        assert!(!report.enabled);
         assert_eq!(
             report.rows,
             vec![
@@ -1839,6 +1819,7 @@ mod tests {
             .expect("enabled legacy status JSON"),
         )
         .expect("enabled legacy status report");
+        assert!(enabled.enabled);
         assert_eq!(
             enabled.rows,
             vec![
@@ -1895,67 +1876,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_simulation_and_virtual_roundtrip_report_only_factual_limits() {
-        let simulated = parse_legacy_simulate(
-            &yaml::load_json(
-                r#"{"state":"offline_simulation_completed","reason":"ok","job_id":"abc","job_path":"C:/private/job.json","result_path":"C:/private/result.json","displayed_argv":["ocs-onthefly"],"argv_hash":"ff","command_executed":false,"subprocess_called":false,"host_disk_touched":false,"reboot_boundary":{"recorded":true,"reboot_requested":false},"handoff":{"x":1},"boot_tested":false}"#,
-            )
-            .expect("simulation JSON"),
-        )
-        .expect("simulation report");
-        assert_eq!(simulated.operation, LegacyOperation::Simulate);
-        assert_eq!(
-            simulated.rows,
-            vec![
-                "Simulação legada: nenhum clone real executado".to_owned(),
-                "Comando executado: não".to_owned(),
-                "Programa externo chamado: não".to_owned(),
-                "Disco do computador alterado: não".to_owned(),
-                "Inicialização testada: não".to_owned(),
-            ]
-        );
-        let text = simulated.rows.join("\n");
-        for raw in ["C:/private", "ocs-onthefly", "offline_simulation_completed"] {
-            assert!(!text.contains(raw), "{raw} leaked: {text}");
-        }
-
-        let virtual_ok = parse_legacy_virtual(
-            &yaml::load_json(
-                r#"{"state":"consumed","reason":"","durable_return_round_trip":true,"replay_after_restart":true,"physical_disk_touched":false,"physical_boot_tested":false,"command_executed":false}"#,
-            )
-            .expect("virtual roundtrip JSON"),
-        )
-        .expect("virtual report");
-        assert_eq!(virtual_ok.operation, LegacyOperation::Virtual);
-        assert_eq!(
-            virtual_ok.rows,
-            vec![
-                "Retorno após reinício: sim".to_owned(),
-                "Estado preservado após reinício: sim".to_owned(),
-                "Disco físico alterado: não".to_owned(),
-                "Inicialização física testada: não".to_owned(),
-            ]
-        );
-        let virtual_blocked = parse_legacy_virtual(
-            &yaml::load_json(
-                r#"{"state":"offline_runtime_blocked","reason":"sync_required","durable_return_round_trip":false,"replay_after_restart":false,"physical_disk_touched":false,"physical_boot_tested":false}"#,
-            )
-            .expect("blocked virtual JSON"),
-        )
-        .expect("blocked virtual report");
-        assert_eq!(
-            virtual_blocked.rows,
-            vec![
-                "Retorno virtual: interrompido".to_owned(),
-                "Retorno após reinício: não".to_owned(),
-                "Estado preservado após reinício: não".to_owned(),
-                "Disco físico alterado: não".to_owned(),
-                "Inicialização física testada: não".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
     fn legacy_artifacts_hide_filenames_and_show_presence_and_size() {
         let report = parse_legacy_artifacts(
             &yaml::load_json(
@@ -1988,74 +1908,50 @@ mod tests {
     }
 
     #[test]
-    fn legacy_run_reports_disabled_or_unconfigured_boot_without_raw_english() {
-        let disabled = parse_legacy_run(
-            &yaml::load_json(
-                r#"{"state":"blocked_configuration","reason":"A clonagem esta desativada por configuracao."}"#,
-            )
-            .expect("disabled run JSON"),
-        )
-        .expect("disabled run report");
-        assert_eq!(disabled.operation, LegacyOperation::Run);
-        assert_eq!(
-            disabled.rows,
-            vec!["Execução legada: desativada por configuração.".to_owned()]
-        );
-
-        let unconfigured = parse_legacy_run(
-            &yaml::load_json(
-                r#"{"state":"offline_boot_not_configured","reason":"Clonezilla Live boot handoff is not configured; no reboot or storage mutation is permitted in this phase.","boot_tested":false}"#,
-            )
-            .expect("unconfigured run JSON"),
-        )
-        .expect("unconfigured run report");
-        assert_eq!(
-            unconfigured.rows,
-            vec![
-                "Execução legada: inicialização offline não configurada; nenhum clone real é executado."
-                    .to_owned(),
-                "Inicialização testada: não".to_owned(),
-            ]
-        );
-        let text = unconfigured.rows.join("\n");
-        for raw in [
-            "Clonezilla",
-            "handoff",
-            "reboot",
-            "storage",
-            "offline_boot_not_configured",
-        ] {
-            assert!(!text.contains(raw), "{raw} leaked: {text}");
-        }
-    }
-
-    #[test]
     fn legacy_actions_only_use_safe_commands_and_safe_button_labels() {
         assert_eq!(LegacyOperation::Status.command(), "disk-clone-status");
         assert_eq!(LegacyOperation::Check.command(), "disk-clone-check");
-        assert_eq!(LegacyOperation::Run.command(), "disk-clone-run");
-        assert_eq!(LegacyOperation::Simulate.command(), "disk-clone-simulate");
-        assert_eq!(
-            LegacyOperation::Virtual.command(),
-            "disk-clone-virtual-roundtrip"
-        );
         assert_eq!(
             LegacyOperation::Artifacts.command(),
             "disk-clone-artifact-status"
         );
-        assert_eq!(LegacyOperation::Status.button(), "Verificar estado legado");
-        assert_eq!(LegacyOperation::Check.button(), "Verificar discos legados");
-        assert_eq!(LegacyOperation::Run.button(), "Verificar execução legada");
-        assert_eq!(LegacyOperation::Simulate.button(), "Simular cópia legada");
-        assert_eq!(LegacyOperation::Virtual.button(), "Validar retorno virtual");
-        assert_eq!(
-            LegacyOperation::Artifacts.button(),
-            "Verificar arquivos legados"
-        );
+        assert_eq!(LegacyOperation::Status.button(), "Verificar estado");
+        assert_eq!(LegacyOperation::Check.button(), "Conferir discos");
+        assert_eq!(LegacyOperation::Artifacts.button(), "Verificar arquivos");
+        for operation in [
+            LegacyOperation::Status,
+            LegacyOperation::Check,
+            LegacyOperation::Artifacts,
+        ] {
+            assert!(!operation.button().to_lowercase().contains("legado"));
+        }
     }
 
     #[test]
-    fn legacy_clone_section_runs_only_on_request_and_shows_plain_rows() {
+    fn legacy_section_is_hidden_when_disabled_by_configuration() {
+        let (mut app, _) = app();
+        app.data_clone.legacy_runner = Arc::new(|_, _, operation| {
+            Ok(LegacyReport {
+                operation,
+                rows: vec!["Inscrição dos discos: válida".to_owned()],
+                enabled: false,
+            })
+        });
+        let mut harness = harness(app, 900.0, 620.0);
+        settle_legacy_probe(&mut harness);
+        assert!(harness.query_by_label("Clone legado (opcional)").is_none());
+        assert!(
+            harness
+                .query_by_label("Inscrição dos discos: válida")
+                .is_none()
+        );
+        for label in ["Verificar estado", "Conferir discos", "Verificar arquivos"] {
+            assert!(harness.query_by_label(label).is_none());
+        }
+    }
+
+    #[test]
+    fn enabled_legacy_section_has_no_filler_and_only_working_actions() {
         let (mut app, _) = app();
         let calls: Arc<Mutex<Vec<LegacyOperation>>> = Arc::default();
         let seen = calls.clone();
@@ -2063,20 +1959,31 @@ mod tests {
             seen.lock().expect("legacy calls").push(operation);
             Ok(LegacyReport {
                 operation,
-                rows: vec![match operation {
-                    LegacyOperation::Simulate => {
-                        "Simulação legada: nenhum clone real executado".to_owned()
+                rows: match operation {
+                    LegacyOperation::Check => {
+                        vec!["Verificação dos discos legados: sem impedimentos.".to_owned()]
                     }
-                    LegacyOperation::Artifacts => "Imagem oficial: ausente".to_owned(),
-                    _ => "Resultado legado".to_owned(),
-                }],
+                    LegacyOperation::Artifacts => {
+                        vec!["Imagem oficial: presente, 440.0 MiB".to_owned()]
+                    }
+                    LegacyOperation::Status => vec!["Inscrição dos discos: válida".to_owned()],
+                },
+                enabled: true,
             })
         });
         let mut harness = harness(app, 900.0, 620.0);
-        harness.step();
+        settle_legacy_probe(&mut harness);
         harness.get_by_role_and_label(Role::Heading, "Clone legado (opcional)");
-        harness
-            .get_by_label("Inicialização offline não configurada; nenhum clone real é executado.");
+        assert!(
+            harness
+                .query_by_label(
+                    "Inicialização offline não configurada; nenhum clone real é executado."
+                )
+                .is_none()
+        );
+        for label in ["Verificar estado", "Conferir discos", "Verificar arquivos"] {
+            harness.get_by_role_and_label(Role::Button, label);
+        }
         for label in [
             "Verificar estado legado",
             "Verificar discos legados",
@@ -2084,42 +1991,95 @@ mod tests {
             "Simular cópia legada",
             "Validar retorno virtual",
             "Verificar arquivos legados",
+            "Verificar execução",
+            "Simular cópia",
+            "Iniciar clone legado",
+            "Executar clone legado",
         ] {
-            harness.get_by_role_and_label(Role::Button, label);
+            assert!(harness.query_by_label(label).is_none(), "{label} shown");
         }
-        assert!(harness.query_by_label("Iniciar clone legado").is_none());
-        assert!(harness.query_by_label("Executar clone legado").is_none());
-        assert!(calls.lock().expect("legacy calls").is_empty());
-
-        click_legacy(&mut harness, "Simular cópia legada");
+        assert!(
+            harness
+                .query_by_label("Inscrição dos discos: válida")
+                .is_none()
+        );
         assert_eq!(
             calls.lock().expect("legacy calls").as_slice(),
-            &[LegacyOperation::Simulate]
+            &[LegacyOperation::Status]
+        );
+
+        click_legacy(&mut harness, "Conferir discos");
+        assert_eq!(
+            calls.lock().expect("legacy calls").as_slice(),
+            &[LegacyOperation::Status, LegacyOperation::Check]
         );
         harness.get_by_role_and_label(
             Role::Status,
-            "Simulação legada: nenhum clone real executado",
+            "Verificação dos discos legados: sem impedimentos.",
         );
 
-        click_legacy(&mut harness, "Verificar arquivos legados");
+        click_legacy(&mut harness, "Verificar arquivos");
         assert_eq!(
             calls.lock().expect("legacy calls").as_slice(),
-            &[LegacyOperation::Simulate, LegacyOperation::Artifacts]
+            &[
+                LegacyOperation::Status,
+                LegacyOperation::Check,
+                LegacyOperation::Artifacts
+            ]
         );
-        harness.get_by_role_and_label(Role::Status, "Imagem oficial: ausente");
+        harness.get_by_role_and_label(Role::Status, "Imagem oficial: presente, 440.0 MiB");
         assert!(
             harness
-                .query_by_label("Simulação legada: nenhum clone real executado")
+                .query_by_label("Verificação dos discos legados: sem impedimentos.")
                 .is_none()
         );
     }
 
     #[test]
+    fn legacy_negative_status_rows_are_never_shown() {
+        let (mut app, _) = app();
+        app.data_clone.legacy_runner = Arc::new(|_, _, operation| {
+            Ok(LegacyReport {
+                operation,
+                rows: Vec::new(),
+                enabled: true,
+            })
+        });
+        app.data_clone.legacy_result = Some(LegacyReport {
+            operation: LegacyOperation::Status,
+            rows: vec![
+                "Inscrição dos discos: válida".to_owned(),
+                "Inscrição dos discos: ausente".to_owned(),
+                "Ambiente offline: bloqueado; nenhuma execução".to_owned(),
+                "Execução real: não habilitada".to_owned(),
+                "Inicialização física testada: não".to_owned(),
+                "Imagem oficial: presente, 440.0 MiB".to_owned(),
+            ],
+            enabled: true,
+        });
+        let mut harness = harness(app, 900.0, 620.0);
+        settle_legacy_probe(&mut harness);
+        harness.get_by_role_and_label(Role::Status, "Inscrição dos discos: válida");
+        harness.get_by_role_and_label(Role::Status, "Imagem oficial: presente, 440.0 MiB");
+        for row in [
+            "Inscrição dos discos: ausente",
+            "Ambiente offline: bloqueado; nenhuma execução",
+            "Execução real: não habilitada",
+            "Inicialização física testada: não",
+        ] {
+            assert!(harness.query_by_label(row).is_none(), "{row} shown");
+        }
+    }
+
+    #[test]
     fn switching_vault_clears_the_previous_legacy_result_and_error() {
         let (mut app, _) = app();
+        app.data_clone.legacy_enabled = true;
+        app.data_clone.legacy_probed_root = Some(PathBuf::from("C:/synthetic-vault"));
         app.data_clone.legacy_result = Some(LegacyReport {
             operation: LegacyOperation::Status,
             rows: vec!["Inscrição dos discos: válida".to_owned()],
+            enabled: true,
         });
         app.data_clone.legacy_error = Some("Erro antigo".to_owned());
 
@@ -2131,6 +2091,7 @@ mod tests {
 
         assert!(app.data_clone.legacy_result.is_none());
         assert!(app.data_clone.legacy_error.is_none());
+        assert!(!app.data_clone.legacy_enabled);
     }
 
     #[test]
@@ -2140,6 +2101,13 @@ mod tests {
         let (release, release_receiver) = mpsc::channel();
         let release_receiver = Arc::new(Mutex::new(release_receiver));
         app.data_clone.legacy_runner = Arc::new(move |_, _, operation| {
+            if operation == LegacyOperation::Status {
+                return Ok(LegacyReport {
+                    operation,
+                    rows: Vec::new(),
+                    enabled: true,
+                });
+            }
             let _ = started.send(operation);
             let _ = release_receiver
                 .lock()
@@ -2147,13 +2115,14 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2));
             Ok(LegacyReport {
                 operation,
-                rows: vec!["Imagem oficial: ausente".to_owned()],
+                rows: vec!["Imagem oficial: presente, 2.0 MiB".to_owned()],
+                enabled: true,
             })
         });
         let mut harness = harness(app, 900.0, 620.0);
-        harness.step();
+        settle_legacy_probe(&mut harness);
         harness
-            .get_by_role_and_label(Role::Button, "Verificar arquivos legados")
+            .get_by_role_and_label(Role::Button, "Verificar arquivos")
             .click();
         harness.step();
         started_receiver
@@ -2166,16 +2135,16 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        harness.get_by_label("Verificando os arquivos legados…");
+        harness.get_by_label("Verificando os arquivos…");
         assert!(
             harness
-                .get_by_role_and_label(Role::Button, "Verificar arquivos legados")
+                .get_by_role_and_label(Role::Button, "Verificar arquivos")
                 .accesskit_node()
                 .is_disabled()
         );
         assert!(
             harness
-                .get_by_role_and_label(Role::Button, "Simular cópia legada")
+                .get_by_role_and_label(Role::Button, "Conferir discos")
                 .accesskit_node()
                 .is_disabled()
         );
@@ -2188,27 +2157,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         harness.step();
-        harness.get_by_label("Imagem oficial: ausente");
-        assert!(
-            harness
-                .query_by_label("Verificando os arquivos legados…")
-                .is_none()
-        );
+        harness.get_by_label("Imagem oficial: presente, 2.0 MiB");
+        assert!(harness.query_by_label("Verificando os arquivos…").is_none());
     }
 
     #[test]
     fn legacy_failure_replaces_the_old_result_with_a_plain_error() {
         let (mut app, _) = app();
+        app.data_clone.legacy_enabled = true;
+        app.data_clone.legacy_probed_root = Some(PathBuf::from("C:/synthetic-vault"));
         app.data_clone.legacy_result = Some(LegacyReport {
             operation: LegacyOperation::Status,
             rows: vec!["Resultado antigo".to_owned()],
+            enabled: true,
         });
-        app.data_clone.legacy_runner =
-            Arc::new(|_, _, _| Err("Não foi possível verificar os arquivos legados.".to_owned()));
+        app.data_clone.legacy_runner = Arc::new(|_, _, operation| match operation {
+            LegacyOperation::Status => Ok(LegacyReport {
+                operation,
+                rows: Vec::new(),
+                enabled: true,
+            }),
+            _ => Err("Não foi possível verificar os arquivos.".to_owned()),
+        });
         let mut harness = harness(app, 900.0, 620.0);
         harness.step();
-        click_legacy(&mut harness, "Verificar arquivos legados");
-        harness.get_by_label("Não foi possível verificar os arquivos legados.");
+        harness.get_by_label("Resultado antigo");
+        click_legacy(&mut harness, "Verificar arquivos");
+        harness.get_by_label("Não foi possível verificar os arquivos.");
         assert!(harness.query_by_label("Resultado antigo").is_none());
     }
 
@@ -2216,17 +2191,54 @@ mod tests {
     fn a_legacy_clone_section_has_a_1280_pixel_render() {
         for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
             let (mut app, _) = app();
-            app.data_clone.legacy_result = Some(legacy_status_report());
+            app.data_clone.legacy_runner = Arc::new(|_, _, operation| {
+                Ok(LegacyReport {
+                    operation,
+                    rows: Vec::new(),
+                    enabled: true,
+                })
+            });
             let mut harness = harness(app, f32::from(width), f32::from(height));
-            harness.step();
+            settle_legacy_probe(&mut harness);
             let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
             assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
             harness.get_by_role_and_label(Role::Heading, "Clone legado (opcional)");
-            harness.get_by_label("Clone legado: desativado por configuração");
+            for label in ["Verificar estado", "Conferir discos", "Verificar arquivos"] {
+                harness.get_by_role_and_label(Role::Button, label);
+            }
+            assert!(
+                harness
+                    .query_by_label(
+                        "Inicialização offline não configurada; nenhum clone real é executado."
+                    )
+                    .is_none()
+            );
             let image = harness.render().expect("render the legacy clone section");
             assert_eq!(image.dimensions(), (width.into(), height.into()));
             if let Some(path) = super::super::tests::evidence_path(&format!(
-                "legacy-clone-dark-{width}x{height}.png"
+                "legacy-clone-enabled-dark-{width}x{height}.png"
+            )) {
+                image.save(path).expect("save desktop screenshot evidence");
+            }
+        }
+    }
+
+    #[test]
+    fn clone_without_legacy_section_has_a_1280_pixel_render() {
+        for (width, height) in [(1280_u16, 800_u16), (900, 620)] {
+            let (app, _) = app();
+            let mut harness = harness(app, f32::from(width), f32::from(height));
+            settle_legacy_probe(&mut harness);
+            let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
+            assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
+            assert!(harness.query_by_label("Clone legado (opcional)").is_none());
+            for label in ["Verificar estado", "Conferir discos", "Verificar arquivos"] {
+                assert!(harness.query_by_label(label).is_none(), "{label} shown");
+            }
+            let image = harness.render().expect("render the default clone screen");
+            assert_eq!(image.dimensions(), (width.into(), height.into()));
+            if let Some(path) = super::super::tests::evidence_path(&format!(
+                "legacy-clone-disabled-dark-{width}x{height}.png"
             )) {
                 image.save(path).expect("save desktop screenshot evidence");
             }
@@ -2239,7 +2251,7 @@ mod tests {
             let (mut app, _) = app();
             app.data_clone.confirm = true;
             let mut harness = harness(app, f32::from(width), f32::from(height));
-            harness.step();
+            settle_legacy_probe(&mut harness);
             let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
             assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
             harness.get_by_label("Destino: synthetic-target (****0000), 953.7 MiB");

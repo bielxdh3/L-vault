@@ -231,7 +231,9 @@ jobs:
             test -f "$RUNNER_TEMP/screens/data-clone-dark-$size.png" || { echo "Missing render: data clone $size" >&2; exit 1; }
           done
           for size in 1280x800 900x620; do
-            test -f "$RUNNER_TEMP/screens/legacy-clone-dark-$size.png" || { echo "Missing render: legacy clone $size" >&2; exit 1; }
+            for render in legacy-clone-enabled-dark legacy-clone-disabled-dark; do
+              test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
+            done
           done
           for render in settings-dark-900x620 settings-light-1280x800 settings-light-900x620 health-sources-dark-1280x800 health-sources-dark-900x620; do
             test -f "$RUNNER_TEMP/screens/$render.png" || { echo "Missing render: $render" >&2; exit 1; }
