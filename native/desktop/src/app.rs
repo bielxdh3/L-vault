@@ -4095,7 +4095,7 @@ pub(super) mod tests {
             Some(TimelineDetail::Gmail(7))
         );
         harness.get_by_role_and_label(Role::Button, "Voltar para a linha do tempo");
-        harness.state_mut().message_read.queued = Some(Box::new(synthetic_message));
+        harness.state_mut().message_read.queued = Some(Box::new(|| Ok(synthetic_message())));
         release.send(()).expect("release the held message read");
         step_until(&mut harness, |app| app.message.is_some());
         harness.get_by_label("Olá, segue o orçamento.");
