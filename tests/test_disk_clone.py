@@ -1011,6 +1011,39 @@ def test_disk_clone_run_is_blocked_when_disabled(tmp_path: Path):
     assert result.exit_code != 0
 
 
+def test_legacy_clone_commands_emit_compact_single_line_json(tmp_path: Path):
+    root = ensure_directories(tmp_path / "vault")
+    commands = [
+        (["disk-clone-status", "--root", str(root)], 0, None),
+        (["disk-clone-run", "--root", str(root)], 1, "blocked_configuration"),
+        (["disk-clone-simulate", "--root", str(root)], 0, "offline_simulation_completed"),
+        (["disk-clone-virtual-roundtrip", "--root", str(root)], 0, "consumed"),
+        (["disk-clone-artifact-status", "--cache", str(tmp_path / "cache")], 0, "artifact_cache_status"),
+    ]
+    for arguments, exit_code, state in commands:
+        result = runner.invoke(app, arguments)
+        assert result.exit_code == exit_code, result.output
+        lines = result.output.strip().splitlines()
+        assert len(lines) == 1, result.output
+        payload = json.loads(lines[0])
+        if state is not None:
+            assert payload["state"] == state
+        if arguments[0] == "disk-clone-status":
+            assert "offline_runtime" in payload
+            assert "current_state" in payload
+
+
+def test_disk_clone_check_emits_unwrapped_state_and_reason(tmp_path: Path):
+    root = ensure_directories(tmp_path / "vault")
+    result = runner.invoke(app, ["disk-clone-check", "--root", str(root)])
+    lines = result.output.strip().splitlines()
+    assert len(lines) >= 2, result.output
+    assert lines[0].startswith("State: "), result.output
+    assert lines[1].startswith("Reason: "), result.output
+    for line in lines[2:]:
+        json.loads(line)
+
+
 def test_disk_clone_page_and_actions_keep_authentication_and_csrf(tmp_path: Path):
     p = ensure_directories(tmp_path / "vault")
     db.init_db(p.db)
