@@ -167,6 +167,25 @@ pub fn read_photos(root: &Path, query: &PhotoQuery) -> Result<PhotoData, Dashboa
     })
 }
 
+/// One catalog item by its row id, for a detail screen opened from another view.
+pub fn read_photo(root: &Path, id: i64) -> Result<PhotoItem, DashboardError> {
+    let (configured, root, connection) = open_index(root)?;
+    let items = read_rows(&connection).map_err(|_| DashboardError::IndexUnreadable)?;
+    drop(connection);
+    let item = items
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or(DashboardError::IndexUnreadable)?;
+    let managed = ManagedRoots::new(&configured, &root, &["vault"]);
+    Ok(PhotoItem {
+        file: managed
+            .allowed_path(Some(&item.path))
+            .filter(|path| path.is_file())
+            .and_then(|path| lexical_path(&path)),
+        ..item
+    })
+}
+
 // The index mixes ISO, SQLite's `date time` and EXIF's `YYYY:MM:DD time`, so their text does not
 // order them. A time without a zone counts as UTC, which SQLite's import date is.
 fn date_key(value: &str) -> Option<i64> {

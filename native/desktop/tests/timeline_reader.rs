@@ -2,7 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use lvault_desktop::dashboard::DashboardError;
-use lvault_desktop::timeline::{Confidence, TimelineData, TimelineQuery, read_timeline};
+use lvault_desktop::timeline::{
+    Confidence, TimelineData, TimelineDetail, TimelineQuery, read_timeline,
+};
 use rusqlite::Connection;
 
 struct Vault {
@@ -106,6 +108,16 @@ fn events_are_ordered_by_instant_with_undated_ones_last() {
     assert_eq!(data.sources, ["gmail", "photos"]);
     assert_eq!(data.media_types, ["email", "photo", "video"]);
     assert!(data.location_available);
+    let detail = |title: &str| {
+        data.items
+            .iter()
+            .find(|item| item.title == title)
+            .and_then(|item| item.detail)
+    };
+    assert_eq!(detail("Early mail"), Some(TimelineDetail::Gmail(1)));
+    assert_eq!(detail("(Sem assunto)"), Some(TimelineDetail::Gmail(2)));
+    assert_eq!(detail("copy-a.jpg"), Some(TimelineDetail::Photo(1)));
+    assert_eq!(detail("clip.mp4"), Some(TimelineDetail::Photo(3)));
 }
 
 #[test]
@@ -232,7 +244,10 @@ fn copies_are_one_event_represented_by_the_best_evidence() {
         .iter()
         .find(|item| item.title == "copy-a.jpg")
         .expect("photo copy group");
-    assert_eq!(photo.copies, ["copy-b.jpg"]);
+    assert_eq!(photo.detail, Some(TimelineDetail::Photo(1)));
+    assert_eq!(photo.copies.len(), 1);
+    assert_eq!(photo.copies[0].title, "copy-b.jpg");
+    assert_eq!(photo.copies[0].detail, Some(TimelineDetail::Photo(2)));
     let date = photo.timestamp.as_ref().expect("photo date");
     assert_eq!(date.field, "google_metadata_date");
     assert_eq!(date.confidence, Confidence::High);
@@ -242,6 +257,27 @@ fn copies_are_one_event_represented_by_the_best_evidence() {
         ..TimelineQuery::default()
     };
     assert!(vault.titles(later).is_empty());
+}
+
+#[test]
+fn archived_email_copies_open_their_own_row_ids_not_gmail_ids() {
+    let vault = Vault::new("email-copies");
+    let hash = "b".repeat(64);
+    vault.sql(&format!(
+        "INSERT INTO gmail_messages (gmail_id, subject, sender, message_date, raw_sha256)
+         VALUES ('gmail-copy-a', 'Mail with copy', 'a@example.invalid',
+                 'Wed, 01 Feb 2023 10:00:00 +0000', '{hash}'),
+                ('gmail-copy-b', 'Mail archived copy', 'a@example.invalid',
+                 'Thu, 02 Feb 2023 10:00:00 +0000', '{hash}');"
+    ));
+    let items = vault.read(&TimelineQuery::default()).items;
+    assert_eq!(items.len(), 1);
+    let event = &items[0];
+    assert_eq!(event.identity, "gmail-copy-a");
+    assert_eq!(event.detail, Some(TimelineDetail::Gmail(1)));
+    assert_eq!(event.copies.len(), 1);
+    assert_eq!(event.copies[0].title, "Mail archived copy");
+    assert_eq!(event.copies[0].detail, Some(TimelineDetail::Gmail(2)));
 }
 
 #[test]

@@ -13,7 +13,8 @@ use crate::protection::{Replica, windows_tasks};
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
 use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TEXT_LIMIT, read_settings};
 use crate::timeline::{
-    Confidence, PAGE_SIZE, TimelineData, TimelineItem, TimelineQuery, read_timeline,
+    Confidence, PAGE_SIZE, TimelineCopy, TimelineData, TimelineDetail, TimelineItem, TimelineQuery,
+    read_timeline,
 };
 use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
@@ -207,6 +208,8 @@ pub struct DesktopApp {
     // The filters in the form, and the ones last applied to the list.
     timeline_draft: TimelineQuery,
     timeline_query: TimelineQuery,
+    // The timeline button to focus when the screen is shown again after a detail.
+    timeline_focus: Option<TimelineDetail>,
     // `None` with no Gmail read pending means the messages could not be read.
     gmail: Option<GmailData>,
     gmail_read: Reader<GmailData>,
@@ -221,6 +224,8 @@ pub struct DesktopApp {
     opened: Option<i64>,
     message: Option<GmailMessage>,
     message_read: Reader<GmailMessage>,
+    // Where "back" returns when the message was opened from the timeline.
+    message_origin: Option<TimelineDetail>,
     focus_back: bool,
     photos: Photos,
     search: SearchView,
@@ -308,6 +313,7 @@ impl Default for DesktopApp {
             timeline_reset_scroll: false,
             timeline_draft: TimelineQuery::default(),
             timeline_query: TimelineQuery::default(),
+            timeline_focus: None,
             gmail: None,
             gmail_read: Reader::new("lvault-gmail-read"),
             gmail_stamp: Stamp::default(),
@@ -318,6 +324,7 @@ impl Default for DesktopApp {
             opened: None,
             message: None,
             message_read: Reader::new("lvault-gmail-message"),
+            message_origin: None,
             focus_back: false,
             photos: Photos::default(),
             search: SearchView::default(),
@@ -584,7 +591,12 @@ impl DesktopApp {
             return;
         };
 
-        let mut request = timeline_filters(ui, &mut self.timeline_draft, data);
+        let mut focus = self.timeline_focus;
+        let gone = !loading && focus.is_some_and(|target| !timeline_has_target(data, target));
+        if gone {
+            focus = None;
+        }
+        let mut request = timeline_filters(ui, &mut self.timeline_draft, data, gone);
         ui.add_space(12.0);
         // Keep the same pager widgets during a read so disabling them preserves their identity.
         if let Some(page) = page_bar(
@@ -598,15 +610,26 @@ impl DesktopApp {
             });
         }
         ui.add_space(12.0);
+        let mut open = None;
         if loading {
             loading_card(ui);
         } else {
-            timeline_list(ui, data, std::mem::take(&mut self.timeline_reset_scroll));
+            open = timeline_list(
+                ui,
+                data,
+                std::mem::take(&mut self.timeline_reset_scroll),
+                &mut focus,
+            );
         }
+        self.timeline_focus = focus;
 
         if let Some(query) = request {
             self.timeline_query = query;
             self.load_timeline();
+            ui.ctx().request_repaint();
+        }
+        if let Some(detail) = open {
+            self.open_timeline_detail(detail);
             ui.ctx().request_repaint();
         }
     }
@@ -689,7 +712,12 @@ impl DesktopApp {
     }
 
     fn message_content(&mut self, ui: &mut egui::Ui) {
-        let back = ui.button("Voltar para a lista");
+        let label = if self.message_origin.is_some() {
+            "Voltar para a linha do tempo"
+        } else {
+            "Voltar para a lista"
+        };
+        let back = ui.button(label);
         if std::mem::take(&mut self.focus_back) {
             back.request_focus();
         }
@@ -738,9 +766,14 @@ impl DesktopApp {
         }
         if back.clicked() {
             self.actions.removal.dismiss();
-            let from = self.opened;
-            self.close_message();
-            self.return_focus = from;
+            if let Some(detail) = self.message_origin {
+                self.close_message();
+                self.return_to_timeline(detail);
+            } else {
+                let from = self.opened;
+                self.close_message();
+                self.return_focus = from;
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -756,10 +789,20 @@ impl DesktopApp {
         }
     }
 
+    fn open_message_from_timeline(&mut self, id: i64, detail: TimelineDetail) {
+        if self.dashboard_root.is_none() {
+            return;
+        }
+        self.navigate_to(Screen::Gmail);
+        self.open_message(id);
+        self.message_origin = Some(detail);
+    }
+
     fn close_message(&mut self) {
         self.opened = None;
         self.return_focus = None;
         self.message = None;
+        self.message_origin = None;
         // The read under way keeps its place, so the next one waits; its result is dropped.
         self.message_read.queued = None;
     }
@@ -797,6 +840,21 @@ impl DesktopApp {
                 .timeline_stamp
                 .before(&self.watch, &root, move |root| read_timeline(root, &query));
             self.timeline_read.start(read);
+        }
+    }
+
+    fn open_timeline_detail(&mut self, detail: TimelineDetail) {
+        match detail {
+            TimelineDetail::Gmail(id) => self.open_message_from_timeline(id, detail),
+            TimelineDetail::Photo(id) => self.open_photo_from_timeline(id, detail),
+        }
+    }
+
+    fn return_to_timeline(&mut self, detail: TimelineDetail) {
+        self.navigate_to(Screen::Timeline);
+        self.timeline_focus = Some(detail);
+        if self.timeline_invalidated || (self.timeline.is_none() && !self.timeline_read.pending()) {
+            self.load_timeline();
         }
     }
 
@@ -1173,11 +1231,10 @@ impl DesktopApp {
             self.close_message();
         }
         let deleted_photo_is_open = self.photos.opened.is_some_and(|id| {
-            self.photos.data.as_ref().is_some_and(|data| {
-                data.items
-                    .iter()
-                    .any(|item| item.id == id && item.path == deleted_path)
-            })
+            self.photos
+                .detail
+                .as_ref()
+                .is_some_and(|item| item.id == id && item.path == deleted_path)
         });
         if deleted_photo_is_open {
             self.photos.close();
@@ -1273,6 +1330,7 @@ impl DesktopApp {
         if self.dashboard_root.as_ref() != Some(&root) {
             self.timeline_draft = TimelineQuery::default();
             self.timeline_query = TimelineQuery::default();
+            self.timeline_focus = None;
             self.gmail_draft = GmailQuery::default();
             self.gmail_query = GmailQuery::default();
             self.transfers.forget_forms();
@@ -1527,6 +1585,9 @@ impl DesktopApp {
             self.data_clone.forget_question();
             if self.screen == Screen::Settings {
                 self.settings_editor.lock_secrets();
+            }
+            if screen != Screen::Timeline {
+                self.timeline_focus = None;
             }
         }
         self.screen = screen;
@@ -2410,6 +2471,7 @@ fn timeline_filters(
     ui: &mut egui::Ui,
     draft: &mut TimelineQuery,
     data: &TimelineData,
+    focus: bool,
 ) -> Option<TimelineQuery> {
     let mut submitted = false;
     egui::Grid::new("timeline-filters")
@@ -2447,10 +2509,15 @@ fn timeline_filters(
     let problem = draft.problem();
     let mut cleared = false;
     ui.horizontal_wrapped(|ui| {
-        submitted |= ui
-            .add_enabled(problem.is_none(), egui::Button::new("Filtrar"))
-            .clicked();
-        cleared = ui.button("Limpar").clicked();
+        let filter = ui.add_enabled(problem.is_none(), egui::Button::new("Filtrar"));
+        let clear = ui.button("Limpar");
+        if focus {
+            // A draft with a problem disables "Filtrar".
+            let target = if problem.is_none() { &filter } else { &clear };
+            target.request_focus();
+        }
+        submitted |= filter.clicked();
+        cleared = clear.clicked();
         if let Some(problem) = problem {
             announced(ui, problem);
         }
@@ -2573,11 +2640,23 @@ fn timeline_page_button(
     response
 }
 
-fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
+fn timeline_has_target(data: &TimelineData, target: TimelineDetail) -> bool {
+    data.items.iter().any(|item| {
+        item.detail == Some(target) || item.copies.iter().any(|copy| copy.detail == Some(target))
+    })
+}
+
+fn timeline_list(
+    ui: &mut egui::Ui,
+    data: &TimelineData,
+    reset_scroll: bool,
+    focus: &mut Option<TimelineDetail>,
+) -> Option<TimelineDetail> {
     if data.items.is_empty() {
         ui.label("Nenhum evento disponível para estes filtros.");
-        return;
+        return None;
     }
+    let mut open = None;
     let scroll_area = egui::ScrollArea::vertical()
         // Each page starts at its top.
         .id_salt(("timeline", data.page))
@@ -2611,12 +2690,52 @@ fn timeline_list(ui: &mut egui::Ui, data: &TimelineData, reset_scroll: bool) {
                 response.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &text));
                 shown_day = Some(day);
             }
-            ui.push_id(index, |ui| timeline_event(ui, item));
+            ui.push_id(index, |ui| {
+                if let Some(detail) = timeline_event(ui, item, focus) {
+                    open = Some(detail);
+                }
+            });
         }
     });
+    open
 }
 
-fn timeline_event(ui: &mut egui::Ui, item: &TimelineItem) {
+fn timeline_open_button(
+    ui: &mut egui::Ui,
+    media_type: &str,
+    name: &str,
+    detail: TimelineDetail,
+    archived_copy: bool,
+    focus: &mut Option<TimelineDetail>,
+) -> bool {
+    let button = ui.button("Abrir");
+    let action = if archived_copy {
+        "Abrir cópia arquivada"
+    } else {
+        match media_type {
+            "email" => "Abrir e-mail",
+            "video" => "Abrir vídeo",
+            "photo" => "Abrir foto",
+            _ => "Abrir item",
+        }
+    };
+    let spoken = format!("{action}: {name}");
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
+    if *focus == Some(detail) {
+        *focus = None;
+        button.request_focus();
+    }
+    if button.gained_focus() {
+        button.scroll_to_me(None);
+    }
+    button.clicked()
+}
+
+fn timeline_event(
+    ui: &mut egui::Ui,
+    item: &TimelineItem,
+    focus: &mut Option<TimelineDetail>,
+) -> Option<TimelineDetail> {
     let when = item.timestamp.as_ref().map_or_else(
         || "Data não identificada".to_owned(),
         |time| {
@@ -2644,24 +2763,49 @@ fn timeline_event(ui: &mut egui::Ui, item: &TimelineItem) {
         None => "Sem data válida".to_owned(),
     };
     let spoken = format!("{}. {kind}. {}. {evidence}", item.title, item.summary);
+    let mut open = None;
     focusable_row(ui, &item.title, &spoken, |ui| {
         ui.label(&kind);
         if !item.summary.is_empty() {
             ui.label(&item.summary);
         }
         ui.label(&evidence);
+        if let Some(detail) = item.detail
+            && timeline_open_button(ui, &item.media_type, &item.title, detail, false, focus)
+        {
+            open = Some(detail);
+        }
     });
     if !item.copies.is_empty() {
         let title = format!("Outras cópias arquivadas ({})", item.copies.len());
-        let copies = ui.collapsing(title, |ui| {
-            for copy in &item.copies {
-                ui.label(copy);
-            }
-        });
+        let focus_copy =
+            focus.is_some_and(|target| item.copies.iter().any(|copy| copy.detail == Some(target)));
+        let copies = egui::CollapsingHeader::new(title)
+            .open(focus_copy.then_some(true))
+            .show(ui, |ui| {
+                for copy in &item.copies {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(&copy.title);
+                        if let Some(detail) = copy.detail
+                            && timeline_open_button(
+                                ui,
+                                &item.media_type,
+                                &copy.title,
+                                detail,
+                                true,
+                                focus,
+                            )
+                        {
+                            open = Some(detail);
+                        }
+                    });
+                }
+            });
         if copies.header_response.gained_focus() {
             copies.header_response.scroll_to_me(None);
         }
     }
+    open
 }
 
 fn metric(ui: &mut egui::Ui, label: &'static str, value: String) {
@@ -3803,20 +3947,22 @@ pub(super) mod tests {
     }
 
     fn synthetic_timeline() -> TimelineData {
-        let event = |title: &str, media_type: &str, summary: &str| TimelineItem {
-            source: if media_type == "email" {
-                "gmail"
-            } else {
-                "photos"
-            }
-            .to_owned(),
-            identity: title.to_owned(),
-            media_type: media_type.to_owned(),
-            title: title.to_owned(),
-            summary: summary.to_owned(),
-            timestamp: None,
-            copies: Vec::new(),
-        };
+        let event =
+            |title: &str, media_type: &str, summary: &str, detail: TimelineDetail| TimelineItem {
+                source: if media_type == "email" {
+                    "gmail"
+                } else {
+                    "photos"
+                }
+                .to_owned(),
+                identity: title.to_owned(),
+                media_type: media_type.to_owned(),
+                title: title.to_owned(),
+                summary: summary.to_owned(),
+                timestamp: None,
+                detail: Some(detail),
+                copies: Vec::new(),
+            };
         let dated = |value: &str, field, source, confidence| {
             crate::timeline::evidence(value.to_owned(), field, source, confidence)
                 .expect("synthetic timestamp should parse")
@@ -3830,8 +3976,11 @@ pub(super) mod tests {
                         "google_metadata",
                         Confidence::High,
                     )),
-                    copies: vec!["synthetic-copy.jpg".to_owned()],
-                    ..event("synthetic-photo.jpg", "photo", "")
+                    copies: vec![TimelineCopy {
+                        title: "synthetic-copy.jpg".to_owned(),
+                        detail: Some(TimelineDetail::Photo(2)),
+                    }],
+                    ..event("synthetic-photo.jpg", "photo", "", TimelineDetail::Photo(1))
                 },
                 TimelineItem {
                     timestamp: Some(dated(
@@ -3844,9 +3993,15 @@ pub(super) mod tests {
                         "Mensagem sintética",
                         "email",
                         "Remetente <remetente@example.invalid>",
+                        TimelineDetail::Gmail(7),
                     )
                 },
-                event("synthetic-undated.mp4", "video", ""),
+                event(
+                    "synthetic-undated.mp4",
+                    "video",
+                    "",
+                    TimelineDetail::Photo(3),
+                ),
             ],
             total: 22,
             page: 1,
@@ -3875,6 +4030,7 @@ pub(super) mod tests {
                         identity: title.clone(),
                         media_type: "video".to_owned(),
                         title,
+                        detail: Some(TimelineDetail::Photo(index as i64 + 1)),
                         ..TimelineItem::default()
                     }
                 })
@@ -3909,8 +4065,209 @@ pub(super) mod tests {
             Role::Label,
             "synthetic-undated.mp4. Vídeo · Data não identificada. . Sem data válida",
         );
+        harness.get_by_role_and_label(Role::Button, "Abrir foto: synthetic-photo.jpg");
+        harness.get_by_role_and_label(Role::Button, "Abrir e-mail: Mensagem sintética");
+        harness.get_by_role_and_label(Role::Button, "Abrir vídeo: synthetic-undated.mp4");
         harness.get_by_label("Outras cópias arquivadas (1)");
         harness.get_by_role_and_label(Role::Label, "Itens 1-3 de 22");
+    }
+
+    #[test]
+    fn a_timeline_message_opens_its_row_and_returns_focus_with_the_filters() {
+        let (release, held) = mpsc::channel::<()>();
+        let mut app = timeline_app();
+        app.timeline_query.person = "bob".to_owned();
+        app.timeline_query.page = 2;
+        app.timeline_draft.person = "bob".to_owned();
+        app.timeline_draft.date_from = "2026-01-01".to_owned();
+        app.message_read.start(move || {
+            let _ = held.recv();
+            Err(DashboardError::IndexUnreadable)
+        });
+        let mut harness = harness_for(app);
+        harness.step();
+
+        press(&mut harness, "Abrir e-mail: Mensagem sintética");
+        assert_eq!(harness.state().screen, Screen::Gmail);
+        assert_eq!(harness.state().opened, Some(7));
+        assert_eq!(
+            harness.state().message_origin,
+            Some(TimelineDetail::Gmail(7))
+        );
+        harness.get_by_role_and_label(Role::Button, "Voltar para a linha do tempo");
+        harness.state_mut().message_read.queued = Some(Box::new(synthetic_message));
+        release.send(()).expect("release the held message read");
+        step_until(&mut harness, |app| app.message.is_some());
+        harness.get_by_label("Olá, segue o orçamento.");
+
+        press(&mut harness, "Voltar para a linha do tempo");
+        assert_eq!(harness.state().screen, Screen::Timeline);
+        assert!(harness.state().opened.is_none());
+        assert!(harness.state().message.is_none());
+        assert!(harness.state().message_origin.is_none());
+        assert_eq!(harness.state().timeline_query.person, "bob");
+        assert_eq!(harness.state().timeline_query.page, 2);
+        assert_eq!(harness.state().timeline_draft.person, "bob");
+        assert_eq!(harness.state().timeline_draft.date_from, "2026-01-01");
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Abrir e-mail: Mensagem sintética")
+                .is_focused()
+        );
+    }
+
+    #[test]
+    fn a_timeline_photo_opens_its_detail_without_gallery_stepping() {
+        let mut app = timeline_app();
+        app.photos.data = photos_app().photos.data;
+        app.timeline_query.source = "photos".to_owned();
+        app.timeline_query.page = 2;
+        let mut harness = harness_for(app);
+        harness.step();
+
+        press(&mut harness, "Abrir foto: synthetic-photo.jpg");
+        assert_eq!(harness.state().screen, Screen::Photos);
+        assert_eq!(harness.state().photos.opened, Some(1));
+        assert_eq!(
+            harness.state().photos.timeline_origin,
+            Some(TimelineDetail::Photo(1))
+        );
+        harness.get_by_label("Câmera: Canon");
+        harness.get_by_role_and_label(Role::Button, "Voltar para a linha do tempo");
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Anterior")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Button, "Próxima")
+                .is_none()
+        );
+
+        press(&mut harness, "Voltar para a linha do tempo");
+        assert_eq!(harness.state().screen, Screen::Timeline);
+        assert!(harness.state().photos.opened.is_none());
+        assert!(harness.state().photos.timeline_origin.is_none());
+        assert_eq!(harness.state().timeline_query.source, "photos");
+        assert_eq!(harness.state().timeline_query.page, 2);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Abrir foto: synthetic-photo.jpg")
+                .is_focused()
+        );
+    }
+
+    #[test]
+    fn an_archived_photo_copy_opens_by_id_and_returns_focus_to_the_expanded_copy() {
+        let (release, held) = mpsc::channel::<()>();
+        let mut app = timeline_app();
+        app.timeline_query.person = "bob".to_owned();
+        app.timeline_query.page = 2;
+        app.photos.detail_read.start(move || {
+            let _ = held.recv();
+            Err(DashboardError::IndexUnreadable)
+        });
+        let mut harness = harness_for(app);
+        harness.step();
+
+        harness.get_by_label("Outras cópias arquivadas (1)").click();
+        harness.run();
+        press(&mut harness, "Abrir cópia arquivada: synthetic-copy.jpg");
+        assert_eq!(harness.state().screen, Screen::Photos);
+        assert_eq!(harness.state().photos.opened, Some(2));
+        assert_eq!(
+            harness.state().photos.timeline_origin,
+            Some(TimelineDetail::Photo(2))
+        );
+        assert_eq!(harness.state().photos.detail, None);
+
+        harness.state_mut().photos.detail_read.queued =
+            Some(Box::new(|| Ok(photo(2, "copiada.jpg", false, None))));
+        release.send(()).expect("release the held photo read");
+        step_until(&mut harness, |app| app.photos.detail.is_some());
+        harness.get_by_label("Câmera: Canon");
+
+        press(&mut harness, "Voltar para a linha do tempo");
+        assert_eq!(harness.state().screen, Screen::Timeline);
+        assert_eq!(harness.state().timeline_query.person, "bob");
+        assert_eq!(harness.state().timeline_query.page, 2);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Abrir cópia arquivada: synthetic-copy.jpg")
+                .is_focused()
+        );
+    }
+
+    #[test]
+    fn returning_to_a_collapsed_copy_disclosure_opens_and_focuses_it() {
+        let mut app = timeline_app();
+        app.timeline_focus = Some(TimelineDetail::Photo(2));
+        let mut harness = harness_for(app);
+        harness.run();
+
+        let copy = harness
+            .get_by_role_and_label(Role::Button, "Abrir cópia arquivada: synthetic-copy.jpg");
+        assert!(copy.is_focused());
+        assert!(harness.state().timeline_focus.is_none());
+        harness.get_by_label("Outras cópias arquivadas (1)");
+    }
+
+    #[test]
+    fn returning_to_a_missing_timeline_event_focuses_the_filter_button() {
+        let mut app = timeline_app();
+        app.timeline_focus = Some(TimelineDetail::Photo(99));
+        let mut harness = harness_for(app);
+        harness.step();
+        harness.step();
+
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Filtrar")
+                .is_focused()
+        );
+        assert!(harness.state().timeline_focus.is_none());
+    }
+
+    #[test]
+    fn a_timeline_email_copy_opens_its_own_message_row() {
+        let (release, held) = mpsc::channel::<()>();
+        let mut app = timeline_app();
+        app.timeline = Some(TimelineData {
+            items: vec![TimelineItem {
+                source: "gmail".to_owned(),
+                identity: "principal".to_owned(),
+                media_type: "email".to_owned(),
+                title: "Mensagem principal".to_owned(),
+                detail: Some(TimelineDetail::Gmail(7)),
+                copies: vec![TimelineCopy {
+                    title: "Mensagem arquivada".to_owned(),
+                    detail: Some(TimelineDetail::Gmail(8)),
+                }],
+                ..TimelineItem::default()
+            }],
+            total: 1,
+            page: 1,
+            ..TimelineData::default()
+        });
+        app.message_read.start(move || {
+            let _ = held.recv();
+            Err(DashboardError::IndexUnreadable)
+        });
+        let mut harness = harness_for(app);
+        harness.step();
+
+        harness.get_by_label("Outras cópias arquivadas (1)").click();
+        harness.run();
+        press(&mut harness, "Abrir cópia arquivada: Mensagem arquivada");
+        assert_eq!(harness.state().screen, Screen::Gmail);
+        assert_eq!(harness.state().opened, Some(8));
+        assert_eq!(
+            harness.state().message_origin,
+            Some(TimelineDetail::Gmail(8))
+        );
+        release.send(()).expect("release the held message read");
+        step_until(&mut harness, |app| !app.message_read.pending());
     }
 
     #[test]
@@ -4479,7 +4836,7 @@ pub(super) mod tests {
         let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
 
         // Navigation, header actions, filters and paging come first.
-        for _ in 0..50 {
+        for _ in 0..100 {
             harness.key_press(egui::Key::Tab);
             // A focused timeline row requests scrolling; let egui apply that before the next Tab.
             harness.run_steps(2);

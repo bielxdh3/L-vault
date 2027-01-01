@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lvault_desktop::photos::{PAGE_SIZE, PhotoQuery, is_media, read_photos, read_preview};
+use lvault_desktop::dashboard::DashboardError;
+use lvault_desktop::photos::{
+    PAGE_SIZE, PhotoQuery, is_media, read_photo, read_photos, read_preview,
+};
 use rusqlite::{Connection, params};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
@@ -229,6 +232,26 @@ fn only_a_file_inside_the_vault_is_offered() {
     let offered: Vec<_> = data.items.iter().map(|item| item.file.is_some()).collect();
 
     assert_eq!(offered, [true, false, false]);
+}
+
+#[test]
+fn one_item_is_read_by_id_with_the_same_file_containment() {
+    let root = TestRoot::new();
+    let index = root.index();
+    let inside = root.path().join("vault/dentro.jpg");
+    let outside = root.path().join("fora.jpg");
+    std::fs::write(&inside, b"x").expect("write synthetic file");
+    std::fs::write(&outside, b"x").expect("write synthetic file");
+    add(&index, "dentro.jpg", None, 1, "photo", &inside);
+    add(&index, "fora.jpg", None, 1, "photo", &outside);
+
+    let item = read_photo(root.path(), 1).expect("read the indexed item");
+    assert_eq!((item.id, item.name.as_str()), (1, "dentro.jpg"));
+    assert_eq!(item.file.as_deref(), Some(inside.as_path()));
+    let missing = read_photo(root.path(), 999).expect_err("missing row");
+    assert_eq!(missing, DashboardError::IndexUnreadable);
+    let outside_item = read_photo(root.path(), 2).expect("read item outside vault");
+    assert!(outside_item.file.is_none());
 }
 
 #[test]
