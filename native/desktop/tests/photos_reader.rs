@@ -247,7 +247,11 @@ fn one_item_is_read_by_id_with_the_same_file_containment() {
 
     let item = read_photo(root.path(), 1).expect("read the indexed item");
     assert_eq!((item.id, item.name.as_str()), (1, "dentro.jpg"));
-    assert_eq!(item.file.as_deref(), Some(inside.as_path()));
+    let file = item.file.expect("file inside the vault");
+    assert_eq!(
+        std::fs::canonicalize(&file).expect("resolve the offered file"),
+        std::fs::canonicalize(&inside).expect("resolve the written file")
+    );
     let missing = read_photo(root.path(), 999).expect_err("missing row");
     assert_eq!(missing, DashboardError::IndexUnreadable);
     let outside_item = read_photo(root.path(), 2).expect("read item outside vault");
