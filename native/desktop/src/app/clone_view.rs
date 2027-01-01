@@ -1811,7 +1811,7 @@ mod tests {
         assert_eq!(
             report.rows,
             vec![
-                "Clone legado: desativada por configuração".to_owned(),
+                "Clone legado: desativado por configuração".to_owned(),
                 "Inscrição dos discos: ausente".to_owned(),
                 "Ambiente offline: bloqueado; nenhuma execução".to_owned(),
                 "Execução real: não habilitada".to_owned(),
@@ -1846,6 +1846,19 @@ mod tests {
                 "Inicialização física testada: não".to_owned(),
             ]
         );
+
+        let reenroll = parse_legacy_status(
+            &yaml::load_json(
+                r#"{"enabled":true,"enrollment":"reinscricao obrigatoria","current_state":"blocked_configuration","offline_physical_boot_tested":false,"offline_real_execution_enabled":false,"offline_runtime":{"state":"offline_runtime_blocked"}}"#,
+            )
+            .expect("reenrollment legacy status JSON"),
+        )
+        .expect("reenrollment legacy status report");
+        assert_eq!(
+            reenroll.rows[1],
+            "Inscrição dos discos: reinscrição obrigatória"
+        );
+        assert!(!reenroll.rows.join("\n").contains("indisponível"));
     }
 
     #[test]
@@ -2080,19 +2093,41 @@ mod tests {
             calls.lock().expect("legacy calls").as_slice(),
             &[LegacyOperation::Simulate]
         );
-        harness.get_by_label("Simulação legada: nenhum clone real executado");
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Simulação legada: nenhum clone real executado",
+        );
 
         click_legacy(&mut harness, "Verificar arquivos legados");
         assert_eq!(
             calls.lock().expect("legacy calls").as_slice(),
             &[LegacyOperation::Simulate, LegacyOperation::Artifacts]
         );
-        harness.get_by_label("Imagem oficial: ausente");
+        harness.get_by_role_and_label(Role::Status, "Imagem oficial: ausente");
         assert!(
             harness
                 .query_by_label("Simulação legada: nenhum clone real executado")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn switching_vault_clears_the_previous_legacy_result_and_error() {
+        let (mut app, _) = app();
+        app.data_clone.legacy_result = Some(LegacyReport {
+            operation: LegacyOperation::Status,
+            rows: vec!["Inscrição dos discos: válida".to_owned()],
+        });
+        app.data_clone.legacy_error = Some("Erro antigo".to_owned());
+
+        app.data_clone.open(
+            Path::new("C:/outro-cofre"),
+            || None,
+            &egui::Context::default(),
+        );
+
+        assert!(app.data_clone.legacy_result.is_none());
+        assert!(app.data_clone.legacy_error.is_none());
     }
 
     #[test]
@@ -2184,7 +2219,7 @@ mod tests {
             let nav = harness.get_by_role_and_label(Role::Button, "Configuração");
             assert!(nav.rect().bottom() <= f32::from(height), "{:?}", nav.rect());
             harness.get_by_role_and_label(Role::Heading, "Clone legado (opcional)");
-            harness.get_by_label("Clone legado: desativada por configuração");
+            harness.get_by_label("Clone legado: desativado por configuração");
             let image = harness.render().expect("render the legacy clone section");
             assert_eq!(image.dimensions(), (width.into(), height.into()));
             if let Some(path) = super::super::tests::evidence_path(&format!(

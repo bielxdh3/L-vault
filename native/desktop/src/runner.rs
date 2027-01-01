@@ -430,6 +430,25 @@ mod tests {
     }
 
     #[test]
+    fn a_rootless_capture_does_not_pass_the_vault_root_option() {
+        let program = Path::new("synthetic-localvault");
+        let root = Path::new("C:/synthetic-vault");
+        let rootless: Vec<String> = rootless_command(program, root, "disk-clone-artifact-status")
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rootless, vec!["disk-clone-artifact-status"]);
+        let rooted: Vec<String> = plain_command(program, root, "disk-clone-status")
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rooted,
+            vec!["disk-clone-status", "--root", "C:/synthetic-vault"]
+        );
+    }
+
+    #[test]
     fn a_record_that_is_only_yaml_is_aged_by_the_file_as_the_command_line_does() {
         let root = test_root("yaml-record");
         let lock = root.join("lock");
