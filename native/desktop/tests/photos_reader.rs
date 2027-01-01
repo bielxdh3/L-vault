@@ -259,6 +259,32 @@ fn one_item_is_read_by_id_with_the_same_file_containment() {
 }
 
 #[test]
+fn a_single_item_read_accepts_an_index_without_metadata_columns() {
+    let root = TestRoot::new();
+    let inside = root.path().join("vault/antiga.jpg");
+    std::fs::write(&inside, b"x").expect("write synthetic file");
+    let connection =
+        Connection::open(root.path().join("db/localvault.sqlite")).expect("open synthetic index");
+    connection
+        .execute_batch(
+            "CREATE TABLE photo_items (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, filename TEXT, path TEXT NOT NULL,
+                 creation_date TEXT, exif_date TEXT, google_metadata_date TEXT,
+                 file_size INTEGER, mime_type TEXT, width INTEGER, height INTEGER,
+                 album TEXT, media_type TEXT,
+                 imported_at TEXT NOT NULL DEFAULT '2020-01-01 00:00:00'
+             );",
+        )
+        .expect("create legacy schema");
+    add(&connection, "antiga.jpg", None, 1, "photo", &inside);
+
+    let item = read_photo(root.path(), 1).expect("read the legacy item");
+    assert_eq!(item.name, "antiga.jpg");
+    assert!(item.camera.is_empty() && item.location.is_empty());
+    assert!(item.file.is_some());
+}
+
+#[test]
 fn a_page_past_the_end_shows_the_last_one() {
     let root = TestRoot::new();
     let index = root.index();
