@@ -12,7 +12,15 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 
 ## Timeline screen at 1280×800, dark theme
 
-![Timeline screen with filters, paging and synthetic dated and undated events](issue-99/timeline-dark-1280x800.png)
+![Timeline screen with filters, paging, open actions and synthetic dated and undated events](issue-99/timeline-dark-1280x800.png)
+
+## Timeline archived copy disclosure at 1280×800, dark theme
+
+![Timeline with the archived copy disclosure expanded and its open action](issue-99/timeline-copy-dark-1280x800.png)
+
+## Message opened from the timeline at 1280×800, dark theme
+
+![Synthetic message detail with the return action to the timeline](issue-99/timeline-message-dark-1280x800.png)
 
 ## Accessibility and interaction checks
 
@@ -21,8 +29,8 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 - While a read is running, the loading message has the Status role and both actions that would start another read are disabled.
 - Tab walks all 25 recent files at 900×620, and the focused row is outlined and scrolled into view.
 - Health results are written as text ("OK" or "Atenção"), not signalled by color alone. The focused row's accessible name includes its result. Tab walks the checks, indicators, runs and the not-yet-evaluated note at 900×620 and scrolls the focused row into view.
-- Timeline filters are labelled text fields and lists. An unusable date disables "Filtrar" and states why in a Status message. Each event's accessible name includes its kind, date and date origin.
-- Tab walks a full timeline page at 900×620 and scrolls the focused event into view.
+- Timeline filters are labelled text fields and lists. An unusable date disables "Filtrar" and states why in a Status message. Each event's accessible name includes its kind, date and date origin. Events and archived copies have named open actions that read the target's SQLite row id directly (even when the Gmail `gmail_id` differs or the photo is not on the loaded gallery page), open the matching Photos or Gmail detail with a "Voltar para a linha do tempo" action, keep the filters and page, and return keyboard focus to the event or to the copy with its disclosure reopened. Back that opens from the gallery or message list keeps its existing behavior.
+- Tab walks a full timeline page, including its open actions, at 900×620 and scrolls the focused event into view.
 - Backups and Relatórios list runs and errors as focusable rows whose accessible names carry status, times, counts and warnings; Tab reaches the last error at 900×620. Their 1280×800 renders are in the CI artifact and are not committed.
 - Backup routines started from Dashboard or Backups ask for confirmation (focus starts on Cancelar), can be operated by keyboard, and report running and finished states as Status messages. The tests replace the launcher; no real routine runs.
 - Gmail searches by text, sender, date range and attachments, pages of 20, and opens a message view. Message content is shown as plain text only (no HTML rendering, no remote loading); files are read and offered only from inside the vault folder; "Mostrar na pasta" selects the file in Explorer and never opens or runs it. Only the first 32 MiB of a message file are read; the screen says when the file was cut or could not be read, instead of saying the message has no text. Date filtering and ordering use the parsed `Date` header. A message can be deleted from its list row or its message view after a short confirmation: only the local copy is deleted (`delete-file`), with its stored text, HTML and unshared attachments; shared files remain. The Gmail upkeep commands (`gmail-dedupe-audit`, `rename-gmail-files`, `gmail-repair-runs`) are in Manutenção. Its renders, including the list delete confirmation (`gmail-delete-dark` and `delete-confirm-dark`), are in the CI artifact and are not committed.

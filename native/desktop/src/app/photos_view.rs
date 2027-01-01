@@ -8,13 +8,14 @@ use std::time::Duration;
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::{
-    DesktopApp, Reader, announced, choice, field, heading, item_view, loading_card, message_card,
-    or_else, page_bar, reveal_button,
+    DesktopApp, Reader, Screen, announced, choice, field, heading, item_view, loading_card,
+    message_card, or_else, page_bar, reveal_button,
 };
 use crate::photos::{
-    PAGE_SIZE, PhotoData, PhotoItem, PhotoQuery, Preview, SORTS, is_media, read_photos,
+    PAGE_SIZE, PhotoData, PhotoItem, PhotoQuery, Preview, SORTS, is_media, read_photo, read_photos,
     read_preview,
 };
+use crate::timeline::TimelineDetail;
 use crate::watch::Stamp;
 
 const CARD_WIDTH: f32 = 196.0;
@@ -42,6 +43,11 @@ pub(super) struct Photos {
     pub(super) query: PhotoQuery,
     // The item asked for; the gallery is shown while there is none.
     pub(super) opened: Option<i64>,
+    // The item shown on the detail screen, which may not be on the gallery page.
+    pub(super) detail: Option<PhotoItem>,
+    pub(super) detail_read: Reader<PhotoItem>,
+    // Where "back" returns when the detail was opened from the timeline.
+    pub(super) timeline_origin: Option<TimelineDetail>,
     pub(super) large: Texture,
     // The preview comes with the item it was read for, which may no longer be the one open.
     pub(super) large_read: Reader<(i64, Option<Preview>)>,
@@ -69,6 +75,9 @@ impl Default for Photos {
             draft: PhotoQuery::default(),
             query: PhotoQuery::default(),
             opened: None,
+            detail: None,
+            detail_read: Reader::new("lvault-photo-detail"),
+            timeline_origin: None,
             large: None,
             large_read: Reader::new("lvault-photo-preview"),
             thumbnails: HashMap::new(),
@@ -84,10 +93,13 @@ impl Default for Photos {
 impl Photos {
     pub(super) fn close(&mut self) {
         self.opened = None;
+        self.detail = None;
+        self.timeline_origin = None;
         self.large = None;
         self.open_failed = false;
         // The read under way keeps its place, so the next one waits; its result is dropped.
         self.large_read.queued = None;
+        self.detail_read.queued = None;
     }
 
     // Drops what was read; the filters stay.
@@ -121,6 +133,7 @@ impl Photos {
     pub(super) fn leave(&mut self) {
         self.read = Reader::new(self.read.name);
         self.large_read = Reader::new(self.large_read.name);
+        self.detail_read = Reader::new(self.detail_read.name);
         self.draft = PhotoQuery::default();
         self.query = PhotoQuery::default();
         self.forget();
@@ -135,14 +148,27 @@ impl Photos {
             self.thumbnails.clear();
             self.incoming = previews_of(&data.items);
         }
-        if self
-            .opened
-            .is_some_and(|id| !data.items.iter().any(|item| item.id == id))
-        {
-            self.return_to = self.opened;
+        let opened = self.opened;
+        let current = opened.and_then(|id| data.items.iter().find(|item| item.id == id).cloned());
+        if opened.is_some() && current.is_none() && self.timeline_origin.is_none() {
+            self.return_to = opened;
             self.close();
+        } else if let Some(item) = current
+            && self.detail.as_ref() != Some(&item)
+        {
+            self.show_detail(item);
         }
         self.data = Some(data);
+    }
+
+    fn show_detail(&mut self, item: PhotoItem) {
+        let id = item.id;
+        let file = item.file.clone();
+        self.detail = Some(item);
+        if let Some(file) = file {
+            self.large_read
+                .start(move || Ok((id, read_preview(&file, DETAIL_SIDE))));
+        }
     }
 
     pub(super) fn poll(&mut self, context: &egui::Context) {
@@ -168,6 +194,14 @@ impl Photos {
             && self.opened == Some(id)
         {
             self.large = texture(context, format!("photo-large-{id}"), preview);
+        }
+        if let Some(result) = self.detail_read.poll(context)
+            && self.timeline_origin.is_some()
+            && self.detail.is_none()
+            && let Ok(item) = result
+            && self.opened == Some(item.id)
+        {
+            self.show_detail(item);
         }
         while let Some(incoming) = &self.incoming {
             match incoming.try_recv() {
@@ -388,16 +422,37 @@ impl DesktopApp {
         self.photos.close();
         self.actions.removal.dismiss();
         self.photos.opened = Some(id);
-        let file = self
+        if let Some(item) = self
             .photos
             .data
             .as_ref()
             .and_then(|data| data.items.iter().find(|item| item.id == id))
-            .and_then(|item| item.file.clone());
-        if let Some(file) = file {
-            self.photos
-                .large_read
-                .start(move || Ok((id, read_preview(&file, DETAIL_SIDE))));
+            .cloned()
+        {
+            self.photos.show_detail(item);
+        }
+    }
+
+    pub(super) fn open_photo_from_timeline(&mut self, id: i64, detail: TimelineDetail) {
+        if self.dashboard_root.is_none() {
+            return;
+        }
+        self.photos.close();
+        self.actions.removal.dismiss();
+        self.navigate_to(Screen::Photos);
+        self.photos.opened = Some(id);
+        self.photos.timeline_origin = Some(detail);
+        self.photos.focus_back = true;
+        if let Some(item) = self
+            .photos
+            .data
+            .as_ref()
+            .and_then(|data| data.items.iter().find(|item| item.id == id))
+            .cloned()
+        {
+            self.photos.show_detail(item);
+        } else if let Some(root) = self.dashboard_root.clone() {
+            self.photos.detail_read.start(move || read_photo(&root, id));
         }
     }
 
@@ -406,35 +461,47 @@ impl DesktopApp {
         let mut reveal = None;
         let mut open = None;
         let mut remove = None;
-        let stored = self.photos.opened.and_then(|id| {
-            let data = self.photos.data.as_ref()?;
-            let item = data.items.iter().find(|item| item.id == id)?;
-            Some(item.path.clone())
-        });
+        let stored = self.photos.detail.as_ref().map(|item| item.path.clone());
         let removable = self.actions.removal.idle() && !self.busy;
         let photos = &mut self.photos;
+        let from_timeline = photos.timeline_origin.is_some();
         let items = photos.data.as_ref().map_or(&[][..], |data| &data.items);
-        let position = items.iter().position(|item| Some(item.id) == photos.opened);
+        let position = photos
+            .detail
+            .as_ref()
+            .filter(|item| Some(item.id) == photos.opened)
+            .and_then(|item| items.iter().position(|listed| listed.id == item.id));
         let neighbour = |step: isize| {
             let index = position?.checked_add_signed(step)?;
             items.get(index).map(|item| item.id)
         };
-        let (previous, next) = (neighbour(-1), neighbour(1));
+        let (previous, next) = if from_timeline {
+            (None, None)
+        } else {
+            (neighbour(-1), neighbour(1))
+        };
         let mut back = false;
         ui.horizontal(|ui| {
-            let button = ui.button("Voltar para a galeria");
+            let label = if from_timeline {
+                "Voltar para a linha do tempo"
+            } else {
+                "Voltar para a galeria"
+            };
+            let button = ui.button(label);
             if std::mem::take(&mut photos.focus_back) {
                 button.request_focus();
             }
             back = button.clicked();
-            for (label, id) in [("Anterior", previous), ("Próxima", next)] {
-                let step = ui.add_enabled(id.is_some(), egui::Button::new(label));
-                // At an end of the list the button under the keyboard stops working.
-                if id.is_none() && step.lost_focus() {
-                    button.request_focus();
-                }
-                if step.clicked() {
-                    go = id;
+            if !from_timeline {
+                for (label, id) in [("Anterior", previous), ("Próxima", next)] {
+                    let step = ui.add_enabled(id.is_some(), egui::Button::new(label));
+                    // At an end of the list the button under the keyboard stops working.
+                    if id.is_none() && step.lost_focus() {
+                        button.request_focus();
+                    }
+                    if step.clicked() {
+                        go = id;
+                    }
                 }
             }
         });
@@ -445,8 +512,11 @@ impl DesktopApp {
         // Drawn through `self` below, so the borrow of the gallery is taken again afterwards.
         self.removal_card(ui, stored.as_deref());
         let photos = &mut self.photos;
-        let items = photos.data.as_ref().map_or(&[][..], |data| &data.items);
-        if let Some(item) = position.and_then(|position| items.get(position)) {
+        if let Some(item) = photos
+            .detail
+            .as_ref()
+            .filter(|item| Some(item.id) == photos.opened)
+        {
             // The read under way may still be another item's.
             let reading = item.file.is_some() && photos.large_read.pending();
             // A fixed id: the failure message above must not rename the buttons below it.
@@ -456,6 +526,14 @@ impl DesktopApp {
                     item_detail(ui, item, &photos.large, reading, removable)
                 })
                 .inner;
+        } else if photos.opened.is_some() && photos.detail_read.pending() {
+            loading_card(ui);
+        } else if photos.opened.is_some() {
+            message_card(
+                ui,
+                "Foto ou vídeo indisponível",
+                "Não foi possível ler este item no índice local.",
+            );
         }
 
         if let Some(path) = open {
@@ -471,8 +549,13 @@ impl DesktopApp {
         }
         if back {
             self.actions.removal.dismiss();
-            self.photos.return_to = self.photos.opened;
-            self.photos.close();
+            if let Some(detail) = self.photos.timeline_origin {
+                self.photos.close();
+                self.return_to_timeline(detail);
+            } else {
+                self.photos.return_to = self.photos.opened;
+                self.photos.close();
+            }
             ui.ctx().request_repaint();
         }
         if let Some(id) = go {

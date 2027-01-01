@@ -54,6 +54,21 @@ pub struct TimelineData {
     pub location_available: bool,
 }
 
+/// The row a timeline event or archived copy opens on its detail screen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimelineDetail {
+    /// The row id in `gmail_messages`.
+    Gmail(i64),
+    /// The row id in `photo_items`.
+    Photo(i64),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TimelineCopy {
+    pub title: String,
+    pub detail: Option<TimelineDetail>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TimelineItem {
     pub source: String,
@@ -63,8 +78,10 @@ pub struct TimelineItem {
     pub summary: String,
     /// The chosen date evidence; `None` when no field holds a valid date.
     pub timestamp: Option<Timestamp>,
-    /// Titles of the other archived copies of the same content.
-    pub copies: Vec<String>,
+    /// The row this event opens, when the index gave one.
+    pub detail: Option<TimelineDetail>,
+    /// The other archived copies of the same content.
+    pub copies: Vec<TimelineCopy>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -239,7 +256,13 @@ fn group_copies(candidates: Vec<Candidate>) -> Vec<Candidate> {
             })?;
             let mut chosen = group.swap_remove(best);
             group.sort_by(|left, right| left.item.identity.cmp(&right.item.identity));
-            chosen.item.copies = group.into_iter().map(|copy| copy.item.title).collect();
+            chosen.item.copies = group
+                .into_iter()
+                .map(|copy| TimelineCopy {
+                    title: copy.item.title,
+                    detail: copy.item.detail,
+                })
+                .collect();
             Some(chosen)
         })
         .collect()
@@ -279,11 +302,12 @@ fn text(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<String>> {
 fn read_emails(connection: &Connection) -> Result<Vec<Candidate>, DashboardError> {
     read_rows(
         connection,
-        "SELECT CAST(id AS TEXT), CAST(gmail_id AS TEXT), CAST(subject AS TEXT),
+        "SELECT id, CAST(gmail_id AS TEXT), CAST(subject AS TEXT),
                 CAST(sender AS TEXT), CAST(recipients AS TEXT), CAST(cc AS TEXT),
                 CAST(bcc AS TEXT), CAST(message_date AS TEXT), CAST(raw_sha256 AS TEXT)
          FROM gmail_messages",
         |row| {
+            let id: i64 = row.get(0)?;
             let sender = text(row, 3)?;
             let mut people = Vec::new();
             let mut display_names = Vec::new();
@@ -307,12 +331,13 @@ fn read_emails(connection: &Connection) -> Result<Vec<Candidate>, DashboardError
                     source: "gmail".to_owned(),
                     identity: match text(row, 1)? {
                         Some(gmail_id) => gmail_id,
-                        None => row.get(0)?,
+                        None => id.to_string(),
                     },
                     media_type: "email".to_owned(),
                     title: text(row, 2)?.unwrap_or_else(|| "(Sem assunto)".to_owned()),
                     summary: sender.unwrap_or_default(),
                     timestamp,
+                    detail: Some(TimelineDetail::Gmail(id)),
                     copies: Vec::new(),
                 },
                 digest: digest(text(row, 8)?),
@@ -336,13 +361,13 @@ fn read_photos(
     read_rows(
         connection,
         &format!(
-            "SELECT CAST(id AS TEXT), CAST(filename AS TEXT), CAST(media_type AS TEXT),
+            "SELECT id, CAST(filename AS TEXT), CAST(media_type AS TEXT),
                     CAST(google_metadata_date AS TEXT), CAST(exif_date AS TEXT),
                     CAST(creation_date AS TEXT), CAST(sha256 AS TEXT), {location}
              FROM photo_items"
         ),
         |row| {
-            let id: String = row.get(0)?;
+            let id: i64 = row.get(0)?;
             let mut dates = Vec::new();
             for (column, field, source, confidence) in [
                 (
@@ -377,8 +402,9 @@ fn read_photos(
                     source: "photos".to_owned(),
                     media_type: text(row, 2)?.unwrap_or_else(|| "photo".to_owned()),
                     title: text(row, 1)?.unwrap_or_else(|| format!("Mídia {id}")),
-                    identity: id,
+                    identity: id.to_string(),
                     timestamp,
+                    detail: Some(TimelineDetail::Photo(id)),
                     ..TimelineItem::default()
                 },
                 digest: digest(text(row, 6)?),

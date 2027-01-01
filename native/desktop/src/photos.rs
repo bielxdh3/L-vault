@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageDecoder as _, ImageReader, metadata::Orientation};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use unicode_casefold::UnicodeCaseFold as _;
 
 use crate::dashboard::{DashboardError, ManagedRoots, lexical_path, open_index};
@@ -150,13 +150,7 @@ pub fn read_photos(root: &Path, query: &PhotoQuery) -> Result<PhotoData, Dashboa
         .into_iter()
         .skip((page - 1) * PAGE_SIZE)
         .take(PAGE_SIZE)
-        .map(|item| PhotoItem {
-            file: managed
-                .allowed_path(Some(&item.path))
-                .filter(|path| path.is_file())
-                .and_then(|path| lexical_path(&path)),
-            ..item
-        })
+        .map(|item| photo_with_file(item, &managed))
         .collect();
     Ok(PhotoData {
         items,
@@ -165,6 +159,27 @@ pub fn read_photos(root: &Path, query: &PhotoQuery) -> Result<PhotoData, Dashboa
         cameras,
         locations,
     })
+}
+
+/// One catalog item by its row id, for a detail screen opened from another view.
+pub fn read_photo(root: &Path, id: i64) -> Result<PhotoItem, DashboardError> {
+    let (configured, root, connection) = open_index(root)?;
+    let item = read_row(&connection, id)
+        .map_err(|_| DashboardError::IndexUnreadable)?
+        .ok_or(DashboardError::IndexUnreadable)?;
+    drop(connection);
+    let managed = ManagedRoots::new(&configured, &root, &["vault"]);
+    Ok(photo_with_file(item, &managed))
+}
+
+fn photo_with_file(item: PhotoItem, managed: &ManagedRoots) -> PhotoItem {
+    PhotoItem {
+        file: managed
+            .allowed_path(Some(&item.path))
+            .filter(|path| path.is_file())
+            .and_then(|path| lexical_path(&path)),
+        ..item
+    }
 }
 
 // The index mixes ISO, SQLite's `date time` and EXIF's `YYYY:MM:DD time`, so their text does not
@@ -183,7 +198,7 @@ fn date_key(value: &str) -> Option<i64> {
     parse_instant(&iso).map(|(instant, _)| instant)
 }
 
-fn read_rows(connection: &Connection) -> rusqlite::Result<Vec<PhotoItem>> {
+fn photo_columns(connection: &Connection) -> rusqlite::Result<String> {
     // Indexes written before the metadata columns existed have neither camera nor location.
     let mut columns = connection.prepare("SELECT name FROM pragma_table_info('photo_items')")?;
     let columns: Vec<String> = columns
@@ -196,40 +211,53 @@ fn read_rows(connection: &Connection) -> rusqlite::Result<Vec<PhotoItem>> {
             "NULL".to_owned()
         }
     };
-    let mut statement = connection.prepare(&format!(
+    Ok(format!(
         "SELECT id, CAST(filename AS TEXT), CAST(media_type AS TEXT),
                 CAST(COALESCE(NULLIF(creation_date, ''), NULLIF(google_metadata_date, ''),
                               NULLIF(exif_date, ''), imported_at) AS TEXT),
                 file_size, CAST(mime_type AS TEXT), width, height, CAST(album AS TEXT),
                 {}, {}, CAST(path AS TEXT)
-         FROM photo_items ORDER BY id",
+         FROM photo_items",
         optional("camera"),
         optional("location"),
-    ))?;
-    let rows = statement.query_map([], |row| {
-        let text = |index: usize| -> rusqlite::Result<String> {
-            Ok(row.get::<_, Option<String>>(index)?.unwrap_or_default())
-        };
-        let number = |index: usize| -> rusqlite::Result<i64> {
-            Ok(row.get::<_, Option<i64>>(index)?.unwrap_or(0))
-        };
-        Ok(PhotoItem {
-            id: row.get(0)?,
-            name: text(1)?,
-            video: text(2)?.trim().eq_ignore_ascii_case("video"),
-            date: text(3)?,
-            size_bytes: number(4)?,
-            mime_type: text(5)?,
-            width: number(6)?,
-            height: number(7)?,
-            album: text(8)?,
-            camera: text(9)?,
-            location: text(10)?,
-            path: text(11)?,
-            file: None,
-        })
-    })?;
+    ))
+}
+
+fn photo_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PhotoItem> {
+    let text = |index: usize| -> rusqlite::Result<String> {
+        Ok(row.get::<_, Option<String>>(index)?.unwrap_or_default())
+    };
+    let number = |index: usize| -> rusqlite::Result<i64> {
+        Ok(row.get::<_, Option<i64>>(index)?.unwrap_or(0))
+    };
+    Ok(PhotoItem {
+        id: row.get(0)?,
+        name: text(1)?,
+        video: text(2)?.trim().eq_ignore_ascii_case("video"),
+        date: text(3)?,
+        size_bytes: number(4)?,
+        mime_type: text(5)?,
+        width: number(6)?,
+        height: number(7)?,
+        album: text(8)?,
+        camera: text(9)?,
+        location: text(10)?,
+        path: text(11)?,
+        file: None,
+    })
+}
+
+fn read_rows(connection: &Connection) -> rusqlite::Result<Vec<PhotoItem>> {
+    let sql = format!("{} ORDER BY id", photo_columns(connection)?);
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([], photo_from_row)?;
     rows.collect()
+}
+
+fn read_row(connection: &Connection, id: i64) -> rusqlite::Result<Option<PhotoItem>> {
+    let sql = format!("{} WHERE id = ?1", photo_columns(connection)?);
+    let mut statement = connection.prepare(&sql)?;
+    statement.query_row([id], photo_from_row).optional()
 }
 
 fn distinct(items: &[PhotoItem], value: fn(&PhotoItem) -> &String) -> Vec<String> {
