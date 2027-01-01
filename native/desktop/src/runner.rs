@@ -135,6 +135,10 @@ fn plain_command(program: &Path, root: &Path, name: &str) -> Command {
     command
 }
 
+fn rootless_command(program: &Path, root: &Path, name: &str) -> Command {
+    base_command(program, root, name)
+}
+
 fn base_command(program: &Path, root: &Path, name: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -199,6 +203,17 @@ pub(crate) fn run_capture(
     command.args(options).output()
 }
 
+/// As `run_capture`, for the few read-only commands that take no `--root`.
+pub(crate) fn run_capture_rootless(
+    program: &Path,
+    root: &Path,
+    name: &str,
+    options: &[OsString],
+) -> io::Result<Output> {
+    let mut command = rootless_command(program, root, name);
+    command.args(options).output()
+}
+
 /// Prepares a vault folder: creates its directories, configuration and empty index when missing,
 /// while `init` keeps any configuration already present.
 pub(crate) fn init_vault(program: &Path, root: &Path) -> io::Result<()> {
@@ -250,7 +265,7 @@ pub(crate) fn launch_rootless(
     root: &Path,
     name: &str,
 ) -> io::Result<(Receiver<Option<i32>>, PathBuf)> {
-    let command = base_command(program, root, name);
+    let command = rootless_command(program, root, name);
     start(command, root, name, &[], spawn_monitor)
 }
 
@@ -416,6 +431,25 @@ mod tests {
         fs::create_dir_all(root.join("db")).expect("create disposable test root");
         fs::write(root.join("db/localvault.sqlite"), "").expect("synthetic index");
         root
+    }
+
+    #[test]
+    fn a_rootless_capture_does_not_pass_the_vault_root_option() {
+        let program = Path::new("synthetic-localvault");
+        let root = Path::new("C:/synthetic-vault");
+        let rootless: Vec<String> = rootless_command(program, root, "disk-clone-artifact-status")
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rootless, vec!["disk-clone-artifact-status"]);
+        let rooted: Vec<String> = plain_command(program, root, "disk-clone-status")
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rooted,
+            vec!["disk-clone-status", "--root", "C:/synthetic-vault"]
+        );
     }
 
     #[test]
