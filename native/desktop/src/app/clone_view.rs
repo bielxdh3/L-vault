@@ -564,9 +564,7 @@ impl DataCloneView {
         if let Some(report) = &self.legacy_result {
             let _ = report.operation;
             for row in &report.rows {
-                if !legacy_row_is_negative(row) {
-                    announced(ui, row);
-                }
+                announced(ui, row);
             }
         }
         chosen
@@ -1061,31 +1059,6 @@ fn run_legacy(
     }
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { "sim" } else { "não" }
-}
-
-fn legacy_row_is_negative(row: &str) -> bool {
-    let value = row.split_once(':').map_or(row, |(_, value)| value).trim();
-    let lowered = value.to_lowercase();
-    [
-        "não",
-        "nao",
-        "ausente",
-        "bloquead",
-        "indispon",
-        "interromp",
-        "falhou",
-        "nenhum",
-        "desativad",
-        "reinscri",
-        "obrigat",
-        "erro",
-    ]
-    .iter()
-    .any(|word| lowered.contains(word))
-}
-
 fn legacy_state_label(state: &str) -> &'static str {
     match state {
         "blocked_configuration" => "desativado por configuração",
@@ -1172,18 +1145,6 @@ fn parse_legacy_status(value: &Yaml) -> Result<LegacyReport, String> {
             legacy_enrollment_label(value["enrollment"].as_str().unwrap_or(""))
         ),
         format!("Ambiente offline: {}", legacy_runtime_label(runtime_state)),
-        format!(
-            "Execução real: {}",
-            if value["offline_real_execution_enabled"].as_bool() == Some(true) {
-                "habilitada"
-            } else {
-                "não habilitada"
-            }
-        ),
-        format!(
-            "Inicialização física testada: {}",
-            yes_no(value["offline_physical_boot_tested"].as_bool() == Some(true))
-        ),
     ];
     Ok(LegacyReport {
         operation: LegacyOperation::Status,
@@ -1797,10 +1758,11 @@ mod tests {
                 "Clone legado: desativado por configuração".to_owned(),
                 "Inscrição dos discos: ausente".to_owned(),
                 "Ambiente offline: bloqueado; nenhuma execução".to_owned(),
-                "Execução real: não habilitada".to_owned(),
-                "Inicialização física testada: não".to_owned(),
             ]
         );
+        for filler in ["Execução real:", "Inicialização física testada:"] {
+            assert!(!report.rows.join("\n").contains(filler));
+        }
         let text = report.rows.join("\n");
         for raw in [
             "blocked_configuration",
@@ -1826,10 +1788,11 @@ mod tests {
                 "Clone legado: inicialização offline não configurada".to_owned(),
                 "Inscrição dos discos: válida".to_owned(),
                 "Ambiente offline: imagem e árvore vinculadas; execução não habilitada".to_owned(),
-                "Execução real: não habilitada".to_owned(),
-                "Inicialização física testada: não".to_owned(),
             ]
         );
+        for filler in ["Execução real:", "Inicialização física testada:"] {
+            assert!(!enabled.rows.join("\n").contains(filler));
+        }
 
         let reenroll = parse_legacy_status(
             &yaml::load_json(
@@ -2036,39 +1999,53 @@ mod tests {
     }
 
     #[test]
-    fn legacy_negative_status_rows_are_never_shown() {
+    fn legacy_action_results_show_failures_and_absent_items() {
         let (mut app, _) = app();
+        app.data_clone.legacy_enabled = true;
+        app.data_clone.legacy_probed_root = Some(PathBuf::from("C:/synthetic-vault"));
         app.data_clone.legacy_runner = Arc::new(|_, _, operation| {
-            Ok(LegacyReport {
-                operation,
-                rows: Vec::new(),
-                enabled: true,
-            })
-        });
-        app.data_clone.legacy_result = Some(LegacyReport {
-            operation: LegacyOperation::Status,
-            rows: vec![
-                "Inscrição dos discos: válida".to_owned(),
-                "Inscrição dos discos: ausente".to_owned(),
-                "Ambiente offline: bloqueado; nenhuma execução".to_owned(),
-                "Execução real: não habilitada".to_owned(),
-                "Inicialização física testada: não".to_owned(),
-                "Imagem oficial: presente, 440.0 MiB".to_owned(),
-            ],
-            enabled: true,
+            match operation {
+                LegacyOperation::Status => parse_legacy_status(
+                    &yaml::load_json(
+                        r#"{"enabled":true,"enrollment":"ausente","current_state":"offline_boot_not_configured","offline_physical_boot_tested":false,"offline_real_execution_enabled":false,"offline_runtime":{"state":"offline_runtime_blocked"}}"#,
+                    )
+                    .expect("status JSON"),
+                ),
+                LegacyOperation::Check => parse_legacy_check(
+                    "State: blocked_identity\nReason: O disco de origem inscrito nao e o atual disco de sistema.\n",
+                ),
+                LegacyOperation::Artifacts => parse_legacy_artifacts(
+                    &yaml::load_json(
+                        r#"{"state":"artifact_cache_status","artifacts":[{"filename":"clonezilla-live-3.3.3-15-amd64.iso","present":false,"size":0},{"filename":"CHECKSUMS.TXT.gpg","present":false,"size":0}]}"#,
+                    )
+                    .expect("artifact JSON"),
+                ),
+            }
         });
         let mut harness = harness(app, 900.0, 620.0);
-        settle_legacy_probe(&mut harness);
-        harness.get_by_role_and_label(Role::Status, "Inscrição dos discos: válida");
-        harness.get_by_role_and_label(Role::Status, "Imagem oficial: presente, 440.0 MiB");
-        for row in [
-            "Inscrição dos discos: ausente",
-            "Ambiente offline: bloqueado; nenhuma execução",
-            "Execução real: não habilitada",
-            "Inicialização física testada: não",
-        ] {
-            assert!(harness.query_by_label(row).is_none(), "{row} shown");
-        }
+        harness.step();
+        click_legacy(&mut harness, "Verificar estado");
+        harness.get_by_role_and_label(Role::Status, "Inscrição dos discos: ausente");
+        assert!(
+            harness
+                .query_by_label("Execução real: não habilitada")
+                .is_none()
+        );
+        assert!(
+            harness
+                .query_by_label("Inicialização física testada: não")
+                .is_none()
+        );
+
+        click_legacy(&mut harness, "Conferir discos");
+        harness.get_by_role_and_label(
+            Role::Status,
+            "Verificação dos discos legados: os discos não conferem com os inscritos.",
+        );
+
+        click_legacy(&mut harness, "Verificar arquivos");
+        harness.get_by_role_and_label(Role::Status, "Imagem oficial: ausente");
+        harness.get_by_role_and_label(Role::Status, "Assinatura da lista: ausente");
     }
 
     #[test]
