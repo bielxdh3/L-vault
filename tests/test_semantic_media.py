@@ -370,7 +370,7 @@ def test_rebuild_media_index_recovers_from_a_corrupt_media_archive(tmp_path):
     catalog = root / "db" / "localvault.sqlite"
     catalog.parent.mkdir(parents=True)
     with sqlite3.connect(catalog) as connection:
-        connection.execute(
+        connection.executescript(
             "CREATE TABLE photo_items (id INTEGER, path TEXT, media_type TEXT, mime_type TEXT, sha256 TEXT);"
             "CREATE TABLE gmail_attachments (id INTEGER, path TEXT, mime_type TEXT, sha256 TEXT);"
         )

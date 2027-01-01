@@ -241,9 +241,12 @@ def test_rebuild_recovers_from_an_incompatible_catalog_schema(tmp_path: Path):
     assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
     _, index_dir = _catalog_root(tmp_path)
     index_path = index_dir / "text.sqlite"
-    with sqlite3.connect(index_path) as connection:
+    connection = sqlite3.connect(index_path)
+    try:
         connection.execute("PRAGMA application_id = 1")
         connection.commit()
+    finally:
+        connection.close()
     options = default_config(tmp_path)["semantic_archive"] | {
         "text_index_enabled": True,
         "index_dir": str(index_dir),
