@@ -4045,10 +4045,7 @@ pub(super) mod tests {
         for day in ["2026-01-02", "2026-01-03 UTC", "Data não identificada"] {
             harness.get_by_role_and_label(Role::Heading, day);
         }
-        harness.get_by_role_and_label(
-            Role::Label,
-            "synthetic-photo.jpg. Foto · 2026-01-02.",
-        );
+        harness.get_by_role_and_label(Role::Label, "synthetic-photo.jpg. Foto · 2026-01-02.");
         harness.get_by_role_and_label(
             Role::Label,
             "synthetic-undated.mp4. Vídeo · Data não identificada.",
@@ -4739,10 +4736,7 @@ pub(super) mod tests {
                 .is_some_and(|data| data.items[0].title == "filtered-00")
         });
         let filtered_first = harness
-            .get_by_role_and_label(
-                Role::Label,
-                "filtered-00. Vídeo · Data não identificada.",
-            )
+            .get_by_role_and_label(Role::Label, "filtered-00. Vídeo · Data não identificada.")
             .rect()
             .top();
         assert!(
@@ -4750,10 +4744,8 @@ pub(super) mod tests {
             "new filter results should begin at the top: {filtered_first} vs {top}"
         );
 
-        let filtered_last = harness.get_by_role_and_label(
-            Role::Label,
-            "filtered-19. Vídeo · Data não identificada.",
-        );
+        let filtered_last = harness
+            .get_by_role_and_label(Role::Label, "filtered-19. Vídeo · Data não identificada.");
         filtered_last.focus();
         harness.run();
 
@@ -4776,10 +4768,7 @@ pub(super) mod tests {
                 .is_some_and(|data| data.items[0].title == "cleared-00")
         });
         let cleared_first = harness
-            .get_by_role_and_label(
-                Role::Label,
-                "cleared-00. Vídeo · Data não identificada.",
-            )
+            .get_by_role_and_label(Role::Label, "cleared-00. Vídeo · Data não identificada.")
             .rect()
             .top();
         assert!(
@@ -4787,10 +4776,7 @@ pub(super) mod tests {
             "cleared filters should begin at the top: {cleared_first} vs {top}"
         );
         harness
-            .get_by_role_and_label(
-                Role::Label,
-                "cleared-19. Vídeo · Data não identificada.",
-            )
+            .get_by_role_and_label(Role::Label, "cleared-19. Vídeo · Data não identificada.")
             .focus();
         harness.run();
 
