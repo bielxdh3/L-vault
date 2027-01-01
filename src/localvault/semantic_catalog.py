@@ -291,6 +291,10 @@ class _CatalogRebuildIncomplete(Exception):
     pass
 
 
+class _CatalogSourceUnreadable(Exception):
+    pass
+
+
 def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogIndexReport:
     """Rebuild the explicit text/Gmail cache without writing source catalogs."""
     if options.get("text_index_enabled") is not True:
@@ -320,23 +324,31 @@ def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogI
 
     def chunks() -> Iterator[ArchiveChunk]:
         nonlocal indexed_count
-        for source in _catalog_texts(catalog_path, root, results):
+        try:
+            for source in _catalog_texts(catalog_path, root, results):
+                if any(item.status in {"failed", "unavailable", "stale_source"} for item in results):
+                    raise _CatalogRebuildIncomplete
+                try:
+                    for chunk in _chunks(source, options, index_path.parent):
+                        indexed_count += 1
+                        yield chunk
+                except _CatalogEmbeddingError as exc:
+                    results.append(CatalogProcessingResult(exc.source_ref, exc.status, exc.reason))
+                    raise _CatalogRebuildIncomplete from exc
             if any(item.status in {"failed", "unavailable", "stale_source"} for item in results):
                 raise _CatalogRebuildIncomplete
-            try:
-                for chunk in _chunks(source, options, index_path.parent):
-                    indexed_count += 1
-                    yield chunk
-            except _CatalogEmbeddingError as exc:
-                results.append(CatalogProcessingResult(exc.source_ref, exc.status, exc.reason))
-                raise _CatalogRebuildIncomplete from exc
-        if any(item.status in {"failed", "unavailable", "stale_source"} for item in results):
-            raise _CatalogRebuildIncomplete
+        except sqlite3.Error as exc:
+            raise _CatalogSourceUnreadable from exc
 
     for attempt in (0, 1):
         try:
             archive.rebuild(chunks())
             return CatalogIndexReport(tuple(results), indexed_count, True)
+        except _CatalogSourceUnreadable:
+            results.clear()
+            indexed_count = 0
+            results.append(CatalogProcessingResult("catalog", "unavailable", "source_catalog_unreadable"))
+            return CatalogIndexReport(tuple(results), indexed_count, False)
         except _CatalogRebuildIncomplete:
             return CatalogIndexReport(tuple(results), indexed_count, False)
         except sqlite3.DatabaseError as exc:

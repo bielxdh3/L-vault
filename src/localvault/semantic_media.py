@@ -75,6 +75,10 @@ class _MediaProcessingIncomplete(Exception):
     pass
 
 
+class _MediaCatalogUnreadable(Exception):
+    pass
+
+
 def _media_kind(source: MediaSource) -> str | None:
     suffix = Path(source.path).suffix.casefold()
     if suffix in _IMAGE_EXTENSIONS:
@@ -377,23 +381,31 @@ def rebuild_media_index(
 
         def chunks():
             nonlocal indexed_for_kind
-            for source in _catalog_sources(catalog_path):
-                source_kind = _media_kind(source)
-                if source_kind not in {kind, None}:
-                    continue
-                result = process_media(source, vault_root=root, config=config, temporary_root=index_path.parent, runner=runner)
-                results.append(result)
-                if result.status in {"failed", "unavailable", "stale_source"}:
-                    raise _MediaProcessingIncomplete
-                if result.chunk is not None:
-                    indexed_for_kind += 1
-                    yield result.chunk
+            try:
+                for source in _catalog_sources(catalog_path):
+                    source_kind = _media_kind(source)
+                    if source_kind not in {kind, None}:
+                        continue
+                    result = process_media(source, vault_root=root, config=config, temporary_root=index_path.parent, runner=runner)
+                    results.append(result)
+                    if result.status in {"failed", "unavailable", "stale_source"}:
+                        raise _MediaProcessingIncomplete
+                    if result.chunk is not None:
+                        indexed_for_kind += 1
+                        yield result.chunk
+            except sqlite3.Error as exc:
+                raise _MediaCatalogUnreadable from exc
 
         for attempt in (0, 1):
             attempt_start = len(results)
             indexed_for_kind = 0
             try:
                 archive.rebuild(chunks())
+            except _MediaCatalogUnreadable:
+                del results[attempt_start:]
+                indexed_for_kind = 0
+                results.append(MediaProcessingResult("catalog", "unavailable", "source_catalog_unreadable"))
+                return MediaIndexReport(tuple(results), indexed_count, published)
             except _MediaProcessingIncomplete:
                 break
             except sqlite3.DatabaseError as exc:

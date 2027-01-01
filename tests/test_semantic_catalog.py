@@ -276,6 +276,55 @@ def test_rebuild_recovers_from_damaged_catalog_index_pages(tmp_path: Path):
     assert found.results[0].source_ref == "file:1"
 
 
+def test_catalog_damage_keeps_a_healthy_search_index(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    vault, index_dir = _catalog_root(tmp_path)
+    path = vault / "preserved.txt"
+    content = b"Preserved orchard note."
+    path.write_bytes(content)
+    catalog = tmp_path / "db" / "localvault.sqlite"
+    with db.connect(catalog) as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            (hashlib.sha256(content).hexdigest(), str(path), "document", "text/plain", len(content)),
+        )
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+    initial = rebuild_catalog_index(tmp_path, options=options)
+    assert initial.published is True
+    with db.connect(catalog) as conn:
+        conn.executemany(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            [
+                (
+                    hashlib.sha256(f"skip-{index}".encode()).hexdigest(),
+                    f"C:/synthetic/skip-{index}.eml",
+                    "document",
+                    "message/rfc822",
+                    0,
+                )
+                for index in range(2000)
+            ],
+        )
+    payload = bytearray(catalog.read_bytes())
+    assert len(payload) > 16_384
+    payload[-8192:] = b"\x00" * 8192
+    catalog.write_bytes(payload)
+
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "orchard", options=options)
+
+    assert report.published is False
+    assert report.indexed_count == 0
+    assert report.results == (
+        semantic_catalog.CatalogProcessingResult("catalog", "unavailable", "source_catalog_unreadable"),
+    )
+    assert found.index_status == "ready"
+    assert found.results[0].source_ref == "file:1"
+
+
 def test_rebuild_recovers_from_an_incompatible_catalog_schema(tmp_path: Path):
     assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
     _, index_dir = _catalog_root(tmp_path)
