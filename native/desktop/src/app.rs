@@ -4835,8 +4835,8 @@ pub(super) mod tests {
             );
         let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
 
-        // Navigation, header actions, filters and paging come first.
-        for _ in 0..100 {
+        // Navigation, header actions, filters, paging and each row's actions come first.
+        for _ in 0..200 {
             harness.key_press(egui::Key::Tab);
             // A focused timeline row requests scrolling; let egui apply that before the next Tab.
             harness.run_steps(2);
