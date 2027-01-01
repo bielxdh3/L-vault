@@ -2746,29 +2746,18 @@ fn timeline_event(
         },
     );
     let kind = format!("{} · {when}", media_name(&item.media_type));
-    let evidence = match &item.timestamp {
-        Some(time) => {
-            let confidence = match time.confidence {
-                Confidence::High => "alta",
-                Confidence::Medium => "média",
-                Confidence::Low => "baixa",
-            };
-            let precision = if time.has_time { "data e hora" } else { "data" };
-            format!(
-                "Campo da data: {} · Origem: {} · Confiança: {confidence} · Precisão: {precision}",
-                time.field, time.source
-            )
-        }
-        None => "Sem data válida".to_owned(),
-    };
-    let spoken = format!("{}. {kind}. {}. {evidence}", item.title, item.summary);
+    let mut spoken = format!("{}. {kind}", item.title);
+    if !item.summary.is_empty() {
+        spoken.push_str(". ");
+        spoken.push_str(&item.summary);
+    }
+    spoken.push('.');
     let mut open = None;
     focusable_row(ui, &item.title, &spoken, |ui| {
         ui.label(&kind);
         if !item.summary.is_empty() {
             ui.label(&item.summary);
         }
-        ui.label(&evidence);
         if let Some(detail) = item.detail
             && timeline_open_button(ui, &item.media_type, &item.title, detail, false, focus)
         {
@@ -4058,18 +4047,57 @@ pub(super) mod tests {
         }
         harness.get_by_role_and_label(
             Role::Label,
-            "synthetic-photo.jpg. Foto · 2026-01-02. . Campo da data: google_metadata_date · \
-             Origem: google_metadata · Confiança: alta · Precisão: data",
+            "synthetic-photo.jpg. Foto · 2026-01-02.",
         );
         harness.get_by_role_and_label(
             Role::Label,
-            "synthetic-undated.mp4. Vídeo · Data não identificada. . Sem data válida",
+            "synthetic-undated.mp4. Vídeo · Data não identificada.",
+        );
+        harness.get_by_role_and_label(
+            Role::Label,
+            "Mensagem sintética. E-mail · 2026-01-03T10:15:00-03:00. \
+             Remetente <remetente@example.invalid>.",
         );
         harness.get_by_role_and_label(Role::Button, "Abrir foto: synthetic-photo.jpg");
         harness.get_by_role_and_label(Role::Button, "Abrir e-mail: Mensagem sintética");
         harness.get_by_role_and_label(Role::Button, "Abrir vídeo: synthetic-undated.mp4");
         harness.get_by_label("Outras cópias arquivadas (1)");
         harness.get_by_role_and_label(Role::Label, "Itens 1-3 de 22");
+    }
+
+    #[test]
+    fn timeline_events_show_only_name_kind_and_date_in_the_screen_and_accessible_name() {
+        let harness = Harness::new_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), timeline_app());
+
+        let labels: Vec<_> = harness
+            .get_all_by_role(Role::Label)
+            .filter_map(|node| node.accesskit_node().label())
+            .collect();
+        for label in labels {
+            for technical in [
+                "Campo da data",
+                "Origem:",
+                "Confiança:",
+                "Precisão:",
+                "Sem data válida",
+                "google_metadata_date",
+                "email_date_header",
+            ] {
+                assert!(
+                    !label.contains(technical),
+                    "technical date evidence {technical:?} leaked into {label:?}"
+                );
+            }
+        }
+        assert!(
+            harness
+                .query_by_label(concat!(
+                    "Campo da data: google_metadata_date · Origem: google_metadata · ",
+                    "Confiança: alta · Precisão: data"
+                ))
+                .is_none()
+        );
+        assert!(harness.query_by_label("Sem data válida").is_none());
     }
 
     #[test]
@@ -4372,19 +4400,10 @@ pub(super) mod tests {
         );
         harness.get_by_role_and_label(Role::Heading, "Data não identificada");
         for (title, value) in original_dates {
-            harness.get_by_role_and_label(
-                Role::Label,
-                &format!(
-                    "{title}. E-mail · {value}. . Campo da data: message_date · Origem: \
-                     email_date_header · Confiança: média · Precisão: data e hora"
-                ),
-            );
+            let spoken = format!("{title}. E-mail · {value}.");
+            harness.get_by_role_and_label(Role::Label, &spoken);
         }
-        harness.get_by_role_and_label(
-            Role::Label,
-            "Unknown zone. Foto · 2026-01-03. . Campo da data: exif_date · Origem: exif · \
-             Confiança: média · Precisão: data",
-        );
+        harness.get_by_role_and_label(Role::Label, "Unknown zone. Foto · 2026-01-03.");
     }
 
     #[test]
@@ -4686,8 +4705,8 @@ pub(super) mod tests {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(900.0, 620.0))
             .build_ui_state(|ui, app: &mut DesktopApp| app.ui(ui), app);
-        let old_first = "old-00. Vídeo · Data não identificada. . Sem data válida";
-        let old_last = "old-19. Vídeo · Data não identificada. . Sem data válida";
+        let old_first = "old-00. Vídeo · Data não identificada.";
+        let old_last = "old-19. Vídeo · Data não identificada.";
         let top = harness
             .get_by_role_and_label(Role::Label, old_first)
             .rect()
@@ -4722,7 +4741,7 @@ pub(super) mod tests {
         let filtered_first = harness
             .get_by_role_and_label(
                 Role::Label,
-                "filtered-00. Vídeo · Data não identificada. . Sem data válida",
+                "filtered-00. Vídeo · Data não identificada.",
             )
             .rect()
             .top();
@@ -4733,7 +4752,7 @@ pub(super) mod tests {
 
         let filtered_last = harness.get_by_role_and_label(
             Role::Label,
-            "filtered-19. Vídeo · Data não identificada. . Sem data válida",
+            "filtered-19. Vídeo · Data não identificada.",
         );
         filtered_last.focus();
         harness.run();
@@ -4759,7 +4778,7 @@ pub(super) mod tests {
         let cleared_first = harness
             .get_by_role_and_label(
                 Role::Label,
-                "cleared-00. Vídeo · Data não identificada. . Sem data válida",
+                "cleared-00. Vídeo · Data não identificada.",
             )
             .rect()
             .top();
@@ -4770,7 +4789,7 @@ pub(super) mod tests {
         harness
             .get_by_role_and_label(
                 Role::Label,
-                "cleared-19. Vídeo · Data não identificada. . Sem data válida",
+                "cleared-19. Vídeo · Data não identificada.",
             )
             .focus();
         harness.run();
@@ -4799,7 +4818,7 @@ pub(super) mod tests {
         let vault_first = harness
             .get_by_role_and_label(
                 Role::Label,
-                "other-vault-00. Vídeo · Data não identificada. . Sem data válida",
+                "other-vault-00. Vídeo · Data não identificada.",
             )
             .rect()
             .top();
@@ -4833,7 +4852,7 @@ pub(super) mod tests {
                 },
                 app,
             );
-        let last = "synthetic-19. Vídeo · Data não identificada. . Sem data válida";
+        let last = "synthetic-19. Vídeo · Data não identificada.";
 
         // Navigation, header actions, filters, paging and each row's actions come first.
         for _ in 0..200 {
