@@ -14,6 +14,14 @@ Each image renders the production `DesktopApp::ui` with a synthetic fixture thro
 
 ![Timeline screen with filters, paging, open actions and synthetic dated and undated events](issue-99/timeline-dark-1280x800.png)
 
+## Timeline archived copy disclosure at 1280×800, dark theme
+
+![Timeline with the archived copy disclosure expanded and its open action](issue-99/timeline-copy-dark-1280x800.png)
+
+## Message opened from the timeline at 1280×800, dark theme
+
+![Synthetic message detail with the return action to the timeline](issue-99/timeline-message-dark-1280x800.png)
+
 ## Accessibility and interaction checks
 
 - The UI contract tests find the Dashboard and Saúde buttons by accessible role and name, and use Tab and Space to reach and activate Saúde.
