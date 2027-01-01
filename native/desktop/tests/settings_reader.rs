@@ -46,6 +46,7 @@ fn a_vault_without_configuration_shows_the_defaults() {
     let config = settings.config.expect("defaults");
     assert_eq!((config.host.as_str(), config.port), ("127.0.0.1", 8787));
     assert!(!config.tls_enabled && !config.allow_lan && !config.gmail_api_enabled);
+    assert!(!config.text_index_enabled);
     let tasks: Vec<_> = config.tasks.iter().map(|task| task.name.as_str()).collect();
     assert_eq!(
         tasks,
@@ -72,6 +73,7 @@ fn configured_values_replace_the_defaults() {
              gmail: {{api_enabled: true}}\n\
              source_sync:\n  google_takeout_sources:\n    - '{}'\n    - '{}'\n    \
              - '\\\\server.invalid\\share'\n    - relative\n\
+             semantic_archive: {{text_index_enabled: true}}\n\
              automation:\n  tasks:\n    daily_backup: {{enabled: false}}\n    \
              verify_weekly: {{time: '06:30'}}\n    extra: {{}}\n",
             present.display(),
@@ -85,6 +87,7 @@ fn configured_values_replace_the_defaults() {
     let config = settings.config.expect("readable configuration");
     assert_eq!((config.host.as_str(), config.port), ("0.0.0.0", 9000));
     assert!(config.tls_enabled && config.allow_lan && config.gmail_api_enabled);
+    assert!(config.text_index_enabled);
     let states: Vec<_> = config.sources.iter().map(|source| source.state).collect();
     assert_eq!(
         states,

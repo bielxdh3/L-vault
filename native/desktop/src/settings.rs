@@ -103,6 +103,7 @@ pub struct ConfigData {
     pub gmail_credentials_file: String,
     pub gmail_token_file: String,
     pub source_sync_enabled: bool,
+    pub text_index_enabled: bool,
     pub sources: Vec<Folder>,
     /// Configured sources beyond `SOURCE_LIMIT`.
     pub more_sources: usize,
@@ -133,6 +134,7 @@ pub struct SettingsDraft {
     pub gmail_credentials_file: String,
     pub gmail_token_file: String,
     pub source_sync_enabled: bool,
+    pub text_index_enabled: bool,
     pub sources: Vec<String>,
     pub more_sources: usize,
     pub tasks: Vec<TaskDraft>,
@@ -174,6 +176,7 @@ impl SettingsDraft {
                 config.gmail_token_file.clone()
             },
             source_sync_enabled: config.source_sync_enabled,
+            text_index_enabled: config.text_index_enabled,
             sources: config
                 .sources
                 .iter()
@@ -266,7 +269,13 @@ impl SettingsDraft {
             }
             json_string(&mut output, source);
         }
-        output.push_str("]},\"automation\":{\"tasks\":[");
+        output.push_str("]},\"semantic_archive\":{\"text_index_enabled\":");
+        output.push_str(if self.text_index_enabled {
+            "true"
+        } else {
+            "false"
+        });
+        output.push_str("},\"automation\":{\"tasks\":[");
         for (index, task) in self.tasks.iter().enumerate() {
             if index > 0 {
                 output.push(',');
@@ -562,6 +571,7 @@ fn parse_config(text: &str, home: Option<&Path>, root: &Path) -> Option<ConfigDa
     let viewer = value(config, "viewer")?;
     let gmail = value(config, "gmail")?;
     let source_sync = value(config, "source_sync")?;
+    let semantic_archive = value(config, "semantic_archive")?;
     // Only the sources that are shown are converted and looked up.
     let (sources, more_sources) =
         match value(value(config, "source_sync")?, "google_takeout_sources")? {
@@ -603,6 +613,7 @@ fn parse_config(text: &str, home: Option<&Path>, root: &Path) -> Option<ConfigDa
         gmail_credentials_file: shown_or(gmail, "credentials_file", &default_credentials)?,
         gmail_token_file: shown_or(gmail, "token_file", &default_token)?,
         source_sync_enabled: flag_or(source_sync, "enabled", true)?,
+        text_index_enabled: flag_or(semantic_archive, "text_index_enabled", false)?,
         more_sources,
         sources: sources
             .into_iter()
@@ -1157,8 +1168,26 @@ mod tests {
         assert!(json.contains(r#""host":"127.0.0.1""#));
         assert!(json.contains(r#""tls_certfile":"""#));
         assert!(json.contains(r#""tls_keyfile":"""#));
+        assert!(json.contains(r#""semantic_archive":{"text_index_enabled":false}"#));
         assert!(!json.contains(r#""credentials_file":"None""#));
         assert!(!json.contains(r#""token_file":"None""#));
+    }
+
+    #[test]
+    fn text_search_setting_is_loaded_for_the_configuration_editor() {
+        let root = PathBuf::from("synthetic-vault");
+        let config = parse_config(
+            "semantic_archive:\n  text_index_enabled: true\n  ocr_enabled: true\n",
+            None,
+            &root,
+        )
+        .expect("parse text indexing setting");
+
+        assert!(config.text_index_enabled);
+        let draft = SettingsDraft::from_config(&config, &root);
+        assert!(draft.text_index_enabled);
+        let json = draft.to_json().expect("serialize text indexing setting");
+        assert!(json.contains(r#""semantic_archive":{"text_index_enabled":true}"#));
     }
 
     #[test]
@@ -1202,6 +1231,7 @@ mod tests {
             gmail_credentials_file: "C:\\vault\\credentials.json".to_owned(),
             gmail_token_file: "C:\\vault\\token.json".to_owned(),
             source_sync_enabled: true,
+            text_index_enabled: false,
             sources: vec!["C:\\Takeout".to_owned()],
             more_sources: 0,
             tasks: vec![TaskDraft {
@@ -1218,6 +1248,7 @@ mod tests {
         let json = draft.to_json().expect("serialize valid settings");
         assert!(json.contains(r#""tls_certfile":"C:\\tls\\cert\".pem""#));
         assert!(json.contains(r#""google_takeout_sources":["C:\\Takeout"]"#));
+        assert!(json.contains(r#""semantic_archive":{"text_index_enabled":false}"#));
         draft.tasks[0].days_text = "Sunday, Monday".to_owned();
         let json = draft.to_json().expect("serialize multiple weekly days");
         assert!(json.contains(r#""days":["Sunday","Monday"]"#));

@@ -643,6 +643,7 @@ def semantic_search_command(
     payload = {
         "status": "results" if report.results else "no_results",
         "embedding_status": report.embedding_status,
+        "index_status": report.index_status,
         "fallback_reason": report.fallback_reason,
         "warnings": list(report.warnings),
         "results": [

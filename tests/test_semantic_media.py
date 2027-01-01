@@ -362,6 +362,138 @@ def test_rebuild_media_index_reads_catalog_and_indexes_synthetic_media(tmp_path)
     assert audio_path.read_bytes() == b"synthetic audio bytes"
 
 
+def test_rebuild_media_index_recovers_from_a_corrupt_media_archive(tmp_path):
+    semantic_media = _module()
+    from localvault.semantic_archive import SemanticArchive
+
+    root, photo_path = _source(tmp_path, "photos/sign.png", b"synthetic image bytes")
+    catalog = root / "db" / "localvault.sqlite"
+    catalog.parent.mkdir(parents=True)
+    with sqlite3.connect(catalog) as connection:
+        connection.executescript(
+            "CREATE TABLE photo_items (id INTEGER, path TEXT, media_type TEXT, mime_type TEXT, sha256 TEXT);"
+            "CREATE TABLE gmail_attachments (id INTEGER, path TEXT, mime_type TEXT, sha256 TEXT);"
+        )
+        connection.execute(
+            "INSERT INTO photo_items VALUES (1, ?, 'photo', 'image/png', ?)",
+            (str(photo_path), hashlib.sha256(photo_path.read_bytes()).hexdigest()),
+        )
+    index_dir = _private_index_dir(root)
+    index_path = index_dir / "ocr.sqlite"
+    index_path.write_bytes(b"not a sqlite index")
+    config = semantic_media.MediaProcessingConfig(
+        index_dir=index_dir,
+        ocr_enabled=True,
+        ocr_executable=_executable(tmp_path, "tesseract.exe"),
+    )
+
+    def local_runner(arguments, **kwargs):
+        kwargs["stdout"].write(b"Recovered sign")
+        return subprocess.CompletedProcess(arguments, 0)
+
+    report = semantic_media.rebuild_media_index(root, config=config, runner=local_runner)
+
+    assert report.published is True
+    assert report.indexed_count == 1
+    assert SemanticArchive(index_path).search("recovered")[0].source_ref == "photos://1"
+
+
+def test_rebuild_media_index_recovers_from_damaged_media_archive_pages(tmp_path):
+    semantic_media = _module()
+    from localvault.semantic_archive import ArchiveChunk, SemanticArchive
+
+    root, photo_path = _source(tmp_path, "photos/sign.png", b"synthetic image bytes")
+    catalog = root / "db" / "localvault.sqlite"
+    catalog.parent.mkdir(parents=True)
+    with sqlite3.connect(catalog) as connection:
+        connection.executescript(
+            "CREATE TABLE photo_items (id INTEGER, path TEXT, media_type TEXT, mime_type TEXT, sha256 TEXT);"
+            "CREATE TABLE gmail_attachments (id INTEGER, path TEXT, mime_type TEXT, sha256 TEXT);"
+        )
+        connection.execute(
+            "INSERT INTO photo_items VALUES (1, ?, 'photo', 'image/png', ?)",
+            (str(photo_path), hashlib.sha256(photo_path.read_bytes()).hexdigest()),
+        )
+    index_dir = _private_index_dir(root)
+    index_path = index_dir / "ocr.sqlite"
+    archive = SemanticArchive(index_path)
+    archive.rebuild(
+        ArchiveChunk(f"photos://seed-{index}", "ocr", "synthetic damaged page text " * 20)
+        for index in range(2000)
+    )
+    payload = bytearray(index_path.read_bytes())
+    assert len(payload) > 16_384
+    payload[-8192:] = b"\x00" * 8192
+    index_path.write_bytes(payload)
+    config = semantic_media.MediaProcessingConfig(
+        index_dir=index_dir,
+        ocr_enabled=True,
+        ocr_executable=_executable(tmp_path, "tesseract.exe"),
+    )
+
+    def local_runner(arguments, **kwargs):
+        kwargs["stdout"].write(b"Recovered sign")
+        return subprocess.CompletedProcess(arguments, 0)
+
+    report = semantic_media.rebuild_media_index(root, config=config, runner=local_runner)
+
+    assert report.published is True
+    assert report.indexed_count == 1
+    assert SemanticArchive(index_path).search("recovered")[0].source_ref == "photos://1"
+
+
+def test_media_catalog_damage_keeps_a_healthy_search_index(tmp_path):
+    semantic_media = _module()
+    from localvault.semantic_archive import SemanticArchive
+    from localvault.semantic_catalog import search_semantic_indexes
+
+    root, photo_path = _source(tmp_path, "photos/sign.png", b"synthetic image bytes")
+    catalog = root / "db" / "localvault.sqlite"
+    catalog.parent.mkdir(parents=True)
+    with sqlite3.connect(catalog) as connection:
+        connection.executescript(
+            "CREATE TABLE photo_items (id INTEGER, path TEXT, media_type TEXT, mime_type TEXT, sha256 TEXT);"
+            "CREATE TABLE gmail_attachments (id INTEGER, path TEXT, mime_type TEXT, sha256 TEXT);"
+        )
+        connection.execute(
+            "INSERT INTO photo_items VALUES (1, ?, 'photo', 'image/png', ?)",
+            (str(photo_path), hashlib.sha256(photo_path.read_bytes()).hexdigest()),
+        )
+    index_dir = _private_index_dir(root)
+    config = semantic_media.MediaProcessingConfig(
+        index_dir=index_dir,
+        ocr_enabled=True,
+        ocr_executable=_executable(tmp_path, "tesseract.exe"),
+    )
+
+    def local_runner(arguments, **kwargs):
+        kwargs["stdout"].write(b"Preserved sign")
+        return subprocess.CompletedProcess(arguments, 0)
+
+    initial = semantic_media.rebuild_media_index(root, config=config, runner=local_runner)
+    assert initial.published is True
+    payload = bytearray(catalog.read_bytes())
+    assert len(payload) > 4096
+    payload[-4096:] = b"\x00" * 4096
+    catalog.write_bytes(payload)
+
+    report = semantic_media.rebuild_media_index(root, config=config, runner=local_runner)
+    found = search_semantic_indexes(
+        root,
+        "preserved",
+        options=default_config(root)["semantic_archive"] | {"ocr_enabled": True, "index_dir": str(index_dir)},
+    )
+
+    assert report.published is False
+    assert report.indexed_count == 0
+    assert report.results == (
+        semantic_media.MediaProcessingResult("catalog", "unavailable", "source_catalog_unreadable"),
+    )
+    assert found.index_status == "ready"
+    assert found.results[0].source_ref == "photos://1"
+    assert SemanticArchive(index_dir / "ocr.sqlite").search("preserved")[0].source_ref == "photos://1"
+
+
 def test_default_media_rebuild_does_not_create_or_clear_the_index(tmp_path):
     semantic_media = _module()
     from localvault.semantic_archive import ArchiveChunk, SemanticArchive

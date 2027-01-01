@@ -114,6 +114,47 @@ def test_desktop_settings_update_only_changes_supported_values(tmp_path: Path):
     assert saved["automation"]["tasks"]["weekly_takeout"]["command"] == "auto-takeout"
 
 
+def test_desktop_settings_can_enable_text_indexing_and_keep_other_semantic_fields(tmp_path: Path):
+    root = tmp_path / "vault"
+    config_dir = root / "config"
+    config_dir.mkdir(parents=True)
+    config_path = config_dir / "config.yaml"
+    config_path.write_text(
+        "semantic_archive:\n"
+        "  index_dir: custom-index\n"
+        "  text_index_enabled: false\n"
+        "  ocr_enabled: true\n",
+        encoding="utf-8",
+    )
+    payload = {
+        "viewer": {
+            "host": "127.0.0.1",
+            "port": 8787,
+            "tls_enabled": False,
+            "allow_lan": False,
+            "tls_certfile": "",
+            "tls_keyfile": "",
+        },
+        "gmail": {"api_enabled": False, "credentials_file": "", "token_file": ""},
+        "source_sync": {"enabled": True, "google_takeout_sources": []},
+        "automation": {"tasks": []},
+        "semantic_archive": {"text_index_enabled": True},
+    }
+
+    result = runner.invoke(
+        app,
+        ["settings-write", "--root", str(root)],
+        input=json.dumps(payload),
+    )
+
+    assert result.exit_code == 0, result.output
+    saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert saved["semantic_archive"]["text_index_enabled"] is True
+    assert saved["semantic_archive"]["index_dir"] == "custom-index"
+    assert saved["semantic_archive"]["ocr_enabled"] is True
+    assert load_config(root)["semantic_archive"]["text_index_enabled"] is True
+
+
 def test_desktop_settings_reject_invalid_or_secret_fields_without_writing(tmp_path: Path):
     root = tmp_path / "vault"
     config_dir = root / "config"

@@ -10,6 +10,7 @@ pub mod photos;
 pub mod protection;
 pub mod resilience;
 pub mod runner;
+mod semantic;
 pub mod settings;
 pub mod timeline;
 pub mod transfer;

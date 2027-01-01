@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 
 import pytest
@@ -167,6 +168,7 @@ def test_local_vectors_find_related_catalog_text_and_report_search_signals(tmp_p
     found = search_semantic_indexes(tmp_path, "cat", options=options, top_k=3)
 
     assert indexed.published is True
+    assert found.index_status == "ready"
     assert found.embedding_status == "embedded"
     assert found.results[0].source_ref == "file:1"
     assert found.results[0].lexical_score is None
@@ -178,6 +180,171 @@ def test_local_vectors_find_related_catalog_text_and_report_search_signals(tmp_p
         "A sailboat crosses a quiet ocean.",
         "cat",
     ]
+
+
+def test_search_reports_when_the_index_is_disabled_or_not_yet_prepared(tmp_path: Path):
+    assert search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    disabled = default_config(tmp_path)["semantic_archive"]
+    missing = disabled | {"text_index_enabled": True}
+
+    disabled_report = search_semantic_indexes(tmp_path, "gato", options=disabled)
+    missing_report = search_semantic_indexes(tmp_path, "gato", options=missing)
+
+    assert disabled_report.results == ()
+    assert disabled_report.index_status == "disabled"
+    assert missing_report.results == ()
+    assert missing_report.index_status == "missing"
+
+
+def test_search_reports_an_unreadable_index_instead_of_no_results(tmp_path: Path):
+    assert search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    index_dir = tmp_path / "index" / "semantic"
+    index_dir.mkdir(parents=True)
+    _make_private_directory(index_dir)
+    (index_dir / "text.sqlite").write_bytes(b"not a sqlite index")
+    options = default_config(tmp_path)["semantic_archive"] | {"text_index_enabled": True}
+
+    report = search_semantic_indexes(tmp_path, "gato", options=options)
+
+    assert report.results == ()
+    assert report.index_status == "unavailable"
+    assert "semantic_index_unavailable" in report.warnings
+
+
+def test_rebuild_recovers_from_a_corrupt_catalog_index(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    vault, index_dir = _catalog_root(tmp_path)
+    path = vault / "recovered.txt"
+    content = b"Recovered orchard note."
+    path.write_bytes(content)
+    with db.connect(tmp_path / "db" / "localvault.sqlite") as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            (hashlib.sha256(content).hexdigest(), str(path), "document", "text/plain", len(content)),
+        )
+    (index_dir / "text.sqlite").write_bytes(b"not a sqlite index")
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "orchard", options=options)
+
+    assert report.published is True
+    assert report.indexed_count == 1
+    assert found.index_status == "ready"
+    assert found.results[0].source_ref == "file:1"
+
+
+def test_rebuild_recovers_from_damaged_catalog_index_pages(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    from localvault.semantic_archive import ArchiveChunk
+
+    vault, index_dir = _catalog_root(tmp_path)
+    index_path = index_dir / "text.sqlite"
+    archive = SemanticArchive(index_path)
+    archive.rebuild(
+        ArchiveChunk(f"file:seed-{index}", "chunk", "synthetic damaged page text " * 20)
+        for index in range(2000)
+    )
+    payload = bytearray(index_path.read_bytes())
+    assert len(payload) > 16_384
+    payload[-8192:] = b"\x00" * 8192
+    index_path.write_bytes(payload)
+    path = vault / "recovered.txt"
+    content = b"Recovered orchard note."
+    path.write_bytes(content)
+    with db.connect(tmp_path / "db" / "localvault.sqlite") as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            (hashlib.sha256(content).hexdigest(), str(path), "document", "text/plain", len(content)),
+        )
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+
+    broken = search_semantic_indexes(tmp_path, "orchard", options=options)
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "orchard", options=options)
+
+    assert broken.index_status == "unavailable"
+    assert report.published is True
+    assert report.indexed_count == 1
+    assert found.index_status == "ready"
+    assert found.results[0].source_ref == "file:1"
+
+
+def test_catalog_damage_keeps_a_healthy_search_index(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    vault, index_dir = _catalog_root(tmp_path)
+    path = vault / "preserved.txt"
+    content = b"Preserved orchard note."
+    path.write_bytes(content)
+    catalog = tmp_path / "db" / "localvault.sqlite"
+    with db.connect(catalog) as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            (hashlib.sha256(content).hexdigest(), str(path), "document", "text/plain", len(content)),
+        )
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+    initial = rebuild_catalog_index(tmp_path, options=options)
+    assert initial.published is True
+    with db.connect(catalog) as conn:
+        conn.executemany(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            [
+                (
+                    hashlib.sha256(f"skip-{index}".encode()).hexdigest(),
+                    f"C:/synthetic/skip-{index}.eml",
+                    "document",
+                    "message/rfc822",
+                    0,
+                )
+                for index in range(2000)
+            ],
+        )
+    payload = bytearray(catalog.read_bytes())
+    assert len(payload) > 16_384
+    payload[-8192:] = b"\x00" * 8192
+    catalog.write_bytes(payload)
+
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "orchard", options=options)
+
+    assert report.published is False
+    assert report.indexed_count == 0
+    assert report.results == (
+        semantic_catalog.CatalogProcessingResult("catalog", "unavailable", "source_catalog_unreadable"),
+    )
+    assert found.index_status == "ready"
+    assert found.results[0].source_ref == "file:1"
+
+
+def test_rebuild_recovers_from_an_incompatible_catalog_schema(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    _, index_dir = _catalog_root(tmp_path)
+    index_path = index_dir / "text.sqlite"
+    connection = sqlite3.connect(index_path)
+    try:
+        connection.execute("PRAGMA application_id = 1")
+        connection.commit()
+    finally:
+        connection.close()
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "gato", options=options)
+
+    assert report.published is True
+    assert found.index_status == "ready"
 
 
 def test_search_uses_lexical_fallback_when_local_adapter_changes(tmp_path: Path, monkeypatch):

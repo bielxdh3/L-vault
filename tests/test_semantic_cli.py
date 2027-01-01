@@ -40,6 +40,7 @@ def test_semantic_search_cli_emits_provenance_and_retrieval_signals(monkeypatch,
         "top_k": 2,
     }
     assert payload["embedding_status"] == "embedded"
+    assert payload["index_status"] == "ready"
     assert payload["results"][0] == {
         "source_ref": "file:17",
         "chunk_id": "chunk-000002",
@@ -50,3 +51,52 @@ def test_semantic_search_cli_emits_provenance_and_retrieval_signals(monkeypatch,
         "text": "A domestic feline rests near the window.",
         "metadata": {"filename": "notes.txt", "source_sha256": "synthetic-hash"},
     }
+
+
+def test_semantic_search_cli_distinguishes_a_disabled_index_from_no_matches(tmp_path):
+    result = CliRunner().invoke(cli.app, ["semantic-search", "feline", "--root", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "no_results"
+    assert payload["index_status"] == "disabled"
+    assert payload["results"] == []
+
+
+def test_semantic_search_cli_reports_an_unreadable_index(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        cli,
+        "search_semantic_indexes",
+        lambda *_args, **_kwargs: SemanticSearchReport(
+            (),
+            "disabled",
+            "",
+            ("semantic_index_unavailable",),
+            index_status="unavailable",
+        ),
+    )
+    monkeypatch.setattr(cli, "load_config", lambda _root: {"semantic_archive": {"text_index_enabled": True}})
+
+    result = CliRunner().invoke(cli.app, ["semantic-search", "feline", "--root", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "no_results"
+    assert payload["index_status"] == "unavailable"
+    assert payload["results"] == []
+
+
+def test_semantic_search_cli_reports_a_missing_index_when_indexing_is_enabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        cli,
+        "load_config",
+        lambda _root: {"semantic_archive": {"text_index_enabled": True}},
+    )
+
+    result = CliRunner().invoke(cli.app, ["semantic-search", "feline", "--root", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["status"] == "no_results"
+    assert payload["index_status"] == "missing"
+    assert payload["results"] == []

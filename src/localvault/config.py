@@ -178,18 +178,18 @@ def load_config(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
 
 def write_desktop_settings(root: Path, payload: Any) -> None:
     """Update the desktop's allowlisted settings without replacing unrelated configuration."""
-    if type(payload) is not dict or set(payload) != {
-        "viewer",
-        "gmail",
-        "source_sync",
-        "automation",
-    }:
+    if (
+        type(payload) is not dict
+        or not {"viewer", "gmail", "source_sync", "automation"} <= set(payload)
+        or set(payload) - {"viewer", "gmail", "source_sync", "automation", "semantic_archive"}
+    ):
         raise ValueError("Invalid desktop settings.")
 
     viewer = payload["viewer"]
     gmail = payload["gmail"]
     source_sync = payload["source_sync"]
     automation = payload["automation"]
+    semantic_archive = payload.get("semantic_archive")
     if type(viewer) is not dict or set(viewer) != {
         "host",
         "port",
@@ -208,6 +208,12 @@ def write_desktop_settings(root: Path, payload: Any) -> None:
     if type(source_sync) is not dict or set(source_sync) != {"enabled", "google_takeout_sources"}:
         raise ValueError("Invalid desktop settings.")
     if type(automation) is not dict or set(automation) != {"tasks"}:
+        raise ValueError("Invalid desktop settings.")
+    if semantic_archive is not None and (
+        type(semantic_archive) is not dict
+        or set(semantic_archive) != {"text_index_enabled"}
+        or type(semantic_archive["text_index_enabled"]) is not bool
+    ):
         raise ValueError("Invalid desktop settings.")
 
     def text(value: Any, name: str, *, allow_empty: bool = False) -> str:
@@ -312,7 +318,10 @@ def write_desktop_settings(root: Path, payload: Any) -> None:
             raise ValueError("Existing configuration cannot be edited safely.")
     else:
         config = {}
-    for section in ("viewer", "gmail", "source_sync", "automation"):
+    editable_sections = ["viewer", "gmail", "source_sync", "automation"]
+    if semantic_archive is not None:
+        editable_sections.append("semantic_archive")
+    for section in editable_sections:
         if section not in config:
             config[section] = {}
         elif type(config[section]) is not dict:
@@ -342,6 +351,8 @@ def write_desktop_settings(root: Path, payload: Any) -> None:
     config["source_sync"]["google_takeout_sources"] = (
         sources + configured_sources[20:] if len(configured_sources) > 20 else sources
     )
+    if semantic_archive is not None:
+        config["semantic_archive"]["text_index_enabled"] = semantic_archive["text_index_enabled"]
     if "tasks" not in config["automation"]:
         config["automation"]["tasks"] = deepcopy(DEFAULT_CONFIG["automation"]["tasks"])
     configured_tasks = config["automation"].get("tasks")

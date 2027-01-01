@@ -244,7 +244,17 @@ jobs:
             done
           done
           for size in 1280x800 900x620; do
-            for render in photos-dark photo-item-light; do
+            for render in photos-dark photo-item-light semantic-search-dark semantic-search-light; do
+              test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
+            done
+            for shade in dark light; do
+              for state in empty error disabled missing unavailable; do
+                test -f "$RUNNER_TEMP/screens/semantic-search-$state-$shade-$size.png" || { echo "Missing render: semantic search $state $shade $size" >&2; exit 1; }
+              done
+            done
+          done
+          for size in 1280x800 900x620; do
+            for render in create-vault-confirm-dark create-vault-confirm-light create-vault-error-dark create-vault-error-light; do
               test -f "$RUNNER_TEMP/screens/$render-$size.png" || { echo "Missing render: $render $size" >&2; exit 1; }
             done
           done

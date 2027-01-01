@@ -199,6 +199,22 @@ pub(crate) fn run_capture(
     command.args(options).output()
 }
 
+/// Prepares a vault folder: creates its directories, configuration and empty index when missing,
+/// while `init` keeps any configuration already present.
+pub(crate) fn init_vault(program: &Path, root: &Path) -> io::Result<()> {
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "a pasta escolhida para o cofre não existe",
+        ));
+    }
+    let output = plain_command(program, root, "init").output()?;
+    if !output.status.success() || !is_inside(root, "db/localvault.sqlite") {
+        return Err(io::Error::other("a criação do cofre não terminou"));
+    }
+    Ok(())
+}
+
 /// Sends a short private request through standard input and captures only the command response.
 pub(crate) fn run_capture_stdin(
     program: &Path,

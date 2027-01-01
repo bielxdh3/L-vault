@@ -10,6 +10,25 @@ from localvault.cli import app
 runner = CliRunner()
 
 
+def test_init_prepares_vault_and_preserves_existing_config(tmp_path: Path):
+    root = tmp_path / "vault"
+    root.mkdir()
+
+    first = runner.invoke(app, ["init", "--root", str(root)])
+
+    assert first.exit_code == 0
+    config_path = root / "config" / "config.yaml"
+    assert config_path.exists()
+    assert (root / "db" / "localvault.sqlite").exists()
+    config_path.write_text(config_path.read_text(encoding="utf-8") + "\ncustom_marker: preserved\n", encoding="utf-8")
+    before_config = config_path.read_text(encoding="utf-8")
+
+    second = runner.invoke(app, ["init", "--root", str(root)])
+
+    assert second.exit_code == 0
+    assert config_path.read_text(encoding="utf-8") == before_config
+
+
 def test_setup_fresh_root_uses_safe_defaults_and_password_stdin(tmp_path: Path):
     root = tmp_path / "vault"
 

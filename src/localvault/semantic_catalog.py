@@ -13,7 +13,13 @@ import sqlite3
 import stat
 from typing import Iterator
 
-from .semantic_archive import ArchiveChunk, SearchResult, SemanticArchive
+from .semantic_archive import (
+    ArchiveChunk,
+    SearchResult,
+    SemanticArchive,
+    discard_corrupt_archive,
+    is_corrupt_archive_error,
+)
 from .semantic_embeddings import LocalEmbeddingConfig, embed_text
 from .semantic_media import semantic_index_path
 
@@ -48,6 +54,10 @@ class SemanticSearchReport:
     embedding_status: str
     fallback_reason: str = ""
     warnings: tuple[str, ...] = ()
+    # "ready" when an index file exists and could be searched; "unavailable"
+    # when index files exist but none could be read; otherwise "missing" when a
+    # content processor is enabled, or "disabled" when nothing is configured.
+    index_status: str = "ready"
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +291,10 @@ class _CatalogRebuildIncomplete(Exception):
     pass
 
 
+class _CatalogSourceUnreadable(Exception):
+    pass
+
+
 def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogIndexReport:
     """Rebuild the explicit text/Gmail cache without writing source catalogs."""
     if options.get("text_index_enabled") is not True:
@@ -290,8 +304,19 @@ def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogI
         return CatalogIndexReport((CatalogProcessingResult("catalog", "unavailable", "source_catalog_missing"),), 0, False)
     try:
         index_path = semantic_index_path(options.get("index_dir"), root, "text")
-        archive = SemanticArchive(index_path)
     except (OSError, ValueError, TypeError):
+        return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
+    try:
+        archive = SemanticArchive(index_path)
+    except (sqlite3.Error, ValueError) as exc:
+        if not is_corrupt_archive_error(exc):
+            return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
+        try:
+            discard_corrupt_archive(index_path)
+            archive = SemanticArchive(index_path)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
+    except (OSError, TypeError):
         return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
 
     results: list[CatalogProcessingResult] = []
@@ -299,27 +324,49 @@ def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogI
 
     def chunks() -> Iterator[ArchiveChunk]:
         nonlocal indexed_count
-        for source in _catalog_texts(catalog_path, root, results):
+        try:
+            for source in _catalog_texts(catalog_path, root, results):
+                if any(item.status in {"failed", "unavailable", "stale_source"} for item in results):
+                    raise _CatalogRebuildIncomplete
+                try:
+                    for chunk in _chunks(source, options, index_path.parent):
+                        indexed_count += 1
+                        yield chunk
+                except _CatalogEmbeddingError as exc:
+                    results.append(CatalogProcessingResult(exc.source_ref, exc.status, exc.reason))
+                    raise _CatalogRebuildIncomplete from exc
             if any(item.status in {"failed", "unavailable", "stale_source"} for item in results):
                 raise _CatalogRebuildIncomplete
-            try:
-                for chunk in _chunks(source, options, index_path.parent):
-                    indexed_count += 1
-                    yield chunk
-            except _CatalogEmbeddingError as exc:
-                results.append(CatalogProcessingResult(exc.source_ref, exc.status, exc.reason))
-                raise _CatalogRebuildIncomplete from exc
-        if any(item.status in {"failed", "unavailable", "stale_source"} for item in results):
-            raise _CatalogRebuildIncomplete
+        except sqlite3.Error as exc:
+            raise _CatalogSourceUnreadable from exc
 
-    try:
-        archive.rebuild(chunks())
-    except _CatalogRebuildIncomplete:
-        return CatalogIndexReport(tuple(results), indexed_count, False)
-    except (OSError, ValueError, sqlite3.Error):
-        results.append(CatalogProcessingResult("text_index", "failed", "index_rebuild_failed"))
-        return CatalogIndexReport(tuple(results), indexed_count, False)
-    return CatalogIndexReport(tuple(results), indexed_count, True)
+    for attempt in (0, 1):
+        try:
+            archive.rebuild(chunks())
+            return CatalogIndexReport(tuple(results), indexed_count, True)
+        except _CatalogSourceUnreadable:
+            results.clear()
+            indexed_count = 0
+            results.append(CatalogProcessingResult("catalog", "unavailable", "source_catalog_unreadable"))
+            return CatalogIndexReport(tuple(results), indexed_count, False)
+        except _CatalogRebuildIncomplete:
+            return CatalogIndexReport(tuple(results), indexed_count, False)
+        except sqlite3.DatabaseError as exc:
+            if isinstance(exc, sqlite3.OperationalError) or attempt:
+                results.append(CatalogProcessingResult("text_index", "failed", "index_rebuild_failed"))
+                return CatalogIndexReport(tuple(results), indexed_count, False)
+            results.clear()
+            indexed_count = 0
+            try:
+                discard_corrupt_archive(index_path)
+                archive = SemanticArchive(index_path)
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                results.append(CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"))
+                return CatalogIndexReport(tuple(results), indexed_count, False)
+        except (OSError, ValueError, sqlite3.Error):
+            results.append(CatalogProcessingResult("text_index", "failed", "index_rebuild_failed"))
+            return CatalogIndexReport(tuple(results), indexed_count, False)
+    return CatalogIndexReport(tuple(results), indexed_count, False)
 
 
 def _search_key(item: SearchResult) -> tuple[float, str, str, str, str]:
@@ -349,7 +396,15 @@ def search_semantic_indexes(
             paths.append(path)
     if not paths:
         status = "unavailable" if options.get("semantic_enabled") is True else "disabled"
-        return SemanticSearchReport((), status, "semantic_index_missing" if status == "unavailable" else "")
+        enabled = any(
+            options.get(kind) is True for kind in ("text_index_enabled", "ocr_enabled", "transcription_enabled")
+        )
+        return SemanticSearchReport(
+            (),
+            status,
+            "semantic_index_missing" if status == "unavailable" else "",
+            index_status="missing" if enabled else "disabled",
+        )
 
     embedding_status = "disabled"
     fallback_reason = ""
@@ -373,6 +428,7 @@ def search_semantic_indexes(
             fallback_reason = embedded.reason
 
     results: list[SearchResult] = []
+    readable_indexes = 0
     for path in paths:
         try:
             archive = SemanticArchive(path)
@@ -389,7 +445,14 @@ def search_semantic_indexes(
                     raise
                 results.extend(archive.search(query, top_k=top_k))
                 warnings.append("semantic_vector_unavailable")
+            readable_indexes += 1
         except (OSError, ValueError, sqlite3.Error):
             warnings.append("semantic_index_unavailable")
     results.sort(key=_search_key)
-    return SemanticSearchReport(tuple(results[:top_k]), embedding_status, fallback_reason, tuple(sorted(set(warnings))))
+    return SemanticSearchReport(
+        tuple(results[:top_k]),
+        embedding_status,
+        fallback_reason,
+        tuple(sorted(set(warnings))),
+        "ready" if readable_indexes else "unavailable",
+    )
