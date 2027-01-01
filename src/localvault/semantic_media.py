@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from typing import Callable, Iterator
 
-from .semantic_archive import ArchiveChunk, SemanticArchive
+from .semantic_archive import ArchiveChunk, SemanticArchive, discard_corrupt_archive
 from .semantic_embeddings import LocalEmbeddingConfig, embed_text
 
 
@@ -350,8 +350,19 @@ def rebuild_media_index(
             continue
         try:
             index_path = _index_path(config, root, kind)
+        except (OSError, ValueError, TypeError):
+            results.append(MediaProcessingResult(f"{kind}_index", "unavailable", "private_index_storage_unavailable"))
+            continue
+        try:
             archive = SemanticArchive(index_path)
-        except (OSError, ValueError):
+        except (sqlite3.Error, ValueError):
+            try:
+                discard_corrupt_archive(index_path)
+                archive = SemanticArchive(index_path)
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                results.append(MediaProcessingResult(f"{kind}_index", "unavailable", "private_index_storage_unavailable"))
+                continue
+        except (OSError, TypeError):
             results.append(MediaProcessingResult(f"{kind}_index", "unavailable", "private_index_storage_unavailable"))
             continue
         indexed_for_kind = 0

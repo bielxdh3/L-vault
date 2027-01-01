@@ -13,7 +13,7 @@ import sqlite3
 import stat
 from typing import Iterator
 
-from .semantic_archive import ArchiveChunk, SearchResult, SemanticArchive
+from .semantic_archive import ArchiveChunk, SearchResult, SemanticArchive, discard_corrupt_archive
 from .semantic_embeddings import LocalEmbeddingConfig, embed_text
 from .semantic_media import semantic_index_path
 
@@ -294,8 +294,17 @@ def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogI
         return CatalogIndexReport((CatalogProcessingResult("catalog", "unavailable", "source_catalog_missing"),), 0, False)
     try:
         index_path = semantic_index_path(options.get("index_dir"), root, "text")
-        archive = SemanticArchive(index_path)
     except (OSError, ValueError, TypeError):
+        return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
+    try:
+        archive = SemanticArchive(index_path)
+    except (sqlite3.Error, ValueError):
+        try:
+            discard_corrupt_archive(index_path)
+            archive = SemanticArchive(index_path)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
+    except (OSError, TypeError):
         return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
 
     results: list[CatalogProcessingResult] = []

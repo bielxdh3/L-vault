@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 
 import pytest
@@ -208,6 +209,51 @@ def test_search_reports_an_unreadable_index_instead_of_no_results(tmp_path: Path
     assert report.results == ()
     assert report.index_status == "unavailable"
     assert "semantic_index_unavailable" in report.warnings
+
+
+def test_rebuild_recovers_from_a_corrupt_catalog_index(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    vault, index_dir = _catalog_root(tmp_path)
+    path = vault / "recovered.txt"
+    content = b"Recovered orchard note."
+    path.write_bytes(content)
+    with db.connect(tmp_path / "db" / "localvault.sqlite") as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            (hashlib.sha256(content).hexdigest(), str(path), "document", "text/plain", len(content)),
+        )
+    (index_dir / "text.sqlite").write_bytes(b"not a sqlite index")
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "orchard", options=options)
+
+    assert report.published is True
+    assert report.indexed_count == 1
+    assert found.index_status == "ready"
+    assert found.results[0].source_ref == "file:1"
+
+
+def test_rebuild_recovers_from_an_incompatible_catalog_schema(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    _, index_dir = _catalog_root(tmp_path)
+    index_path = index_dir / "text.sqlite"
+    with sqlite3.connect(index_path) as connection:
+        connection.execute("PRAGMA application_id = 1")
+        connection.commit()
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "gato", options=options)
+
+    assert report.published is True
+    assert found.index_status == "ready"
 
 
 def test_search_uses_lexical_fallback_when_local_adapter_changes(tmp_path: Path, monkeypatch):
