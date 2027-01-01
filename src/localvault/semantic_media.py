@@ -13,7 +13,12 @@ import subprocess
 import tempfile
 from typing import Callable, Iterator
 
-from .semantic_archive import ArchiveChunk, SemanticArchive, discard_corrupt_archive
+from .semantic_archive import (
+    ArchiveChunk,
+    SemanticArchive,
+    discard_corrupt_archive,
+    is_corrupt_archive_error,
+)
 from .semantic_embeddings import LocalEmbeddingConfig, embed_text
 
 
@@ -355,7 +360,10 @@ def rebuild_media_index(
             continue
         try:
             archive = SemanticArchive(index_path)
-        except (sqlite3.Error, ValueError):
+        except (sqlite3.Error, ValueError) as exc:
+            if not is_corrupt_archive_error(exc):
+                results.append(MediaProcessingResult(f"{kind}_index", "unavailable", "private_index_storage_unavailable"))
+                continue
             try:
                 discard_corrupt_archive(index_path)
                 archive = SemanticArchive(index_path)
@@ -381,13 +389,30 @@ def rebuild_media_index(
                     indexed_for_kind += 1
                     yield result.chunk
 
-        try:
-            archive.rebuild(chunks())
-        except _MediaProcessingIncomplete:
-            continue
-        except (OSError, ValueError, sqlite3.Error):
-            results.append(MediaProcessingResult(f"{kind}_index", "failed", "index_rebuild_failed"))
-            continue
-        published = True
-        indexed_count += indexed_for_kind
+        for attempt in (0, 1):
+            attempt_start = len(results)
+            indexed_for_kind = 0
+            try:
+                archive.rebuild(chunks())
+            except _MediaProcessingIncomplete:
+                break
+            except sqlite3.DatabaseError as exc:
+                if isinstance(exc, sqlite3.OperationalError) or attempt:
+                    results.append(MediaProcessingResult(f"{kind}_index", "failed", "index_rebuild_failed"))
+                    break
+                del results[attempt_start:]
+                indexed_for_kind = 0
+                try:
+                    discard_corrupt_archive(index_path)
+                    archive = SemanticArchive(index_path)
+                except (OSError, ValueError, TypeError, sqlite3.Error):
+                    results.append(MediaProcessingResult(f"{kind}_index", "unavailable", "private_index_storage_unavailable"))
+                    break
+            except (OSError, ValueError, sqlite3.Error):
+                results.append(MediaProcessingResult(f"{kind}_index", "failed", "index_rebuild_failed"))
+                break
+            else:
+                published = True
+                indexed_count += indexed_for_kind
+                break
     return MediaIndexReport(tuple(results), indexed_count, published)

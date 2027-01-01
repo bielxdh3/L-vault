@@ -237,6 +237,45 @@ def test_rebuild_recovers_from_a_corrupt_catalog_index(tmp_path: Path):
     assert found.results[0].source_ref == "file:1"
 
 
+def test_rebuild_recovers_from_damaged_catalog_index_pages(tmp_path: Path):
+    assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
+    from localvault.semantic_archive import ArchiveChunk
+
+    vault, index_dir = _catalog_root(tmp_path)
+    index_path = index_dir / "text.sqlite"
+    archive = SemanticArchive(index_path)
+    archive.rebuild(
+        ArchiveChunk(f"file:seed-{index}", "chunk", "synthetic damaged page text " * 20)
+        for index in range(2000)
+    )
+    payload = bytearray(index_path.read_bytes())
+    assert len(payload) > 16_384
+    payload[-8192:] = b"\x00" * 8192
+    index_path.write_bytes(payload)
+    path = vault / "recovered.txt"
+    content = b"Recovered orchard note."
+    path.write_bytes(content)
+    with db.connect(tmp_path / "db" / "localvault.sqlite") as conn:
+        conn.execute(
+            "INSERT INTO files (sha256,path,media_type,mime_type,size) VALUES (?,?,?,?,?)",
+            (hashlib.sha256(content).hexdigest(), str(path), "document", "text/plain", len(content)),
+        )
+    options = default_config(tmp_path)["semantic_archive"] | {
+        "text_index_enabled": True,
+        "index_dir": str(index_dir),
+    }
+
+    broken = search_semantic_indexes(tmp_path, "orchard", options=options)
+    report = rebuild_catalog_index(tmp_path, options=options)
+    found = search_semantic_indexes(tmp_path, "orchard", options=options)
+
+    assert broken.index_status == "unavailable"
+    assert report.published is True
+    assert report.indexed_count == 1
+    assert found.index_status == "ready"
+    assert found.results[0].source_ref == "file:1"
+
+
 def test_rebuild_recovers_from_an_incompatible_catalog_schema(tmp_path: Path):
     assert rebuild_catalog_index is not None and search_semantic_indexes is not None, "semantic catalog search is not implemented"
     _, index_dir = _catalog_root(tmp_path)

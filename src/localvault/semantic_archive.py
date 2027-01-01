@@ -435,6 +435,14 @@ def _verify_private_storage(index_path: Path, *, create: bool = False) -> None:
         raise PermissionError("semantic index private storage is unsupported on this platform")
 
 
+def is_corrupt_archive_error(error: BaseException) -> bool:
+    """Whether an archive failure means a corrupt or incompatible derived index."""
+    return isinstance(error, ValueError) or (
+        isinstance(error, sqlite3.DatabaseError)
+        and not isinstance(error, sqlite3.OperationalError)
+    )
+
+
 def discard_corrupt_archive(index_path: str | os.PathLike[str]) -> None:
     """Remove a verified private derived archive and its SQLite sidecars."""
     path = Path(index_path)

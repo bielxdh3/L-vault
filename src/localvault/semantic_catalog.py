@@ -13,7 +13,13 @@ import sqlite3
 import stat
 from typing import Iterator
 
-from .semantic_archive import ArchiveChunk, SearchResult, SemanticArchive, discard_corrupt_archive
+from .semantic_archive import (
+    ArchiveChunk,
+    SearchResult,
+    SemanticArchive,
+    discard_corrupt_archive,
+    is_corrupt_archive_error,
+)
 from .semantic_embeddings import LocalEmbeddingConfig, embed_text
 from .semantic_media import semantic_index_path
 
@@ -298,7 +304,9 @@ def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogI
         return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
     try:
         archive = SemanticArchive(index_path)
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.Error, ValueError) as exc:
+        if not is_corrupt_archive_error(exc):
+            return CatalogIndexReport((CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"),), 0, False)
         try:
             discard_corrupt_archive(index_path)
             archive = SemanticArchive(index_path)
@@ -325,14 +333,28 @@ def rebuild_catalog_index(root: Path, *, options: dict[str, object]) -> CatalogI
         if any(item.status in {"failed", "unavailable", "stale_source"} for item in results):
             raise _CatalogRebuildIncomplete
 
-    try:
-        archive.rebuild(chunks())
-    except _CatalogRebuildIncomplete:
-        return CatalogIndexReport(tuple(results), indexed_count, False)
-    except (OSError, ValueError, sqlite3.Error):
-        results.append(CatalogProcessingResult("text_index", "failed", "index_rebuild_failed"))
-        return CatalogIndexReport(tuple(results), indexed_count, False)
-    return CatalogIndexReport(tuple(results), indexed_count, True)
+    for attempt in (0, 1):
+        try:
+            archive.rebuild(chunks())
+            return CatalogIndexReport(tuple(results), indexed_count, True)
+        except _CatalogRebuildIncomplete:
+            return CatalogIndexReport(tuple(results), indexed_count, False)
+        except sqlite3.DatabaseError as exc:
+            if isinstance(exc, sqlite3.OperationalError) or attempt:
+                results.append(CatalogProcessingResult("text_index", "failed", "index_rebuild_failed"))
+                return CatalogIndexReport(tuple(results), indexed_count, False)
+            results.clear()
+            indexed_count = 0
+            try:
+                discard_corrupt_archive(index_path)
+                archive = SemanticArchive(index_path)
+            except (OSError, ValueError, TypeError, sqlite3.Error):
+                results.append(CatalogProcessingResult("text_index", "unavailable", "private_index_storage_unavailable"))
+                return CatalogIndexReport(tuple(results), indexed_count, False)
+        except (OSError, ValueError, sqlite3.Error):
+            results.append(CatalogProcessingResult("text_index", "failed", "index_rebuild_failed"))
+            return CatalogIndexReport(tuple(results), indexed_count, False)
+    return CatalogIndexReport(tuple(results), indexed_count, False)
 
 
 def _search_key(item: SearchResult) -> tuple[float, str, str, str, str]:
