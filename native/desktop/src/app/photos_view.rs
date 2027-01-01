@@ -8,8 +8,8 @@ use std::time::Duration;
 use eframe::egui::{self, WidgetInfo, accesskit::Role};
 
 use super::{
-    DesktopApp, Reader, announced, choice, field, heading, item_view, loading_card, message_card,
-    or_else, page_bar, reveal_button,
+    DesktopApp, Reader, Screen, announced, choice, field, heading, item_view, loading_card,
+    message_card, or_else, page_bar, reveal_button,
 };
 use crate::photos::{
     PAGE_SIZE, PhotoData, PhotoItem, PhotoQuery, Preview, SORTS, is_media, read_photo, read_photos,

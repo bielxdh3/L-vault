@@ -13,8 +13,7 @@ use crate::protection::{Replica, windows_tasks};
 use crate::runner::{BackupChoice, backup_running, find_program, launch};
 use crate::settings::{ConfigData, Folder, FolderState, SettingsData, TEXT_LIMIT, read_settings};
 use crate::timeline::{
-    Confidence, PAGE_SIZE, TimelineCopy, TimelineData, TimelineDetail, TimelineItem, TimelineQuery,
-    read_timeline,
+    Confidence, PAGE_SIZE, TimelineData, TimelineDetail, TimelineItem, TimelineQuery, read_timeline,
 };
 use crate::transfer::Kind;
 use crate::watch::{Stamp, Version, Watch};
@@ -3080,6 +3079,7 @@ fn render_message(
 #[cfg(test)]
 pub(super) mod tests {
     use crate::photos::{PhotoData, PhotoItem, PhotoQuery, Preview};
+    use crate::timeline::TimelineCopy;
     use eframe::egui::accesskit::Role;
     use egui_kittest::{
         Harness,
