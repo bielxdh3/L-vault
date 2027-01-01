@@ -135,6 +135,10 @@ fn plain_command(program: &Path, root: &Path, name: &str) -> Command {
     command
 }
 
+fn rootless_command(program: &Path, root: &Path, name: &str) -> Command {
+    base_command(program, root, name)
+}
+
 fn base_command(program: &Path, root: &Path, name: &str) -> Command {
     let mut command = Command::new(program);
     command
@@ -206,7 +210,7 @@ pub(crate) fn run_capture_rootless(
     name: &str,
     options: &[OsString],
 ) -> io::Result<Output> {
-    let mut command = plain_command(program, root, name);
+    let mut command = rootless_command(program, root, name);
     command.args(options).output()
 }
 
@@ -261,7 +265,7 @@ pub(crate) fn launch_rootless(
     root: &Path,
     name: &str,
 ) -> io::Result<(Receiver<Option<i32>>, PathBuf)> {
-    let command = base_command(program, root, name);
+    let command = rootless_command(program, root, name);
     start(command, root, name, &[], spawn_monitor)
 }
 

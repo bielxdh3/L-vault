@@ -253,6 +253,8 @@ impl DataCloneView {
             self.status = None;
             self.preflight = None;
             self.error = None;
+            self.legacy_result = None;
+            self.legacy_error = None;
             self.forget_question();
         }
         if self.status.is_none()
@@ -533,7 +535,7 @@ impl DataCloneView {
         if let Some(report) = &self.legacy_result {
             let _ = report.operation;
             for row in &report.rows {
-                ui.label(row);
+                announced(ui, row);
             }
         }
         chosen
@@ -1043,7 +1045,7 @@ fn yes_no(value: bool) -> &'static str {
 
 fn legacy_state_label(state: &str) -> &'static str {
     match state {
-        "blocked_configuration" => "desativada por configuração",
+        "blocked_configuration" => "desativado por configuração",
         "offline_boot_not_configured" => "inicialização offline não configurada",
         "awaiting_offline_boot" => "aguardando inicialização offline manual",
         "offline_simulation_completed" => "simulada; nenhum clone executado",
@@ -1092,6 +1094,7 @@ fn legacy_enrollment_label(value: &str) -> &'static str {
     match value {
         "valido" | "válido" => "válida",
         "ausente" | "nao inscrito" => "ausente",
+        "reinscricao obrigatoria" | "reinscrição obrigatória" => "reinscrição obrigatória",
         other if other.starts_with("bloqueado") => "bloqueada",
         _ => "indisponível",
     }
