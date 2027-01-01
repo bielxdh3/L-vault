@@ -271,6 +271,8 @@ impl DataCloneView {
                     if pending.probe {
                         if let Ok(report) = result {
                             self.legacy_enabled = report.enabled;
+                            self.legacy_result = None;
+                            self.legacy_error = None;
                         }
                     } else {
                         match result {
@@ -696,7 +698,7 @@ impl DataCloneView {
             || self.confirm;
         if ui
             .add_enabled(
-                !waiting && !status_pending,
+                !waiting && !status_pending && self.legacy_pending.is_none(),
                 egui::Button::new("Atualizar estado"),
             )
             .clicked()
@@ -756,6 +758,9 @@ impl DataCloneView {
         let legacy_action = self.show_legacy(ui, waiting, status_pending);
         if refresh {
             self.start(root.to_owned(), Operation::Status, String::new(), ui.ctx());
+            if self.legacy_pending.is_none() {
+                self.legacy_probed_root = None;
+            }
         } else if check {
             self.start(
                 root.to_owned(),
@@ -1600,6 +1605,34 @@ mod tests {
             calls.lock().expect("calls").as_slice(),
             &[Operation::Status, Operation::Status]
         );
+    }
+
+    #[test]
+    fn refreshing_clone_status_rechecks_legacy_configuration() {
+        let (mut app, _) = app();
+        let enabled = Arc::new(Mutex::new(false));
+        let current_enabled = enabled.clone();
+        let probes = Arc::new(Mutex::new(0));
+        let probe_count = probes.clone();
+        app.data_clone.legacy_probed_root = Some(PathBuf::from("C:/synthetic-vault"));
+        app.data_clone.legacy_runner = Arc::new(move |_, _, operation| {
+            *probe_count.lock().expect("probe count") += 1;
+            Ok(LegacyReport {
+                operation,
+                rows: Vec::new(),
+                enabled: *current_enabled.lock().expect("legacy setting"),
+            })
+        });
+        let mut harness = harness(app, 900.0, 620.0);
+        harness.step();
+        assert!(harness.query_by_label("Clone legado (opcional)").is_none());
+
+        *enabled.lock().expect("legacy setting") = true;
+        click(&mut harness, "Atualizar estado");
+        settle_legacy_probe(&mut harness);
+
+        harness.get_by_role_and_label(Role::Heading, "Clone legado (opcional)");
+        assert_eq!(*probes.lock().expect("probe count"), 1);
     }
 
     #[test]
